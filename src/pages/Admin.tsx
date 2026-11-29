@@ -79,6 +79,7 @@ import { ExtractedPagesModal } from '../components/ExtractedPagesModal'
 import { BulkPdfUploadModal } from '../components/BulkPdfUploadModal'
 import { CloudAiGeneratorModal, type CloudAiMode } from '../components/CloudAiGeneratorModal'
 import { AiAgentWorkflowCanvas } from '../components/admin/AiAgentWorkflowCanvas'
+import { LessonMappingManagement } from '../components/admin/LessonMappingManagement'
 const AiAspirantOrbit = lazy(() => import('../components/admin/AiAspirantOrbit'))
 import { McqBackgroundMonitor } from '../components/McqBackgroundMonitor'
 import { cleanTamilUnicodeText } from '../utils/tamilUnicodeCleaner'
@@ -222,6 +223,7 @@ const Admin = () => {
   const isTextbooks = rawPath === '/admin/textbook-management'
   const isNotes = rawPath === '/admin/study-notes'
   const isStudyMaterialsManagement = rawPath === '/admin/study-materials-management'
+  const isLessonMappings = rawPath === '/admin/lesson-mappings'
   const isMockTests = rawPath === '/admin/mock-tests'
   const isMockTestGenerator = rawPath === '/admin/mock-test-generator'
   const isPreviousYearPapers = rawPath === '/admin/previous-year-papers'
@@ -234,6 +236,7 @@ const Admin = () => {
 
   const resolvedSection: AdminSectionType =
     isStudyMaterialsManagement ? 'study-materials-management' :
+    isLessonMappings ? 'lesson-mappings' :
     isPreviousYearPapers ? 'previous-year-papers' :
     isHelpCenter ? 'help-center' :
     isMockTestGenerator ? 'mock-test-generator' :
@@ -7358,6 +7361,11 @@ const Admin = () => {
               fetchQuestions()
             }}
           />
+        )}
+
+        {/* Section 5B-2: Unified TNPSC Lesson Mapping Management */}
+        {isLessonMappings && token && (
+          <LessonMappingManagement token={token} />
         )}
 
         {/* Section 5C: TNPSC ASPIRANT ORBIT — 3D Space Multi-Agent Control Center */}

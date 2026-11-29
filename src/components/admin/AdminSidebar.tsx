@@ -40,6 +40,7 @@ export type AdminSectionType =
   | 'textbooks'
   | 'notes'
   | 'study-materials-management'
+  | 'lesson-mappings'
   | 'mock-tests'
   | 'mock-test-generator'
   | 'previous-year-papers'
@@ -396,6 +397,18 @@ export const AdminSidebar: React.FC<AdminSidebarProps> = ({
                   <Layers size={17} className="btn-lead-icon" />
                   <span className="btn-label-text">Study Materials Management</span>
                   <span className="btn-tag cyan">Dynamic</span>
+                </button>
+              </li>
+              <li>
+                <button
+                  type="button"
+                  className={`nav-tree-btn ${isItemActive('/admin/lesson-mappings') ? 'active' : ''}`}
+                  onClick={() => handleNavClick('/admin/lesson-mappings')}
+                  title="Unified TNPSC Lesson Mapping Management (Group 1, 2, 2A & 4)"
+                >
+                  <BookOpen size={17} className="btn-lead-icon" />
+                  <span className="btn-label-text">Lesson Mapping</span>
+                  <span className="btn-tag cyan">Unified</span>
                 </button>
               </li>
               <li>

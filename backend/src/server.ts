@@ -38,6 +38,7 @@ import aiOrbitRouter from './routes/aiOrbitRoutes';
 import { adminMockTestsRouter, studentMockTestsRouter } from './routes/mockTestsRoutes';
 import subscriptionsRouter, { adminSubscriptionsRouter } from './routes/subscriptionsRoutes';
 import { studentSupportRouter, adminSupportRouter } from './routes/supportRoutes';
+import lessonMappingRouter from './routes/lessonMappingRoutes';
 import { AISyllabusJobService } from './services/aiSyllabusJobService';
 import {
   securityHeadersMiddleware,
@@ -312,6 +313,7 @@ const requireSchemaMiddleware = async (_req: Request, _res: Response, next: Next
 };
 
 app.use(['/api/admin/analytics', '/admin/analytics', '/api/api/admin/analytics', '/api/admin/overview', '/admin/overview'], requireSchemaMiddleware, analyticsRouter);
+app.use(['/api/admin/lesson-mappings', '/admin/lesson-mappings', '/api/api/admin/lesson-mappings'], requireSchemaMiddleware, lessonMappingRouter);
 app.use(['/api/admin/support', '/admin/support', '/api/api/admin/support'], requireSchemaMiddleware, adminSupportRouter);
 app.use(['/api/support', '/support'], requireSchemaMiddleware, generalStudentApiLimiter, studentSupportRouter);
 
