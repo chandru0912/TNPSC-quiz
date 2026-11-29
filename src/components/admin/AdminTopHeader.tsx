@@ -73,6 +73,10 @@ export const AdminTopHeader: React.FC<AdminTopHeaderProps> = ({
         return { group: 'Integrations', page: 'Google Drive Materials' };
       case 'claude':
         return { group: 'Integrations', page: 'AI Private Hub' };
+      case 'ai-agent-workflow':
+        return { group: 'AI Agent Automation', page: 'Live Workflow' };
+      case 'ai-aspirant-orbit':
+        return { group: 'AI Agent Automation', page: 'AI Aspirant Orbit (3D)' };
       default:
         return { group: 'Admin', page: 'Control Panel' };
     }

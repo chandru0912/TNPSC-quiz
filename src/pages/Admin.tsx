@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react'
+import React, { useState, useEffect, useCallback, useMemo, useRef, lazy, Suspense } from 'react'
 import { useNavigate, useLocation } from 'react-router-dom'
 import { motion, AnimatePresence } from 'framer-motion'
 import {
@@ -78,6 +78,8 @@ import { GoogleDrivePdfViewer, type GoogleDriveMaterialItem } from '../component
 import { ExtractedPagesModal } from '../components/ExtractedPagesModal'
 import { BulkPdfUploadModal } from '../components/BulkPdfUploadModal'
 import { CloudAiGeneratorModal, type CloudAiMode } from '../components/CloudAiGeneratorModal'
+import { AiAgentWorkflowCanvas } from '../components/admin/AiAgentWorkflowCanvas'
+const AiAspirantOrbit = lazy(() => import('../components/admin/AiAspirantOrbit'))
 import { McqBackgroundMonitor } from '../components/McqBackgroundMonitor'
 import { cleanTamilUnicodeText } from '../utils/tamilUnicodeCleaner'
 import { TamilStudyNotesRenderer } from '../components/TamilStudyNotesRenderer'
@@ -226,6 +228,8 @@ const Admin = () => {
   const isHelpCenter = rawPath === '/admin/help-center'
   const isGdrive = rawPath === '/admin/google-drive'
   const isClaude = rawPath === '/admin/ai-private-hub'
+  const isAiAgentWorkflow = rawPath === '/admin/ai-agent-workflow'
+  const isAiAspirantOrbit = rawPath === '/admin/ai-aspirant-orbit'
   const isDashboardView = rawPath === '/admin/dashboard-view'
 
   const resolvedSection: AdminSectionType =
@@ -238,6 +242,8 @@ const Admin = () => {
     isTextbooks ? 'textbooks' :
     isNotes ? 'notes' :
     isGdrive ? 'gdrive' :
+    isAiAgentWorkflow ? 'ai-agent-workflow' :
+    isAiAspirantOrbit ? 'ai-aspirant-orbit' :
     isClaude ? 'claude' :
     isDashboardView ? 'dashboard-view' :
     isControlCenter ? 'control-center' :
@@ -4101,7 +4107,7 @@ const Admin = () => {
         />
 
         <div className="admin-enterprise-body-content">
-          <div className={`admin-page ${(isQuestions || isTextbooks || isNotes || isStudyMaterialsManagement || isMockTests || isMockTestGenerator || isPreviousYearPapers || isHelpCenter || isGdrive || isClaude) ? 'is-content-page' : ''}`}>
+          <div className={`admin-page ${(isQuestions || isTextbooks || isNotes || isStudyMaterialsManagement || isMockTests || isMockTestGenerator || isPreviousYearPapers || isHelpCenter || isGdrive || isClaude || isAiAgentWorkflow || isAiAspirantOrbit) ? 'is-content-page' : ''}`}>
             <div className="admin-container">
         {/* Toast Notification */}
         {actionMessage && (
@@ -4300,7 +4306,7 @@ const Admin = () => {
         )}
 
         {/* 5. Header for Content Management & Integration Pages (Zero Horizontal Tabs) */}
-        {(isQuestions || isTextbooks || isNotes || isStudyMaterialsManagement || isMockTests || isMockTestGenerator || isPreviousYearPapers || isGdrive || isClaude) && (
+        {(isQuestions || isTextbooks || isNotes || isStudyMaterialsManagement || isMockTests || isMockTestGenerator || isPreviousYearPapers || isGdrive || isClaude || isAiAgentWorkflow || isAiAspirantOrbit) && (
           <div className="admin-header">
             <div className="admin-header-main">
               <div className="admin-badge-row">
@@ -4365,6 +4371,8 @@ const Admin = () => {
                 {isPreviousYearPapers && 'Previous Year Papers Management'}
                 {isGdrive && 'Google Drive PDF Materials'}
                 {isClaude && 'AI Provider Hub (Claude & Gemini)'}
+                {isAiAgentWorkflow && 'AI Agent Automation — Live Workflow'}
+                {isAiAspirantOrbit && 'TNPSC ASPIRANT ORBIT — 3D Multi-Agent Command'}
               </h1>
               <p className="admin-subtitle">
                 {isQuestions && 'Review, edit, stage, and publish verified Samacheer Kalvi topic-wise MCQs directly into the database.'}
@@ -4376,6 +4384,8 @@ const Admin = () => {
                 {isPreviousYearPapers && 'Upload official TNPSC previous-year question paper PDFs, extract and verify questions with answer keys, and publish online examinations.'}
                 {isGdrive && 'Connect your personal Google Drive account to store and stream official PDF textbooks and study materials with zero serverless size limits.'}
                 {isClaude && 'Configure Anthropic Claude AI and Google Gemini AI as two completely independent providers with separate keys, models, prompts, and generation logs.'}
+                {isAiAgentWorkflow && 'Monitor real-time multi-agent MCQ generation, quality verification, duplicate detection, PostgreSQL staging, and mandatory Admin approval.'}
+                {isAiAspirantOrbit && 'Space-based 3D multi-agent command center supervising Question Bank, Study Notes, Mock Test Generation, and Previous Year Papers teams in real time.'}
               </p>
             </div>
           </div>
@@ -7335,6 +7345,44 @@ const Admin = () => {
                 </table>
               </div>
           </div>
+        )}
+
+        {/* Section 5B: AI Agent Automation — Live Multi-Agent Workflow Visualization */}
+        {isAiAgentWorkflow && token && (
+          <AiAgentWorkflowCanvas
+            token={token}
+            onNavigateToStaging={() => navigate('/admin/question-bank')}
+            onNavigateToDrive={() => navigate('/admin/google-drive')}
+            onQuestionsUpdated={() => {
+              fetchAllMetrics()
+              fetchQuestions()
+            }}
+          />
+        )}
+
+        {/* Section 5C: TNPSC ASPIRANT ORBIT — 3D Space Multi-Agent Control Center */}
+        {isAiAspirantOrbit && token && (
+          <Suspense
+            fallback={
+              <div
+                style={{
+                  minHeight: '540px',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  borderRadius: '18px',
+                  background: '#030612',
+                  border: '1px solid rgba(56, 189, 248, 0.3)',
+                  color: '#7dd3fc',
+                  fontSize: '0.95rem',
+                }}
+              >
+                Launching TNPSC Aspirant Orbit (3D)…
+              </div>
+            }
+          >
+            <AiAspirantOrbit token={token} onNavigate={(path) => navigate(path)} />
+          </Suspense>
         )}
 
         {/* Section 5: AI Provider Hub (Independent Claude AI & Google Gemini AI) */}

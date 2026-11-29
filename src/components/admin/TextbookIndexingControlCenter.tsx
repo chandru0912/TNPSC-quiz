@@ -387,6 +387,76 @@ export const TextbookIndexingControlCenter: React.FC<Props> = ({
         </button>
       </div>
 
+      {/* AI Mapping Status Summary Strip (Synced with AI Agent Automation) */}
+      {overview && (
+        <div
+          style={{
+            display: 'grid',
+            gridTemplateColumns: 'repeat(auto-fit, minmax(135px, 1fr))',
+            gap: '0.55rem',
+            marginBottom: '0.85rem',
+            padding: '0.7rem 0.8rem',
+            borderRadius: '11px',
+            background: 'rgba(6, 10, 24, 0.72)',
+            border: '1px solid rgba(56, 189, 248, 0.25)',
+          }}
+        >
+          <div>
+            <div style={{ fontSize: '0.67rem', color: '#94a3b8', textTransform: 'uppercase', fontWeight: 700 }}>
+              Total Textbooks
+            </div>
+            <div style={{ fontSize: '1.05rem', fontWeight: 800, color: '#f8fafc' }}>{overview.totalTextbooks}</div>
+          </div>
+          <div>
+            <div style={{ fontSize: '0.67rem', color: '#94a3b8', textTransform: 'uppercase', fontWeight: 700 }}>
+              Indexed Textbooks
+            </div>
+            <div style={{ fontSize: '1.05rem', fontWeight: 800, color: '#34d399' }}>{overview.completedTextbooks}</div>
+          </div>
+          <div>
+            <div style={{ fontSize: '0.67rem', color: '#94a3b8', textTransform: 'uppercase', fontWeight: 700 }}>
+              Pending Indexing
+            </div>
+            <div style={{ fontSize: '1.05rem', fontWeight: 800, color: '#fbbf24' }}>{overview.pendingTextbooks}</div>
+          </div>
+          <div>
+            <div style={{ fontSize: '0.67rem', color: '#94a3b8', textTransform: 'uppercase', fontWeight: 700 }}>
+              Failed Indexing
+            </div>
+            <div style={{ fontSize: '1.05rem', fontWeight: 800, color: '#f87171' }}>{overview.failedTextbooks}</div>
+          </div>
+          <div>
+            <div style={{ fontSize: '0.67rem', color: '#94a3b8', textTransform: 'uppercase', fontWeight: 700 }}>
+              Lessons Mapped
+            </div>
+            <div style={{ fontSize: '1.05rem', fontWeight: 800, color: '#38bdf8' }}>{overview.mappedSyllabusLessons}</div>
+          </div>
+          <div>
+            <div style={{ fontSize: '0.67rem', color: '#94a3b8', textTransform: 'uppercase', fontWeight: 700 }}>
+              Unmapped Lessons
+            </div>
+            <div style={{ fontSize: '1.05rem', fontWeight: 800, color: '#c084fc' }}>
+              {Math.max(0, overview.totalSyllabusLessons - overview.mappedSyllabusLessons)}
+            </div>
+          </div>
+          <div>
+            <div style={{ fontSize: '0.67rem', color: '#94a3b8', textTransform: 'uppercase', fontWeight: 700 }}>
+              AI Mapping Status
+            </div>
+            <div
+              style={{
+                fontSize: '0.82rem',
+                fontWeight: 800,
+                color: verification ? (verification.passed ? '#34d399' : '#fbbf24') : '#7dd3fc',
+                marginTop: '0.18rem',
+              }}
+            >
+              {verification ? (verification.passed ? 'VERIFIED' : 'NEEDS INDEXING') : 'READY TO VERIFY'}
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Incomplete Published Textbook Warning Banner (Phase 7) */}
       {overview && overview.incompletePublishedTextbooks > 0 && (
         <div

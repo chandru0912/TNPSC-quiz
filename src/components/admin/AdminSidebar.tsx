@@ -27,6 +27,7 @@ import {
   Layers,
   ClipboardCheck,
   Headphones,
+  Orbit,
 } from 'lucide-react';
 import OrbitBrandLogo from '../OrbitBrandLogo';
 import './AdminSidebar.css';
@@ -45,6 +46,8 @@ export type AdminSectionType =
   | 'help-center'
   | 'gdrive'
   | 'claude'
+  | 'ai-agent-workflow'
+  | 'ai-aspirant-orbit'
   | 'dashboard-view';
 
 export type AnalyticsTabType =
@@ -460,6 +463,30 @@ export const AdminSidebar: React.FC<AdminSidebarProps> = ({
                   <Cpu size={17} className="btn-lead-icon" />
                   <span className="btn-label-text">AI Private Hub</span>
                   <span className="btn-tag purple">AI Dual</span>
+                </button>
+              </li>
+              <li>
+                <button
+                  type="button"
+                  className={`nav-tree-btn ${isItemActive('/admin/ai-agent-workflow') ? 'active' : ''}`}
+                  onClick={() => handleNavClick('/admin/ai-agent-workflow')}
+                  title="AI Agent Automation — Live Multi-Agent Workflow Visualization"
+                >
+                  <Activity size={17} className="btn-lead-icon live-pulse-icon" />
+                  <span className="btn-label-text">AI Agent Live Workflow</span>
+                  <span className="btn-tag cyan">LIVE</span>
+                </button>
+              </li>
+              <li>
+                <button
+                  type="button"
+                  className={`nav-tree-btn ${isItemActive('/admin/ai-aspirant-orbit') ? 'active' : ''}`}
+                  onClick={() => handleNavClick('/admin/ai-aspirant-orbit')}
+                  title="AI Aspirant Orbit — 3D Space Multi-Agent Command Center"
+                >
+                  <Orbit size={17} className="btn-lead-icon" />
+                  <span className="btn-label-text">AI ASPIRANT ORBIT</span>
+                  <span className="btn-tag purple">3D</span>
                 </button>
               </li>
             </ul>

@@ -22,6 +22,8 @@
 
 import {
   checkQuestionDuplicate,
+  detectForbiddenMetaPhrase,
+  DuplicateDecision,
   ExistingDbQuestionRecord,
   jaccard,
   normalizeText,
@@ -30,6 +32,18 @@ import {
   tokenSet,
   verifyQuestionAgainstSourcePdf,
 } from './questionValidator';
+
+export interface WeightedQualityBreakdown {
+  factualAccuracy: number;   // 0..25
+  tnpscRelevance: number;    // 0..20
+  conceptualQuality: number; // 0..15
+  questionClarity: number;   // 0..10
+  answerAccuracy: number;    // 0..15
+  distractorQuality: number; // 0..10
+  originality: number;       // 0..5
+}
+
+export type QualityTier = 'Premium' | 'High Quality' | 'Needs Improvement' | 'Reject';
 
 export interface QualityScoreBreakdown {
   syllabusRelevance: number;        // 0..10
@@ -46,8 +60,12 @@ export interface QualityScoreBreakdown {
 
 export interface QualityAuditResult {
   passed: boolean;
-  totalScore: number; // 0..100
+  totalScore: number; // 0..100 (weighted 7-dimension score)
   minRequiredScore: number;
+  qualityTier: QualityTier;
+  duplicateDecision: DuplicateDecision;
+  answerVerificationStatus: 'VERIFIED' | 'NEEDS_REVIEW' | 'REJECTED';
+  weightedBreakdown: WeightedQualityBreakdown;
   breakdown: QualityScoreBreakdown;
   stages: {
     stage1PdfSource: boolean;
@@ -286,6 +304,12 @@ export function auditMcqQuality(input: AuditCandidateInput): QualityAuditResult 
     else questionOriginality = 10;
   }
 
+  // Hard Gate 0: Forbidden Unit/Lesson/Textbook meta-phrases in exam stem
+  const forbiddenMeta = detectForbiddenMetaPhrase(qText);
+  if (forbiddenMeta) {
+    rejectionReasons.push(`Pure-TNPSC Stem Rule Violation: ${forbiddenMeta}`);
+  }
+
   const breakdown: QualityScoreBreakdown = {
     syllabusRelevance,
     textbookAccuracy,
@@ -299,23 +323,55 @@ export function auditMcqQuality(input: AuditCandidateInput): QualityAuditResult 
     reverseQuestionDetection,
   };
 
-  const totalScore =
-    breakdown.syllabusRelevance +
-    breakdown.textbookAccuracy +
-    breakdown.conceptualDepth +
-    breakdown.logicalReasoningQuality +
-    breakdown.tnpscSuitability +
-    breakdown.questionOriginality +
-    breakdown.distractorQuality +
-    breakdown.answerAccuracy +
-    breakdown.duplicateDetection +
-    breakdown.reverseQuestionDetection;
+  // Official 7-Dimension 100-Point Weighted Quality Rubric:
+  // Factual Accuracy (25), TNPSC Relevance (20), Conceptual Quality (15),
+  // Question Clarity (10), Answer Accuracy (15), Distractor Quality (10), Originality (5)
+  const weightedBreakdown: WeightedQualityBreakdown = {
+    factualAccuracy: Math.round((textbookAccuracy / 10) * 25),
+    tnpscRelevance: Math.round(((syllabusRelevance + tnpscSuitability) / 20) * 20),
+    conceptualQuality: Math.round((conceptualDepth / 10) * 15),
+    questionClarity: forbiddenMeta ? 0 : Math.round((logicalReasoningQuality / 10) * 10),
+    answerAccuracy: Math.round((answerAccuracy / 10) * 15),
+    distractorQuality: Math.round((distractorQuality / 10) * 10),
+    originality: dupCheck.isDuplicate ? 0 : Math.round((questionOriginality / 10) * 5),
+  };
+
+  const totalScore = Math.max(
+    0,
+    Math.min(
+      100,
+      weightedBreakdown.factualAccuracy +
+        weightedBreakdown.tnpscRelevance +
+        weightedBreakdown.conceptualQuality +
+        weightedBreakdown.questionClarity +
+        weightedBreakdown.answerAccuracy +
+        weightedBreakdown.distractorQuality +
+        weightedBreakdown.originality
+    )
+  );
+
+  const qualityTier: QualityTier =
+    totalScore >= 90
+      ? 'Premium'
+      : totalScore >= 80
+      ? 'High Quality'
+      : totalScore >= 70
+      ? 'Needs Improvement'
+      : 'Reject';
+
+  const duplicateDecision: DuplicateDecision = dupCheck.decision || (dupCheck.isDuplicate ? 'DUPLICATE' : 'UNIQUE');
+  const answerVerificationStatus: 'VERIFIED' | 'NEEDS_REVIEW' | 'REJECTED' =
+    !pdfCheck.supported || answerAccuracy < 8
+      ? 'REJECTED'
+      : pdfCheck.verifiedPage !== null && textbookAccuracy >= 8
+      ? 'VERIFIED'
+      : 'NEEDS_REVIEW';
 
   const stages = {
     stage1PdfSource: pdfCheck.supported && pdfCheck.verifiedPage !== null,
     stage2SyllabusMapping: breakdown.syllabusRelevance >= 7,
     stage3FactualAccuracy: breakdown.textbookAccuracy >= 8,
-    stage4QuestionClarity: breakdown.logicalReasoningQuality >= 7 && qText.endsWith('?'),
+    stage4QuestionClarity: !forbiddenMeta && breakdown.logicalReasoningQuality >= 7 && qText.endsWith('?'),
     stage5AnswerCorrectness: breakdown.answerAccuracy >= 8,
     stage6OptionQuality: breakdown.distractorQuality >= 7,
     stage7DuplicateDetection: breakdown.duplicateDetection === 10 && breakdown.reverseQuestionDetection === 10,
@@ -329,13 +385,15 @@ export function auditMcqQuality(input: AuditCandidateInput): QualityAuditResult 
   }
 
   if (totalScore < minRequiredScore && rejectionReasons.length === 0) {
-    rejectionReasons.push(`Stage 10 (Final Quality Score): Score ${totalScore}/100 is below minimum acceptance threshold (${minRequiredScore}/100).`);
+    rejectionReasons.push(`Stage 10 (Final Quality Score): Score ${totalScore}/100 (${qualityTier}) is below minimum acceptance threshold (${minRequiredScore}/100).`);
   }
 
   const passed =
     totalScore >= minRequiredScore &&
+    !forbiddenMeta &&
     stages.stage1PdfSource &&
     stages.stage3FactualAccuracy &&
+    stages.stage4QuestionClarity &&
     stages.stage5AnswerCorrectness &&
     stages.stage6OptionQuality &&
     stages.stage7DuplicateDetection &&
@@ -346,6 +404,10 @@ export function auditMcqQuality(input: AuditCandidateInput): QualityAuditResult 
     passed,
     totalScore,
     minRequiredScore,
+    qualityTier,
+    duplicateDecision,
+    answerVerificationStatus,
+    weightedBreakdown,
     breakdown,
     stages,
     verifiedPage: pdfCheck.verifiedPage,

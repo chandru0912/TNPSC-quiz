@@ -33,6 +33,8 @@ import analyticsRouter from './routes/analyticsRoutes';
 import studyManagementRouter from './routes/studyMaterialsManagementRoutes';
 import aiSyllabusImportRouter from './routes/aiSyllabusImportRoutes';
 import mcqGenerationJobsRouter from './routes/mcqGenerationJobs';
+import aiWorkflowRouter from './routes/aiWorkflowRoutes';
+import aiOrbitRouter from './routes/aiOrbitRoutes';
 import { adminMockTestsRouter, studentMockTestsRouter } from './routes/mockTestsRoutes';
 import subscriptionsRouter, { adminSubscriptionsRouter } from './routes/subscriptionsRoutes';
 import { studentSupportRouter, adminSupportRouter } from './routes/supportRoutes';
@@ -93,6 +95,7 @@ const corsOptions: CorsOptions = {
     'Expires',
     'If-None-Match',
     'If-Modified-Since',
+    'Last-Event-ID',
   ],
   optionsSuccessStatus: 200,
 };
@@ -354,6 +357,21 @@ app.use(
   invalidateMcqCache,
   mcqGenerationJobsRouter
 );
+
+app.use(
+  ['/api/admin/ai-workflow', '/admin/ai-workflow', '/api/api/admin/ai-workflow'],
+  requireSchemaMiddleware,
+  invalidateMcqCache,
+  aiWorkflowRouter
+);
+
+app.use(
+  ['/api/admin/orbit', '/admin/orbit', '/api/api/admin/orbit'],
+  requireSchemaMiddleware,
+  invalidateMcqCache,
+  aiOrbitRouter
+);
+
 
 app.use('/api/claude', requireSchemaMiddleware, claudeRouter);
 app.use('/claude', requireSchemaMiddleware, claudeRouter);

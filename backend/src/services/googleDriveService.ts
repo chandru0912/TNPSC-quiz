@@ -15,6 +15,7 @@ import { Readable } from 'stream';
 import pool from '../db';
 import { getPdfParseClass, cleanText, normalizeTamilPdfText, isClass6TamilTextbook } from './pdfProcessor';
 import { CLASS_6_TAMIL_TERM_1_PAGES } from './class6TamilTerm1Corpus';
+import { getAuthenticatedDriveClient } from './driveOAuthService';
 
 export const TARGET_FOLDER_NAME = 'TNPSC Study Hub Materials';
 export const DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.file';
@@ -1554,17 +1555,46 @@ export async function disconnectGoogleDrive(): Promise<void> {
 
 /**
  * Retrieves the raw binary Buffer of a file from Google Drive.
+ * Uses the modern encrypted `google_drive_connections` OAuth client (with automatic
+ * refresh-token handling) first, and falls back to legacy `google_drive_tokens`.
  */
 export async function getDriveFileBuffer(fileId: string): Promise<Buffer> {
-  const authClient = await getAuthenticatedClient();
+  let authClient: any = null;
+  let primaryErr: any = null;
+
+  try {
+    const modern = await getAuthenticatedDriveClient();
+    authClient = modern.client;
+  } catch (err: any) {
+    primaryErr = err;
+    try {
+      authClient = await getAuthenticatedClient();
+    } catch {
+      // Throw the more informative classified error from driveOAuthService
+      const classified = classifyDriveError(primaryErr);
+      throw new Error(classified.message || primaryErr?.message || 'Google Drive is not connected. Please connect your Google Drive account from the Admin Panel.');
+    }
+  }
+
   const drive = google.drive({ version: 'v3', auth: authClient });
 
-  const res = await drive.files.get(
-    { fileId, alt: 'media', supportsAllDrives: true },
-    { responseType: 'arraybuffer' }
-  );
-
-  return Buffer.from(res.data as ArrayBuffer);
+  try {
+    const res = await drive.files.get(
+      { fileId, alt: 'media', supportsAllDrives: true },
+      { responseType: 'arraybuffer' }
+    );
+    return Buffer.from(res.data as ArrayBuffer);
+  } catch (err: any) {
+    const status = Number(err?.response?.status || err?.code || 0);
+    if (status === 404) {
+      throw new Error(`Textbook PDF not found in Google Drive (file ID: ${fileId}).`);
+    }
+    if (status === 403) {
+      throw new Error(`Google Drive permission denied for file ID ${fileId}. Verify Drive account permissions.`);
+    }
+    const classified = classifyDriveError(err);
+    throw new Error(classified.message || err?.message || `Failed to download PDF (file ID: ${fileId}) from Google Drive.`);
+  }
 }
 
 /**

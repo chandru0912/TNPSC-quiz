@@ -161,12 +161,40 @@ function numericSignature(text: string): string {
   return numbers ? numbers.sort().join('|') : '';
 }
 
-export type DuplicateReason = 'EXACT' | 'SEMANTIC' | 'REVERSE_QUESTION' | 'SAME_FACT';
+export type DuplicateReason = 'EXACT' | 'SEMANTIC' | 'REVERSE_QUESTION' | 'SAME_FACT' | 'OPTION_REARRANGED';
+export type DuplicateDecision = 'UNIQUE' | 'POSSIBLE_DUPLICATE' | 'DUPLICATE';
 
 export interface DuplicateCheckResult {
   isDuplicate: boolean;
+  decision?: DuplicateDecision;
+  similarityScore?: number;
   reason?: DuplicateReason;
   matchedQuestion?: string;
+}
+
+const FORBIDDEN_META_PHRASE_PATTERNS: Array<{ pattern: RegExp; label: string }> = [
+  { pattern: /\b(?:according to|based on|as per|from|in)\s+(?:the\s+)?(?:unit\s*\d+|lesson\s*\d+|chapter\s*\d+|textbook|given\s+chapter|given\s+passage|above\s+topic|this\s+lesson|this\s+chapter|syllabus)\b/i, label: 'Textbook/Unit/Lesson introductory reference' },
+  { pattern: /\bin\s+the\s+textbook\b/i, label: 'References "in the textbook"' },
+  { pattern: /\btextbook(?:'s|’s)?\s+(?:fast\s+facts|do\s+you\s+know|section|table|chapter|box|activity|scenario)\b/i, label: 'References textbook section/Fast Facts' },
+  { pattern: /\baccording\s+to\s+(?:the\s+)?fast\s+facts\b/i, label: 'References "according to fast facts"' },
+  { pattern: /\bas\s+(?:discussed|described|mentioned|stated|given)\s+in\s+(?:this|the)\s+(?:chapter|lesson|unit|textbook|passage|section)\b/i, label: 'References "as described/discussed in the chapter/textbook"' },
+  { pattern: /\bwhich\s+of\s+the\s+following\s+is\s+mentioned\s+in\s+this\s+(?:lesson|chapter|unit)\b/i, label: 'References "mentioned in this lesson"' },
+  { pattern: /\bfrom\s+unit\s*[ivx\d]+\b/i, label: 'References "from Unit ..."' },
+  { pattern: /(?:பாடநூலின்படி|இப்பாடத்தில்\s+குறிப்பிடப்பட்டுள்ள|கொடுக்கப்பட்ட\s+பாடத்தில்|அலகு\s*\d+\s*இன்படி)/i, label: 'Tamil textbook/lesson meta-reference' },
+];
+
+/**
+ * Detects forbidden textbook/unit/lesson/chapter introductory or meta-phrases
+ * that ruin authentic TNPSC competitive examination quality.
+ */
+export function detectForbiddenMetaPhrase(questionText: string): string | null {
+  const clean = String(questionText || '').trim();
+  for (const { pattern, label } of FORBIDDEN_META_PHRASE_PATTERNS) {
+    if (pattern.test(clean)) {
+      return label;
+    }
+  }
+  return null;
 }
 
 /**
@@ -266,31 +294,35 @@ export function checkQuestionDuplicate(
   const candidateNumbers = numericSignature(candidateQuestion);
   const normCandidateAns = candidateCorrectAnswerText ? normalizeText(candidateCorrectAnswerText) : '';
 
-  const checkAgainst = (otherQuestion: string, otherAnswerText?: string): DuplicateCheckResult => {
+  const checkAgainst = (
+    otherQuestion: string,
+    otherAnswerText?: string,
+    otherOptions?: string[]
+  ): DuplicateCheckResult => {
     const otherText = normalizeText(otherQuestion);
-    if (!otherText) return { isDuplicate: false };
+    if (!otherText) return { isDuplicate: false, decision: 'UNIQUE', similarityScore: 0 };
     if (candidateText === otherText) {
-      return { isDuplicate: true, reason: 'EXACT', matchedQuestion: otherQuestion };
+      return { isDuplicate: true, decision: 'DUPLICATE', similarityScore: 1, reason: 'EXACT', matchedQuestion: otherQuestion };
     }
 
     // Check reverse question inversion first (Requirement 5)
     if (isReverseQuestionPair(candidateQuestion, candidateCorrectAnswerText, otherQuestion, otherAnswerText)) {
-      return { isDuplicate: true, reason: 'REVERSE_QUESTION', matchedQuestion: otherQuestion };
+      return { isDuplicate: true, decision: 'DUPLICATE', similarityScore: 0.92, reason: 'REVERSE_QUESTION', matchedQuestion: otherQuestion };
     }
 
     const otherTokens = tokenSet(otherQuestion);
     const tokSim = jaccard(candidateTokens, otherTokens);
-    if (tokSim >= 0.72) {
-      return { isDuplicate: true, reason: 'SEMANTIC', matchedQuestion: otherQuestion };
+    if (tokSim >= 0.7) {
+      return { isDuplicate: true, decision: 'DUPLICATE', similarityScore: tokSim, reason: 'SEMANTIC', matchedQuestion: otherQuestion };
     }
 
     const diceSim = diceSimilarity(candidateText, otherText);
-    if (diceSim >= 0.84) {
-      return { isDuplicate: true, reason: 'SEMANTIC', matchedQuestion: otherQuestion };
+    if (diceSim >= 0.82) {
+      return { isDuplicate: true, decision: 'DUPLICATE', similarityScore: diceSim, reason: 'SEMANTIC', matchedQuestion: otherQuestion };
     }
 
     if (candidateNumbers && candidateNumbers === numericSignature(otherQuestion) && tokSim >= 0.42) {
-      return { isDuplicate: true, reason: 'SAME_FACT', matchedQuestion: otherQuestion };
+      return { isDuplicate: true, decision: 'DUPLICATE', similarityScore: tokSim, reason: 'SAME_FACT', matchedQuestion: otherQuestion };
     }
 
     const normOtherAns = otherAnswerText ? normalizeText(otherAnswerText) : '';
@@ -299,20 +331,34 @@ export function checkQuestionDuplicate(
       normOtherAns &&
       (normCandidateAns === normOtherAns || stemToken(normCandidateAns) === stemToken(normOtherAns)) &&
       normCandidateAns.length >= 3 &&
-      tokSim >= 0.35
+      tokSim >= 0.34
     ) {
-      return { isDuplicate: true, reason: 'SAME_FACT', matchedQuestion: otherQuestion };
+      return { isDuplicate: true, decision: 'DUPLICATE', similarityScore: tokSim, reason: 'SAME_FACT', matchedQuestion: otherQuestion };
     }
 
-    return { isDuplicate: false };
+    // Check option-rearranged duplicate (same normalized option set + moderate stem overlap)
+    if (Array.isArray(otherOptions) && otherOptions.length === 4 && normCandidateAns && normOtherAns === normCandidateAns && tokSim >= 0.28) {
+      return { isDuplicate: true, decision: 'DUPLICATE', similarityScore: tokSim, reason: 'OPTION_REARRANGED', matchedQuestion: otherQuestion };
+    }
+
+    if (tokSim >= 0.54 || diceSim >= 0.72) {
+      return { isDuplicate: false, decision: 'POSSIBLE_DUPLICATE', similarityScore: Math.max(tokSim, diceSim), matchedQuestion: otherQuestion };
+    }
+
+    return { isDuplicate: false, decision: 'UNIQUE', similarityScore: Math.max(tokSim, diceSim) };
   };
+
+  let bestPossible: DuplicateCheckResult | null = null;
 
   for (const item of existingBatch) {
     const ansText =
       item.correctAnswerText ||
       (item.options && typeof item.correctAnswer === 'number' ? item.options[item.correctAnswer] : undefined);
-    const hit = checkAgainst(item.question, ansText);
+    const hit = checkAgainst(item.question, ansText, item.options);
     if (hit.isDuplicate) return hit;
+    if (hit.decision === 'POSSIBLE_DUPLICATE' && (!bestPossible || (hit.similarityScore || 0) > (bestPossible.similarityScore || 0))) {
+      bestPossible = hit;
+    }
   }
 
   for (const record of existingDbQuestions) {
@@ -320,9 +366,12 @@ export function checkQuestionDuplicate(
     const ansStr = typeof record === 'string' ? undefined : record.correctAnswerText;
     const hit = checkAgainst(qStr, ansStr);
     if (hit.isDuplicate) return hit;
+    if (hit.decision === 'POSSIBLE_DUPLICATE' && (!bestPossible || (hit.similarityScore || 0) > (bestPossible.similarityScore || 0))) {
+      bestPossible = hit;
+    }
   }
 
-  return { isDuplicate: false };
+  return bestPossible || { isDuplicate: false, decision: 'UNIQUE', similarityScore: 0 };
 }
 
 /**

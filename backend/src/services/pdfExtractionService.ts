@@ -644,22 +644,35 @@ export async function processAutomaticPdfExtraction(options: {
     group = tb.group_id || 'group4';
     term = tb.term || 'Term 1';
 
-    if (tb.google_drive_file_id) {
-      pdfBuffer = await getCachedDrivePdfBuffer(tb.google_drive_file_id);
-    } else if (String(tb.file_path).startsWith('gdrive://')) {
-      const gdriveFileId = tb.file_path.replace('gdrive://', '').trim();
-      pdfBuffer = await getCachedDrivePdfBuffer(gdriveFileId);
-    } else if (fs.existsSync(tb.file_path)) {
+    // Unified storage retrieval priority:
+    // 1. Local / application storage first (Google Drive is never mandatory for locally stored PDFs)
+    // 2. Authenticated Google Drive (via google_drive_connections / google_drive_tokens)
+    // 3. Fallback search in local uploads/textbooks by file_name if Drive is unavailable
+    const localUploadCandidate = tb.file_name
+      ? path.resolve(__dirname, '../../uploads/textbooks', path.basename(String(tb.file_name)))
+      : null;
+
+    if (tb.file_path && !String(tb.file_path).startsWith('gdrive://') && fs.existsSync(tb.file_path)) {
       pdfBuffer = fs.readFileSync(tb.file_path);
+    } else if (localUploadCandidate && fs.existsSync(localUploadCandidate)) {
+      pdfBuffer = fs.readFileSync(localUploadCandidate);
+    } else if (tb.google_drive_file_id) {
+      pdfBuffer = await getCachedDrivePdfBuffer(tb.google_drive_file_id);
+    } else if (String(tb.file_path || '').startsWith('gdrive://')) {
+      const gdriveFileId = String(tb.file_path).replace('gdrive://', '').trim();
+      pdfBuffer = await getCachedDrivePdfBuffer(gdriveFileId);
     } else {
       // Check if linked in google_drive_materials
-      const gMatRes = await pool.query(`SELECT * FROM google_drive_materials WHERE file_name = $1 OR original_file_name = $1 LIMIT 1`, [tb.book_name]);
+      const gMatRes = await pool.query(
+        `SELECT * FROM google_drive_materials WHERE file_name = $1 OR original_file_name = $1 LIMIT 1`,
+        [tb.book_name]
+      );
       if (gMatRes.rows.length > 0) {
         materialId = gMatRes.rows[0].id;
         materialRow = gMatRes.rows[0];
         pdfBuffer = await getCachedDrivePdfBuffer(materialRow.google_drive_file_id);
       } else {
-        throw new Error(`Textbook PDF file not found at path: ${tb.file_path}`);
+        throw new Error(`Textbook PDF not found in application storage or Google Drive (path: ${tb.file_path || 'unset'}).`);
       }
     }
   }

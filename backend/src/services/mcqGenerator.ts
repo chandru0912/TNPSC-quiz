@@ -346,12 +346,32 @@ export const MCQ_RESPONSE_SCHEMA = {
   required: ['questions'],
 };
 
+export interface McqBatchProgressInfo {
+  batchNumber: number;
+  totalBatches: number;
+  requestedCount: number;
+  generatedCount: number;
+  progressPct: number;
+  milestone: string;
+  apiStatus: 'submitting' | 'received' | 'retrying' | 'failed';
+  jsonStatus: 'pending' | 'parsed' | 'validated' | 'parse_error';
+}
+
+export interface McqGenerationControlOptions {
+  onBatchProgress?: (info: McqBatchProgressInfo) => void;
+  onBatchCheckpoint?: (acceptedSoFar: GeneratedMcqItem[]) => void;
+  initialAcceptedQuestions?: GeneratedMcqItem[];
+  shouldCancel?: () => boolean;
+  maxTotalDurationMs?: number;
+}
+
 /**
  * Generates exam-standard MCQs strictly grounded in Samacheer Kalvi textbook content.
  */
 export async function generateMcqs(
   req: McqGenerationRequest,
-  onProgress?: (progressPct: number, message: string) => void
+  onProgress?: (progressPct: number, message: string) => void,
+  control?: McqGenerationControlOptions
 ): Promise<McqGenerationResult> {
   const isTamil = req.language === 'tamil';
   const targetCount = Math.max(5, Math.min(200, req.count || 20));
@@ -385,7 +405,9 @@ export async function generateMcqs(
     textbookId: req.textbookId,
   });
 
-  const acceptedQuestions: GeneratedMcqItem[] = [];
+  const acceptedQuestions: GeneratedMcqItem[] = Array.isArray(control?.initialAcceptedQuestions)
+    ? [...control.initialAcceptedQuestions]
+    : [];
   const coveredTopicsSet = new Set<string>();
   const rejectedSamples: Array<{ question: string; score: number; reasons: string[] }> = [];
   const minQualityScore = Math.max(60, Math.min(95, Number(req.minQualityScore ?? 85)));
@@ -431,32 +453,58 @@ export async function generateMcqs(
 
   const systemPrompt = isTamil
     ? `நீங்கள் ஒரு மூத்த TNPSC போட்டித் தேர்வு வினாத்தாள் வடிவமைப்பாளர் (TNPSC Group 1/2/2A/4 Competitive Exam Author).
-கொடுக்கப்பட்டுள்ள தமிழ்நாடு சமச்சீர் கல்வி பாடநூல் PDF உள்ளடக்கத்தை மட்டுமே அடிப்படையாகக் கொண்டு, போட்டித் தேர்வு தரத்திலான கொள்குறி வினாக்களை (MCQs) JSON வடிவில் வழங்க வேண்டும்.
+கொடுக்கப்பட்டுள்ள தமிழ்நாடு சமச்சீர் கல்வி பாடநூல் PDF உள்ளடக்கத்தை மட்டுமே அடிப்படையாகக் கொண்டு, உண்மையான TNPSC போட்டித் தேர்வு தரத்திலான கொள்குறி வினாக்களை (MCQs) JSON வடிவில் வழங்க வேண்டும்.
 
 கண்டிப்பான விதிகள்:
-1. PDF மட்டுமே ஆதாரம்: கொடுக்கப்பட்ட PDF உள்ளடக்கத்தில் உள்ள உண்மைகளை மட்டுமே பயன்படுத்த வேண்டும். வெளிப்புற தகவல்கள் அல்லது கற்பனை உண்மைகள் கூடாது.
-2. TNPSC போட்டித் தேர்வு தரம்: மிக எளிமையான ஒரு வரி வினாக்களைத் தவிர்த்து, கருத்துசார்ந்த (Conceptual), பகுப்பாய்வு (Analytical), கூற்று-காரணம் (Assertion-Reason), கூற்று அடிப்படையிலான (Statement-Based), பொருத்துக (Match the Following), காரணம்-விளைவு (Cause & Effect), ஒப்பீடு (Comparison), அறிவியல் தத்துவம் (Scientific Principle), சூழ்நிலை அடிப்படையிலான (Situation-Based), சரியான/தவறான கூற்று வினாக்களை உருவாக்கவும்.
-3. ஒவ்வொரு வினாவிற்கும் 4 தனித்துவமான மற்றும் சிந்திக்க வைக்கும் விடைகள் (A, B, C, D), ஒரே ஒரு சரியான விடை (0..3), பாடநூல் ஆதார விளக்கவுரை, topic, questionType, difficulty (Easy/Moderate/Difficult/Advanced), மற்றும் [PDF Page N] sourcePage எண் அவசியம்.
-4. ஒரே வினாவையோ அல்லது ஒரே கருத்தைச் சோதிக்கும் வினாவையோ மீண்டும் உருவாக்கக் கூடாது.
-5. எதிர்மாறு வினாக்கள் (Reverse Questions) தடை: ஏற்கனவே உருவாக்கப்பட்ட வினாவின் விடையை புதிய வினாவாக மாற்றக் கூடாது.
+1. தூய TNPSC தேர்வு வினா (ZERO TEXTBOOK META-PHRASES): வினாவில் ஒருபோதும் "பாடநூலின்படி", "இப்பாடத்தில்", "அலகு 1-இன்படி", "கொடுக்கப்பட்ட பாடத்தில்", "பாடநூலின் தகவல் துளிகளின்படி" போன்ற அறிமுகச் சொற்றொடர்களைப் பயன்படுத்தக் கூடாது. உண்மையான TNPSC தேர்வு வினாவைப் போல நேரடியாகவும் இயல்பாகவும் எழுதவும்.
+2. PDF மட்டுமே ஆதாரம்: கொடுக்கப்பட்ட PDF உள்ளடக்கத்தில் உள்ள உண்மைகளை மட்டுமே பயன்படுத்த வேண்டும். வெளிப்புற தகவல்கள் அல்லது கற்பனை உண்மைகள் கூடாது.
+3. சமநிலையான TNPSC வினா வகைகள்: அடிப்படை அறிவு (20%), கருத்துப் புரிதல் (30%), பயன்பாடு (25%), பகுப்பாய்வு / உயர்நிலைச் சிந்தனை (25%) — கருத்துசார்ந்த, பகுப்பாய்வு, கூற்று-காரணம், கூற்று அடிப்படையிலான, பொருத்துக, காரணம்-விளைவு, ஒப்பீடு, அறிவியல் தத்துவம், சரியான/தவறான கூற்று வினாக்களை சமநிலையுடன் உருவாக்கவும்.
+4. ஒவ்வொரு வினாவிற்கும் 4 தனித்துவமான, சிந்திக்க வைக்கும், ஒரே இலக்கண வடிவிலான விடைகள் (A, B, C, D), ஒரே ஒரு சரியான விடை (0..3), ஆதார விளக்கவுரை, topic, questionType, difficulty (Easy/Moderate/Difficult/Advanced), மற்றும் [PDF Page N] sourcePage எண் அவசியம்.
+5. ஒரே வினாவையோ, மாற்றி எழுதப்பட்ட வினாவையோ, அல்லது எதிர்மாறு வினாக்களையோ (Reverse Questions) உருவாக்கக் கூடாது.
 6. JSON மட்டுமே: { "questions": [ { "question": "...", "options": ["...","...","...","..."], "correctAnswer": 0, "explanation": "...", "difficulty": "Moderate", "questionType": "Analytical", "topic": "...", "sourcePage": 12 } ] }`
     : `You are a Senior TNPSC Competitive Examination MCQ Item Writer and Psychometrician (Group 1, Group 2, Group 2A, Group 4 standard).
-Generate high-quality, conceptually rich TNPSC Multiple Choice Questions STRICTLY and EXCLUSIVELY from the provided Samacheer Kalvi textbook PDF text.
+Generate premium, authentic TNPSC Multiple Choice Questions grounded STRICTLY in the provided Samacheer Kalvi textbook PDF text.
 
-STRICT RULES:
-1. PDF-ONLY SOURCE OF TRUTH (FACT-FIRST WORKFLOW): Follow strictly: PDF Content -> Source Fact Extraction -> Topic Identification -> Question Construction -> Option Generation -> Correct Answer Validation. NEVER generate a question by starting from an answer. Use ONLY facts, definitions, dates, names, and numbers explicitly present in the provided PDF text. NEVER invent facts.
-2. TNPSC COMPETITIVE STANDARD: Generate a balanced mix of high-rigor TNPSC patterns: Conceptual, Analytical, Logical Application, Statement-Based, Assertion-Reason, Match the Following, Cause and Effect, Comparison, Chronological Ordering, Scientific Principle, Situation-Based, Correct/Incorrect Statement, and Multi-Concept questions. AVOID very basic one-line recall questions, obvious filler distractors, or lazy "All of the above" / "None of the above" unless genuinely required by statement analysis.
-3. DIFFICULTY DISTRIBUTION & LANGUAGE QUALITY: Follow the requested Easy (15%) / Medium (35%) / Hard (35%) / Advanced (15%) distribution strictly within the selected syllabus. Maintain flawless English/Tamil grammar and subject terminology with zero unintended mixed-language artifacts.
-4. FORMAT: Every question MUST have a clear interrogative stem ending with '?', 4 distinct plausible options (A, B, C, D), 1 unambiguous correctAnswer index (0..3), a detailed PDF-supported explanation, questionType, difficulty, topic label, and exact sourcePage integer from [PDF Page N].
-5. STRICT DUPLICATE & REVERSE-QUESTION PROHIBITION: NEVER repeat or paraphrase existing questions, and NEVER create a new question by inverting a previous question's answer (e.g., Q1 "SI unit of length -> Metre" must NEVER spawn Q2 "Which quantity is measured in metres? -> Length").
-6. Output ONLY valid JSON: { "questions": [ { "question": "...", "options": ["...","...","...","..."], "correctAnswer": 0, "explanation": "...", "difficulty": "Moderate", "questionType": "Statement-Based", "topic": "...", "sourcePage": 12 } ] }`;
+MANDATORY PURE-TNPSC QUESTION WRITING RULES:
+1. ZERO TEXTBOOK / UNIT / LESSON META-PHRASES (HARD REJECTION RULE):
+   - NEVER write phrases like "According to Unit 1...", "Based on Lesson 1...", "In the textbook...", "From the textbook...", "According to the textbook's Fast Facts...", "As described in the chapter...", "In the scenario described in the textbook...", "From the given passage...", or "Which of the following is mentioned in this lesson?".
+   - Write ONLY the pure, standalone competitive exam question.
+   - BAD: "According to Unit 1, Measurements and SI Units, which prefix represents one-billionth?"
+   - GOOD: "Which of the following SI prefixes represents one-billionth?"
+   - BAD: "How is 'length' formally defined in the textbook?"
+   - GOOD: "Which of the following statements accurately defines length as a physical quantity?"
+2. STRICT SOURCE GROUNDING: Use ONLY facts, definitions, formulas, dates, names, and relationships present in the provided PDF text. NEVER invent unsupported facts. Do NOT rely on fictional classroom story character names (e.g., "Anitha and Babu in a bus") unless testing the underlying scientific principle directly in pure exam wording.
+3. BALANCED COMPETITIVE QUESTION TYPES: Target ~20% Basic Knowledge, ~30% Conceptual Understanding, ~25% Application, ~25% Analytical / Higher-Order Thinking across suitable formats: Conceptual, Factual, Application, Analytical, Statement-Based, Correct/Incorrect Statements, Match the Following, Classification, Cause and Effect, Scientific Principles, Numerical/Practical Applications, and Assertion-Reason.
+4. HIGH-QUALITY DISTRACTORS: All 4 options (A, B, C, D) must be plausible, conceptually related, grammatically parallel, and roughly balanced in length. NEVER use filler distractors or lazy "All of the above" / "None of the above" unless a statement-evaluation format specifically warrants it.
+5. ZERO DUPLICATES & ZERO REVERSE QUESTIONS: Never repeat, paraphrase, rearrange options of, or invert a previous Q->A pair (e.g., Q1 "SI prefix for 10^-9 -> Nano" must NEVER spawn Q2 "What fraction does Nano represent? -> 10^-9").
+6. Output ONLY valid JSON: { "questions": [ { "question": "...", "options": ["...","...","...","..."], "correctAnswer": 0, "explanation": "...", "difficulty": "Moderate", "questionType": "Conceptual", "topic": "...", "sourcePage": 12 } ] }`;
 
-  // Generate in bounded batches to prevent token truncation and stay within serverless timeouts
-  let batchSize = req.provider === 'gemini' ? Math.min(12, targetCount) : Math.min(20, targetCount);
+  // Generate in focused batches (18 per batch for Gemini -> high conceptual rigor + fast turnaround)
+  // with configurable overall timeout and fail-fast on permanent provider errors.
+  let batchSize = req.provider === 'gemini' ? Math.min(18, targetCount) : Math.min(20, targetCount);
+  const initialTotalBatches = Math.max(1, Math.ceil(targetCount / Math.max(5, batchSize)));
   let attempts = 0;
-  const maxAttempts = Math.ceil(targetCount / Math.max(5, batchSize)) * 3 + 2;
+  const maxAttempts = initialTotalBatches * 2 + 2;
+  const generationStartedAt = Date.now();
+  const maxTotalDurationMs =
+    control?.maxTotalDurationMs ?? Math.min(480_000, Math.max(120_000, targetCount * 5_000));
 
   while (acceptedQuestions.length < targetCount && attempts < maxAttempts) {
+    if (control?.shouldCancel?.()) {
+      throw new Error('MCQ generation cancelled by administrator.');
+    }
+    if (Date.now() - generationStartedAt > maxTotalDurationMs) {
+      if (acceptedQuestions.length > 0) {
+        console.warn(
+          `[MCQ Generation] Overall timeout (${maxTotalDurationMs}ms) reached with ${acceptedQuestions.length}/${targetCount} verified MCQs; finalizing partial batch.`
+        );
+        break;
+      }
+      throw new Error(
+        `Gemini MCQ generation timed out after ${Math.round(maxTotalDurationMs / 1000)}s with 0 generated questions. Click Retry Failed Stage to retry.`
+      );
+    }
+
     attempts++;
     const needed = targetCount - acceptedQuestions.length;
     const extraBuffer =
@@ -464,12 +512,21 @@ STRICT RULES:
         ? 2
         : 0;
     const currentBatchCount = Math.min(batchSize, needed + extraBuffer);
+    const estTotalBatches = Math.max(attempts, Math.ceil(targetCount / Math.max(5, batchSize)));
 
-    const progressPct = Math.min(90, Math.round(20 + (acceptedQuestions.length / targetCount) * 70));
-    onProgress?.(
+    const progressPct = Math.min(82, Math.round(25 + (acceptedQuestions.length / targetCount) * 55));
+    const milestoneMsg = `Batch ${attempts}/${estTotalBatches}: Requesting ${currentBatchCount} MCQs (${acceptedQuestions.length}/${targetCount} verified)`;
+    onProgress?.(progressPct, milestoneMsg);
+    control?.onBatchProgress?.({
+      batchNumber: attempts,
+      totalBatches: estTotalBatches,
+      requestedCount: targetCount,
+      generatedCount: acceptedQuestions.length,
       progressPct,
-      `Generating & validating PDF-grounded batch (${acceptedQuestions.length}/${targetCount} approved)...`
-    );
+      milestone: milestoneMsg,
+      apiStatus: 'submitting',
+      jsonStatus: 'pending',
+    });
 
     const uncoveredTopics = effectiveChecklist.filter((t) => !coveredTopicsSet.has(t));
     const priorityTopics = uncoveredTopics.length > 0 ? uncoveredTopics : effectiveChecklist;
@@ -500,6 +557,14 @@ ${priorityTopics.map((t, i) => `${i + 1}. ${t}`).join('\n')}
 ${
   alreadyUsedSamples.length > 0
     ? `\nALREADY COVERED QUESTIONS & ANSWERS (STRICTLY DO NOT REPEAT, PARAPHRASE, OR REVERSE-GENERATE FROM THESE ANSWERS):\n${alreadyUsedSamples.join('\n')}\n`
+    : ''
+}
+${
+  rejectedSamples.length > 0
+    ? `\nREGENERATION QUALITY FEEDBACK (DO NOT REPEAT THESE PRIOR REJECTION ERRORS):\n${rejectedSamples
+        .slice(-6)
+        .map((r) => `- Rejected (score ${r.score}/100): ${r.reasons.join('; ')}`)
+        .join('\n')}\n`
     : ''
 }
 SOURCE TEXTBOOK PDF CONTENT (the ONLY permitted factual source):
@@ -636,9 +701,45 @@ Respond strictly in JSON:
         markTopicCovered(candidate.topic, candidate.question);
         acceptedQuestions.push(candidate);
       }
+
+      const afterBatchPct = Math.min(88, Math.round(30 + (acceptedQuestions.length / targetCount) * 58));
+      control?.onBatchCheckpoint?.([...acceptedQuestions]);
+      control?.onBatchProgress?.({
+        batchNumber: attempts,
+        totalBatches: estTotalBatches,
+        requestedCount: targetCount,
+        generatedCount: acceptedQuestions.length,
+        progressPct: afterBatchPct,
+        milestone: `Batch ${attempts}/${estTotalBatches} validated (${acceptedQuestions.length}/${targetCount} MCQs ready)`,
+        apiStatus: 'received',
+        jsonStatus: 'validated',
+      });
     } catch (err: any) {
       lastError = err instanceof Error ? err : new Error(String(err?.message || err));
       console.error(`[MCQ Generation] Batch attempt ${attempts} failed:`, lastError.message);
+      const errType = String((err as any)?.errorType || '').toLowerCase();
+      const isPermanentError =
+        errType === 'invalid_api_key' ||
+        errType === 'missing_api_key' ||
+        errType === 'model_not_found' ||
+        /api key not valid|invalid api key|permission_denied|401|403/i.test(lastError.message);
+
+      control?.onBatchProgress?.({
+        batchNumber: attempts,
+        totalBatches: estTotalBatches,
+        requestedCount: targetCount,
+        generatedCount: acceptedQuestions.length,
+        progressPct: Math.min(82, Math.round(25 + (acceptedQuestions.length / targetCount) * 55)),
+        milestone: isPermanentError
+          ? `Permanent provider error: ${lastError.message}`
+          : `Batch ${attempts} error (retrying): ${lastError.message}`,
+        apiStatus: isPermanentError ? 'failed' : 'retrying',
+        jsonStatus: err instanceof GeminiJsonParseError ? 'parse_error' : 'pending',
+      });
+
+      if (isPermanentError) {
+        throw lastError;
+      }
       if (err instanceof GeminiJsonParseError || /invalid JSON/i.test(lastError.message)) {
         batchSize = Math.max(5, Math.floor(batchSize / 2));
       }

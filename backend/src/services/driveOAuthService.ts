@@ -256,17 +256,71 @@ export function resolveSafeFrontendOrigin(candidateOrigin?: string | null): stri
   return isProductionRuntime() ? PRODUCTION_BACKEND_URL : DEFAULT_LOCAL_FRONTEND_URL;
 }
 
+interface EncryptionKeyCandidate {
+  source: string;
+  key: Buffer;
+  isDedicatedPrimary: boolean;
+}
+
+function deriveAes256Key(raw: string): Buffer {
+  return crypto.createHash('sha256').update(raw).digest();
+}
+
 function getEncryptionKey(): Buffer {
   const raw =
     cleanEnvValue(process.env.GOOGLE_TOKEN_ENCRYPTION_KEY) ||
     cleanEnvValue(process.env.ADMIN_JWT_SECRET) ||
     'tnpsc_study_hub_drive_oauth_fallback_key_2026';
-  return crypto.createHash('sha256').update(raw).digest();
+  return deriveAes256Key(raw);
 }
 
-export function encryptTokenValue(plaintext: string): { ciphertext: string; iv: string; authTag: string } {
+/**
+ * Ordered key ring for backward-compatible token decryption across deployments
+ * and environment key rotations (never logs or exposes raw key material).
+ */
+function getDecryptionKeyRing(): EncryptionKeyCandidate[] {
+  const candidates: Array<{ source: string; raw: string; isDedicatedPrimary: boolean }> = [];
+  const dedicated = cleanEnvValue(process.env.GOOGLE_TOKEN_ENCRYPTION_KEY);
+  const previous = cleanEnvValue(process.env.GOOGLE_TOKEN_ENCRYPTION_KEY_PREVIOUS);
+  const adminSecret = cleanEnvValue(process.env.ADMIN_JWT_SECRET);
+  const jwtSecret = cleanEnvValue(process.env.JWT_SECRET);
+
+  if (dedicated) candidates.push({ source: 'GOOGLE_TOKEN_ENCRYPTION_KEY', raw: dedicated, isDedicatedPrimary: true });
+  if (previous) candidates.push({ source: 'GOOGLE_TOKEN_ENCRYPTION_KEY_PREVIOUS', raw: previous, isDedicatedPrimary: false });
+  if (adminSecret) candidates.push({ source: 'ADMIN_JWT_SECRET', raw: adminSecret, isDedicatedPrimary: false });
+  if (jwtSecret) candidates.push({ source: 'JWT_SECRET', raw: jwtSecret, isDedicatedPrimary: false });
+  // Legacy compatibility keys used by earlier deployments when GOOGLE_TOKEN_ENCRYPTION_KEY was unset
+  candidates.push({
+    source: 'legacy_drive_oauth_fallback',
+    raw: 'tnpsc_study_hub_drive_oauth_fallback_key_2026',
+    isDedicatedPrimary: false,
+  });
+  candidates.push({
+    source: 'legacy_admin_jwt_fallback',
+    raw: 'tnpsc_quiz_admin_jwt_secret_key_2026',
+    isDedicatedPrimary: false,
+  });
+
+  const seen = new Set<string>();
+  const ring: EncryptionKeyCandidate[] = [];
+  for (const item of candidates) {
+    if (!item.raw || seen.has(item.raw)) continue;
+    seen.add(item.raw);
+    ring.push({
+      source: item.source,
+      key: deriveAes256Key(item.raw),
+      isDedicatedPrimary: item.isDedicatedPrimary,
+    });
+  }
+  return ring;
+}
+
+export function encryptTokenValue(
+  plaintext: string,
+  overrideKey?: Buffer
+): { ciphertext: string; iv: string; authTag: string } {
   const iv = crypto.randomBytes(12);
-  const cipher = crypto.createCipheriv('aes-256-gcm', getEncryptionKey(), iv);
+  const cipher = crypto.createCipheriv('aes-256-gcm', overrideKey || getEncryptionKey(), iv);
   const encrypted = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
   const authTag = cipher.getAuthTag();
   return {
@@ -276,18 +330,39 @@ export function encryptTokenValue(plaintext: string): { ciphertext: string; iv: 
   };
 }
 
+export function decryptTokenValueWithKeyInfo(
+  ciphertext: string,
+  ivB64: string,
+  authTagB64: string
+): { plaintext: string; matchedKey: Buffer; keySource: string; isDedicatedPrimary: boolean } {
+  const ring = getDecryptionKeyRing();
+  const iv = Buffer.from(ivB64, 'base64');
+  const authTag = Buffer.from(authTagB64, 'base64');
+  const data = Buffer.from(ciphertext, 'base64');
+
+  let lastErr: unknown = null;
+  for (const candidate of ring) {
+    try {
+      const decipher = crypto.createDecipheriv('aes-256-gcm', candidate.key, iv);
+      decipher.setAuthTag(authTag);
+      const decrypted = Buffer.concat([decipher.update(data), decipher.final()]).toString('utf8');
+      if (decrypted) {
+        return {
+          plaintext: decrypted,
+          matchedKey: candidate.key,
+          keySource: candidate.source,
+          isDedicatedPrimary: candidate.isDedicatedPrimary,
+        };
+      }
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr || new Error('Token decryption failed across all configured keys.');
+}
+
 export function decryptTokenValue(ciphertext: string, ivB64: string, authTagB64: string): string {
-  const decipher = crypto.createDecipheriv(
-    'aes-256-gcm',
-    getEncryptionKey(),
-    Buffer.from(ivB64, 'base64')
-  );
-  decipher.setAuthTag(Buffer.from(authTagB64, 'base64'));
-  const decrypted = Buffer.concat([
-    decipher.update(Buffer.from(ciphertext, 'base64')),
-    decipher.final(),
-  ]);
-  return decrypted.toString('utf8');
+  return decryptTokenValueWithKeyInfo(ciphertext, ivB64, authTagB64).plaintext;
 }
 
 function getStateSigningSecret(): string {
@@ -745,15 +820,38 @@ export async function getAuthenticatedDriveClient(options?: {
   }
 
   const conn = res.rows[0];
-  const refreshToken = decryptTokenValue(
-    conn.encrypted_refresh_token,
-    conn.refresh_token_iv,
-    conn.refresh_token_auth_tag
-  );
-  const accessToken =
-    conn.encrypted_access_token && conn.access_token_iv && conn.access_token_auth_tag
-      ? decryptTokenValue(conn.encrypted_access_token, conn.access_token_iv, conn.access_token_auth_tag)
-      : undefined;
+  let refreshToken: string;
+  let accessToken: string | undefined;
+  let persistEncryptionKey: Buffer = getEncryptionKey();
+  try {
+    const decryptedRefresh = decryptTokenValueWithKeyInfo(
+      conn.encrypted_refresh_token,
+      conn.refresh_token_iv,
+      conn.refresh_token_auth_tag
+    );
+    refreshToken = decryptedRefresh.plaintext;
+    // If GOOGLE_TOKEN_ENCRYPTION_KEY is explicitly configured, migrate to it;
+    // otherwise preserve the matched key so shared DB stays readable across environments.
+    persistEncryptionKey = cleanEnvValue(process.env.GOOGLE_TOKEN_ENCRYPTION_KEY)
+      ? getEncryptionKey()
+      : decryptedRefresh.matchedKey;
+
+    accessToken =
+      conn.encrypted_access_token && conn.access_token_iv && conn.access_token_auth_tag
+        ? decryptTokenValueWithKeyInfo(
+            conn.encrypted_access_token,
+            conn.access_token_iv,
+            conn.access_token_auth_tag
+          ).plaintext
+        : undefined;
+  } catch {
+    const err: any = new Error(
+      'Google Drive authorization needs to be renewed (stored token encryption key mismatch). Click "Connect Google Drive" in Admin Panel → Google Drive to reconnect.'
+    );
+    err.statusCode = 401;
+    err.uiStatus = 'REAUTHORIZATION_REQUIRED';
+    throw err;
+  }
 
   const cfg = validateDriveOAuthConfig();
   const oauth2Client = options?.oauthClientFactory
@@ -773,8 +871,12 @@ export async function getAuthenticatedDriveClient(options?: {
     try {
       const refreshed = await oauth2Client.refreshAccessToken();
       const newCreds = refreshed.credentials;
-      const newAccess = newCreds.access_token ? encryptTokenValue(newCreds.access_token) : null;
-      const newRefresh = newCreds.refresh_token ? encryptTokenValue(newCreds.refresh_token) : null;
+      const newAccess = newCreds.access_token
+        ? encryptTokenValue(newCreds.access_token, persistEncryptionKey)
+        : null;
+      const newRefresh = newCreds.refresh_token
+        ? encryptTokenValue(newCreds.refresh_token, persistEncryptionKey)
+        : encryptTokenValue(refreshToken, persistEncryptionKey);
 
       await pool.query(
         `UPDATE google_drive_connections

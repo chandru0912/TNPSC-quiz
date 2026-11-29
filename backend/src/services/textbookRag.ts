@@ -1,4 +1,5 @@
 import pool from '../db';
+import { getMappedTextbookSubjects } from './mcqCascadeService';
 import { isFrontOrBackMatterPage, normalizeTamilPdfText } from './pdfProcessor';
 import { extractBilingualKeywords } from './textbookIndexingService';
 
@@ -737,11 +738,14 @@ export async function discoverLessonsInScope(params: {
         `(LOWER(subject) LIKE '%tamil%' OR LOWER(medium) = 'tamil' OR LOWER(file_path) LIKE '%tamil%' OR LOWER(book_name) LIKE '%tamil%')`
       );
     } else if (subject) {
-      conditions.push(
-        `(LOWER(subject) = LOWER($${pIdx}) OR LOWER(subject) LIKE '%' || LOWER($${pIdx}) || '%')`
-      );
-      vals.push(subject);
-      pIdx++;
+      const mappedSubjects = getMappedTextbookSubjects(subject, unitId || 1, lessonTitle);
+      const subjectPatterns = Array.from(new Set([subject.toLowerCase(), ...mappedSubjects.map((s) => s.toLowerCase())]));
+      const subClauses = subjectPatterns.map(() => {
+        const idx = pIdx++;
+        return `(LOWER(subject) = $${idx} OR LOWER(subject) LIKE '%' || $${idx} || '%')`;
+      });
+      conditions.push(`(${subClauses.join(' OR ')})`);
+      vals.push(...subjectPatterns);
       if (medium) {
         conditions.push(`LOWER(medium) = LOWER($${pIdx++})`);
         vals.push(medium);
