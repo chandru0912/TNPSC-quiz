@@ -304,6 +304,7 @@ export function classifyApiError(
   const backendMessage =
     (typeof data?.message === 'string' && data.message.trim()) ||
     (typeof data?.error === 'string' && data.error.trim()) ||
+    (typeof data?.error?.details === 'string' && data.error.details.trim()) ||
     '';
 
   const target = endpointLabel ? ` (${endpointLabel})` : '';

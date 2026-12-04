@@ -1,5 +1,9 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react';
 import * as THREE from 'three';
+import {
+  createLiveCodingMonitorTexture,
+  type LiveCodingMonitorHandle,
+} from './orbitMonitorCodeEngine';
 
 export type OrbitDepartmentId =
   | 'central_orbit'
@@ -33,6 +37,7 @@ export type OrbitAgentId =
 
 export type OrbitAgentStatus =
   | 'IDLE'
+  | 'QUEUED'
   | 'WORKING'
   | 'VERIFYING'
   | 'PROCESSING'
@@ -41,7 +46,11 @@ export type OrbitAgentStatus =
   | 'PUBLISHING'
   | 'COMPLETED'
   | 'FAILED'
-  | 'PAUSED';
+  | 'PAUSED'
+  | 'CANCEL_REQUESTED'
+  | 'CANCELLED'
+  | 'BLOCKED'
+  | 'TIMED_OUT';
 
 export interface SceneDepartment {
   departmentId: OrbitDepartmentId;
@@ -75,12 +84,41 @@ interface ThreeAspirantOrbitSceneProps {
   connectionLost?: boolean;
 }
 
+// Exact calibrated 3D world geometry matched to /assets/tnpsc-exact-office-room.jpg (1376x768)
+const OFFICE_BG_ASPECT = 1376 / 768;
+const OFFICE_RING_CENTER_U = 0.5168; // Shared horizontal center of ceiling ring & floor neon ring
+const BASE_CAMERA_FOV = 45;
+const CAMERA_POS_Y = 5.15;
+const CAMERA_POS_Z = 21.8;
+const CAMERA_LOOK_Y = 2.4;
+const FLOOR_RING_RADIUS = 12.0;
+const CEILING_RING_Y = 7.77;
+const DEPT_ORBIT_RADIUS = 8.1; // Circular orbit path for the 4 department tables inside the floor ring
+const ORBIT_ANGULAR_SPEED = 0.14; // Smooth continuous 360° rotation speed (rad/s)
+
+// Evenly spaced 90° orbital coordinates around the exact floor ring center (0, 0, 0)
 const ISLAND_COORDS: Record<OrbitDepartmentId, { x: number; z: number; hex: number }> = {
-  central_orbit: { x: 0, z: 0, hex: 0x38bdf8 },
-  dept_question_bank: { x: -7.8, z: -6.4, hex: 0xf59e0b },
-  dept_study_notes: { x: 7.8, z: -6.4, hex: 0x22d3ee },
-  dept_mock_tests: { x: -7.8, z: 6.4, hex: 0x818cf8 },
-  dept_previous_papers: { x: 7.8, z: 6.4, hex: 0x34d399 },
+  central_orbit: { x: 0, z: 0, hex: 0x00d9ff },
+  dept_question_bank: {
+    x: Math.cos((-3 * Math.PI) / 4) * DEPT_ORBIT_RADIUS,
+    z: Math.sin((-3 * Math.PI) / 4) * DEPT_ORBIT_RADIUS,
+    hex: 0xf59e0b,
+  },
+  dept_study_notes: {
+    x: Math.cos(-Math.PI / 4) * DEPT_ORBIT_RADIUS,
+    z: Math.sin(-Math.PI / 4) * DEPT_ORBIT_RADIUS,
+    hex: 0x22d3ee,
+  },
+  dept_mock_tests: {
+    x: Math.cos((3 * Math.PI) / 4) * DEPT_ORBIT_RADIUS,
+    z: Math.sin((3 * Math.PI) / 4) * DEPT_ORBIT_RADIUS,
+    hex: 0x865bff,
+  },
+  dept_previous_papers: {
+    x: Math.cos(Math.PI / 4) * DEPT_ORBIT_RADIUS,
+    z: Math.sin(Math.PI / 4) * DEPT_ORBIT_RADIUS,
+    hex: 0x34d399,
+  },
 };
 
 const ACTIVE_STATUSES = new Set<OrbitAgentStatus>([
@@ -95,7 +133,7 @@ function getStatusColorHex(status: OrbitAgentStatus): number {
   switch (status) {
     case 'WORKING':
     case 'PROCESSING':
-      return 0x38bdf8;
+      return 0x00d9ff;
     case 'VERIFYING':
       return 0xa78bfa;
     case 'STAGING':
@@ -105,8 +143,14 @@ function getStatusColorHex(status: OrbitAgentStatus): number {
     case 'COMPLETED':
       return 0x10b981;
     case 'FAILED':
+    case 'TIMED_OUT':
       return 0xef4444;
+    case 'CANCEL_REQUESTED':
+    case 'CANCELLED':
+      return 0xf97316;
     case 'PAUSED':
+    case 'BLOCKED':
+    case 'QUEUED':
       return 0x64748b;
     default:
       return 0x38bdf8;
@@ -141,18 +185,6 @@ function createHexagonShape(radius: number): THREE.Shape {
   return s;
 }
 
-interface ProjectedLabel {
-  departmentId: OrbitDepartmentId;
-  name: string;
-  accentColor: string;
-  status: OrbitAgentStatus;
-  activeAgents: number;
-  totalAgents: number;
-  x: number;
-  y: number;
-  visible: boolean;
-}
-
 export const ThreeAspirantOrbitScene: React.FC<ThreeAspirantOrbitSceneProps> = ({
   departments,
   agents,
@@ -165,8 +197,9 @@ export const ThreeAspirantOrbitScene: React.FC<ThreeAspirantOrbitSceneProps> = (
   const mountRef = useRef<HTMLDivElement>(null);
   const [webglFailed, setWebglFailed] = useState(false);
   const [force2D, setForce2D] = useState(false);
-  const [labels, setLabels] = useState<ProjectedLabel[]>([]);
+  const [autoRotate, setAutoRotate] = useState(true);
   const [hoveredName, setHoveredName] = useState<string | null>(null);
+  const labelElsRef = useRef<Map<OrbitDepartmentId, HTMLButtonElement>>(new Map());
 
   const departmentsRef = useRef(departments);
   const agentsRef = useRef(agents);
@@ -174,6 +207,7 @@ export const ThreeAspirantOrbitScene: React.FC<ThreeAspirantOrbitSceneProps> = (
   const selectedAgentRef = useRef(selectedAgentId);
   const onSelectDeptRef = useRef(onSelectDepartment);
   const onSelectAgentRef = useRef(onSelectAgent);
+  const autoRotateRef = useRef(autoRotate);
 
   departmentsRef.current = departments;
   agentsRef.current = agents;
@@ -181,11 +215,13 @@ export const ThreeAspirantOrbitScene: React.FC<ThreeAspirantOrbitSceneProps> = (
   selectedAgentRef.current = selectedAgentId;
   onSelectDeptRef.current = onSelectDepartment;
   onSelectAgentRef.current = onSelectAgent;
+  autoRotateRef.current = autoRotate;
 
-  const resetCameraRef = useRef<(() => void) | null>(null);
+  const agentsStructureKey = agents.map((a) => a.agentId).join(',');
+  const resetOrbitRef = useRef<(() => void) | null>(null);
 
   const handleResetView = useCallback(() => {
-    resetCameraRef.current?.();
+    resetOrbitRef.current?.();
   }, []);
 
   useEffect(() => {
@@ -195,7 +231,11 @@ export const ThreeAspirantOrbitScene: React.FC<ThreeAspirantOrbitSceneProps> = (
 
     let renderer: THREE.WebGLRenderer;
     try {
-      renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, powerPreference: 'high-performance' });
+      renderer = new THREE.WebGLRenderer({
+        antialias: true,
+        alpha: true,
+        powerPreference: 'high-performance',
+      });
     } catch {
       setWebglFailed(true);
       return;
@@ -205,97 +245,108 @@ export const ThreeAspirantOrbitScene: React.FC<ThreeAspirantOrbitSceneProps> = (
     const height = container.clientHeight || 560;
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     renderer.setSize(width, height);
+    renderer.setClearColor(0x000000, 0); // Transparent canvas so exact reference office room shines at 100% clarity
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 1.15;
+    renderer.toneMappingExposure = 1.18;
     container.innerHTML = '';
     container.appendChild(renderer.domElement);
 
     const scene = new THREE.Scene();
-    scene.background = new THREE.Color(0x030612);
-    scene.fog = new THREE.FogExp2(0x030612, 0.015);
+    scene.background = null;
 
-    const camera = new THREE.PerspectiveCamera(40, width / height, 0.1, 200);
-    const orbitState = {
-      theta: Math.PI / 4,
-      phi: 0.92,
-      radius: 25.5,
-      targetTheta: Math.PI / 4,
-      targetPhi: 0.92,
-      targetRadius: 25.5,
+    // Camera locked to the exact perspective of /assets/tnpsc-exact-office-room.jpg
+    // Keeps the background static and guarantees ceiling ring, vertical tube, and floor ring stay pixel-aligned
+    const camera = new THREE.PerspectiveCamera(BASE_CAMERA_FOV, width / Math.max(1, height), 0.1, 140);
+    camera.position.set(0, CAMERA_POS_Y, CAMERA_POS_Z);
+    camera.lookAt(0, CAMERA_LOOK_Y, 0);
+
+    const syncCameraToOfficeBackdrop = (w: number, h: number) => {
+      const safeW = Math.max(1, w);
+      const safeH = Math.max(1, h);
+      const aspect = safeW / safeH;
+      const baseHalfTan = Math.tan(THREE.MathUtils.degToRad(BASE_CAMERA_FOV * 0.5));
+      let effFov = BASE_CAMERA_FOV;
+      let offsetPx = 0;
+
+      if (aspect >= OFFICE_BG_ASPECT) {
+        // object-fit: cover fits image width, cropping top & bottom
+        const visibleFracY = OFFICE_BG_ASPECT / aspect;
+        effFov = THREE.MathUtils.radToDeg(2 * Math.atan(baseHalfTan * visibleFracY));
+        offsetPx = (OFFICE_RING_CENTER_U - 0.5) * safeW;
+      } else {
+        // object-fit: cover fits image height, cropping left & right
+        effFov = BASE_CAMERA_FOV;
+        const renderedImgWidth = safeH * OFFICE_BG_ASPECT;
+        offsetPx = (OFFICE_RING_CENTER_U - 0.5) * renderedImgWidth;
+      }
+
+      camera.fov = effFov;
+      camera.aspect = aspect;
+      camera.setViewOffset(safeW, safeH, -offsetPx, 0, safeW, safeH);
+      camera.updateProjectionMatrix();
     };
 
-    const updateCameraPos = () => {
-      orbitState.theta += (orbitState.targetTheta - orbitState.theta) * 0.09;
-      orbitState.phi += (orbitState.targetPhi - orbitState.phi) * 0.09;
-      orbitState.radius += (orbitState.targetRadius - orbitState.radius) * 0.09;
-      const sinPhi = Math.sin(orbitState.phi);
-      camera.position.set(
-        orbitState.radius * sinPhi * Math.sin(orbitState.theta),
-        orbitState.radius * Math.cos(orbitState.phi),
-        orbitState.radius * sinPhi * Math.cos(orbitState.theta)
-      );
-      camera.lookAt(0, 0.4, 0);
-    };
-    resetCameraRef.current = () => {
-      orbitState.targetTheta = Math.PI / 4;
-      orbitState.targetPhi = 0.92;
-      orbitState.targetRadius = 25.5;
+    syncCameraToOfficeBackdrop(width, height);
+
+    let orbitAngle = 0;
+    let targetOrbitAngle = 0;
+    let runnerTime = 0;
+
+    resetOrbitRef.current = () => {
+      targetOrbitAngle = 0;
+      orbitAngle = 0;
+      runnerTime = 0;
     };
 
-    // Lighting — futuristic space glow
-    scene.add(new THREE.AmbientLight(0x8ba6d6, 0.85));
-    const keyLight = new THREE.DirectionalLight(0xdbeafe, 1.35);
-    keyLight.position.set(12, 24, 14);
+    // =========================================================================
+    // 1. BALANCED ARCHITECTURAL LIGHTING SYSTEM (Crisp & bright, NO heavy dark blur!)
+    // =========================================================================
+    scene.add(new THREE.AmbientLight(0xb8d4ff, 1.05));
+    scene.add(new THREE.HemisphereLight(0xdbeafe, 0x172554, 0.85));
+
+    const keyLight = new THREE.DirectionalLight(0xf0f9ff, 1.3);
+    keyLight.position.set(8, 10, 10);
     scene.add(keyLight);
 
-    const cyanFill = new THREE.PointLight(0x38bdf8, 4.5, 38);
-    cyanFill.position.set(0, 6.5, 0);
-    scene.add(cyanFill);
+    const centralBeamLight = new THREE.PointLight(0x00d9ff, 5.2, 34);
+    centralBeamLight.position.set(0, 5.5, 0);
+    scene.add(centralBeamLight);
 
-    const violetBack = new THREE.PointLight(0x818cf8, 2.2, 42);
-    violetBack.position.set(-14, 8, 12);
-    scene.add(violetBack);
+    const warmCeilingLight = new THREE.PointLight(0xffe4b5, 2.8, 28);
+    warmCeilingLight.position.set(0, 9.8, 0);
+    scene.add(warmCeilingLight);
 
-    // Starfield
-    const starCount = 1400;
-    const starPositions = new Float32Array(starCount * 3);
-    const starColors = new Float32Array(starCount * 3);
-    for (let i = 0; i < starCount; i++) {
-      const r = 45 + Math.random() * 65;
+    const accentLeft = new THREE.PointLight(0x3285ff, 2.4, 30);
+    accentLeft.position.set(-14, 6, -12);
+    scene.add(accentLeft);
+
+    const accentRight = new THREE.PointLight(0x865bff, 2.2, 30);
+    accentRight.position.set(14, 6, 12);
+    scene.add(accentRight);
+
+    const disposableTextures: THREE.Texture[] = [];
+
+    // Subtle floating holographic data motes inside the office hall
+    const moteCount = 120;
+    const motePos = new Float32Array(moteCount * 3);
+    for (let i = 0; i < moteCount; i++) {
+      const r = 2.5 + Math.random() * 11;
       const t = Math.random() * Math.PI * 2;
-      const p = Math.acos(2 * Math.random() - 1);
-      starPositions[i * 3] = r * Math.sin(p) * Math.cos(t);
-      starPositions[i * 3 + 1] = r * Math.cos(p);
-      starPositions[i * 3 + 2] = r * Math.sin(p) * Math.sin(t);
-
-      const tint = Math.random();
-      starColors[i * 3] = tint > 0.7 ? 0.65 : 0.88;
-      starColors[i * 3 + 1] = tint > 0.4 ? 0.88 : 0.94;
-      starColors[i * 3 + 2] = 1.0;
+      motePos[i * 3] = Math.cos(t) * r;
+      motePos[i * 3 + 1] = 0.6 + Math.random() * 7.8;
+      motePos[i * 3 + 2] = Math.sin(t) * r;
     }
-    const starGeo = new THREE.BufferGeometry();
-    starGeo.setAttribute('position', new THREE.BufferAttribute(starPositions, 3));
-    starGeo.setAttribute('color', new THREE.BufferAttribute(starColors, 3));
-    const starMat = new THREE.PointsMaterial({
-      size: 0.24,
-      vertexColors: true,
-      transparent: true,
-      opacity: 0.82,
-    });
-    const starField = new THREE.Points(starGeo, starMat);
-    scene.add(starField);
+    const moteGeo = new THREE.BufferGeometry();
+    moteGeo.setAttribute('position', new THREE.BufferAttribute(motePos, 3));
+    const moteField = new THREE.Points(
+      moteGeo,
+      new THREE.PointsMaterial({ color: 0x7dd3fc, size: 0.09, transparent: true, opacity: 0.5 })
+    );
+    scene.add(moteField);
 
-    // Subtle planetary curvature horizon in deep lower-left background (matching reference image)
-    const planetGeo = new THREE.SphereGeometry(28, 48, 32);
-    const planetMat = new THREE.MeshBasicMaterial({
-      color: 0x0a1a3a,
-      transparent: true,
-      opacity: 0.45,
-    });
-    const planetMesh = new THREE.Mesh(planetGeo, planetMat);
-    planetMesh.position.set(-34, -26, 22);
-    scene.add(planetMesh);
-
+    // =========================================================================
+    // 3. CENTRAL ORBIT HEADQUARTERS & 4 DEPARTMENT ISLANDS (Shared Origin 0,0,0)
+    // =========================================================================
     const clickables: THREE.Object3D[] = [];
     const islandGroups = new Map<OrbitDepartmentId, { group: THREE.Group; rim: THREE.Mesh; baseY: number }>();
     const bridgePulses: Array<{
@@ -305,6 +356,129 @@ export const ThreeAspirantOrbitScene: React.FC<ThreeAspirantOrbitSceneProps> = (
       end: THREE.Vector3;
       phase: number;
     }> = [];
+    const liveMonitors: LiveCodingMonitorHandle[] = [];
+    const monitorParticleFields: Array<{ points: THREE.Points; phase: number; baseY: number }> = [];
+
+    // Shared soft cyan/blue radial holographic halo texture reused across all 21 glass displays
+    const backlightCanvas = document.createElement('canvas');
+    backlightCanvas.width = 64;
+    backlightCanvas.height = 64;
+    const bCtx = backlightCanvas.getContext('2d');
+    if (bCtx) {
+      const grad = bCtx.createRadialGradient(32, 32, 4, 32, 32, 32);
+      grad.addColorStop(0, 'rgba(56, 189, 248, 0.34)');
+      grad.addColorStop(0.55, 'rgba(37, 99, 235, 0.14)');
+      grad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+      bCtx.fillStyle = grad;
+      bCtx.fillRect(0, 0, 64, 64);
+    }
+    const sharedBacklightTex = new THREE.CanvasTexture(backlightCanvas);
+    disposableTextures.push(sharedBacklightTex);
+
+    const buildAgentMonitor = (
+      deptId: OrbitDepartmentId,
+      agentIndex: number,
+      accentHex: number,
+      width: number,
+      height: number,
+      deskTopY: number,
+      posX: number,
+      posZ: number
+    ) => {
+      const group = new THREE.Group();
+      const hoverGap = 0.065;
+      const centerY = deskTopY + hoverGap + height / 2;
+      group.position.set(posX, centerY, posZ);
+
+      // Slim translucent holographic emitter bar resting cleanly on the desk surface
+      const emitterBar = new THREE.Mesh(
+        new THREE.BoxGeometry(width * 0.62, 0.02, 0.055),
+        new THREE.MeshBasicMaterial({
+          color: accentHex,
+          transparent: true,
+          opacity: 0.55,
+        })
+      );
+      emitterBar.position.set(0, -height / 2 - hoverGap + 0.01, 0);
+      group.add(emitterBar);
+
+      // Thin glowing neon holographic border outline (ZERO opaque black box!)
+      const edgeGeo = new THREE.EdgesGeometry(new THREE.BoxGeometry(width, height, 0.01));
+      const edgeMat = new THREE.LineBasicMaterial({
+        color: accentHex,
+        transparent: true,
+        opacity: 0.88,
+      });
+      const neonEdges = new THREE.LineSegments(edgeGeo, edgeMat);
+      group.add(neonEdges);
+
+      // Transparent holographic glass display (85-95% transparent; office & agents remain visible through it)
+      const monitorHandle = createLiveCodingMonitorTexture(deptId, agentIndex, accentHex);
+      liveMonitors.push(monitorHandle);
+      disposableTextures.push(monitorHandle.texture);
+
+      const screenMat = new THREE.MeshStandardMaterial({
+        map: monitorHandle.texture,
+        emissiveMap: monitorHandle.texture,
+        emissive: 0xffffff,
+        emissiveIntensity: 1.05,
+        transparent: true,
+        opacity: 0.96,
+        depthWrite: false,
+        roughness: 0.12,
+        metalness: 0.18,
+        side: THREE.DoubleSide,
+      });
+
+      const glassPanel = new THREE.Mesh(new THREE.PlaneGeometry(width, height), screenMat);
+      glassPanel.renderOrder = 3;
+      group.add(glassPanel);
+
+      // Subtle cyan/electric-blue holographic ambient glow halo behind the glass
+      const backlightMat = new THREE.MeshBasicMaterial({
+        map: sharedBacklightTex,
+        transparent: true,
+        opacity: 0.24,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+        side: THREE.DoubleSide,
+      });
+      const backlight = new THREE.Mesh(
+        new THREE.PlaneGeometry(width * 1.24, height * 1.32),
+        backlightMat
+      );
+      backlight.position.z = -0.006;
+      group.add(backlight);
+
+      // Small animated holographic data particles drifting around the glass display
+      const pCount = 8;
+      const pPositions = new Float32Array(pCount * 3);
+      for (let i = 0; i < pCount; i++) {
+        pPositions[i * 3] = (Math.random() - 0.5) * width * 1.22;
+        pPositions[i * 3 + 1] = (Math.random() - 0.5) * height * 1.22;
+        pPositions[i * 3 + 2] = (Math.random() - 0.5) * 0.12;
+      }
+      const pGeo = new THREE.BufferGeometry();
+      pGeo.setAttribute('position', new THREE.BufferAttribute(pPositions, 3));
+      const pMat = new THREE.PointsMaterial({
+        color: accentHex,
+        size: 0.032,
+        transparent: true,
+        opacity: 0.72,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+      });
+      const pField = new THREE.Points(pGeo, pMat);
+      group.add(pField);
+      monitorParticleFields.push({
+        points: pField,
+        phase: agentIndex * 1.7 + deptId.length * 0.9,
+        baseY: 0,
+      });
+
+      return { group, screenMat };
+    };
+
     const robotRefs = new Map<
       OrbitAgentId,
       {
@@ -315,13 +489,12 @@ export const ThreeAspirantOrbitScene: React.FC<ThreeAspirantOrbitSceneProps> = (
         visorMat: THREE.MeshStandardMaterial;
         haloMat: THREE.MeshBasicMaterial;
         haloMesh: THREE.Mesh;
-        screenMat: THREE.MeshBasicMaterial | null;
+        screenMat: THREE.MeshStandardMaterial | null;
         baseY: number;
         phase: number;
       }
     >();
 
-    // Helper: Build cute miniature rounded AI robot (matching reference image style!)
     const buildRobot = (
       agentId: OrbitAgentId,
       deptId: OrbitDepartmentId,
@@ -329,7 +502,7 @@ export const ThreeAspirantOrbitScene: React.FC<ThreeAspirantOrbitSceneProps> = (
       colorHex: number,
       pos: THREE.Vector3,
       rotY: number,
-      screenMat: THREE.MeshBasicMaterial | null,
+      screenMat: THREE.MeshStandardMaterial | null,
       scale = 1
     ) => {
       const root = new THREE.Group();
@@ -337,67 +510,61 @@ export const ThreeAspirantOrbitScene: React.FC<ThreeAspirantOrbitSceneProps> = (
       root.rotation.y = rotY;
       root.scale.setScalar(scale);
 
-      // Torso (rounded glossy capsule/cylinder)
       const bodyMat = new THREE.MeshStandardMaterial({
         color: colorHex,
-        roughness: 0.3,
+        roughness: 0.28,
         metalness: 0.35,
       });
-      const torso = new THREE.Mesh(new THREE.CylinderGeometry(0.22, 0.27, 0.44, 16), bodyMat);
-      torso.position.y = 0.32;
+      const torso = new THREE.Mesh(new THREE.CylinderGeometry(0.21, 0.26, 0.42, 16), bodyMat);
+      torso.position.y = 0.3;
       torso.userData = { type: 'agent', agentId, departmentId: deptId, label: displayName };
       root.add(torso);
       clickables.push(torso);
 
-      // Head group
       const head = new THREE.Group();
-      head.position.y = 0.74;
-      const helmet = new THREE.Mesh(new THREE.SphereGeometry(0.31, 20, 16), bodyMat);
+      head.position.y = 0.72;
+      const helmet = new THREE.Mesh(new THREE.SphereGeometry(0.3, 20, 16), bodyMat);
       helmet.scale.set(1.06, 0.94, 0.98);
       helmet.userData = { type: 'agent', agentId, departmentId: deptId, label: displayName };
       head.add(helmet);
       clickables.push(helmet);
 
-      // Glossy dark face visor
       const visorMat = new THREE.MeshStandardMaterial({
-        color: 0x070d1d,
-        emissive: 0x38bdf8,
-        emissiveIntensity: 0.45,
-        roughness: 0.15,
-        metalness: 0.8,
+        color: 0x060c1a,
+        emissive: 0x00d9ff,
+        emissiveIntensity: 0.55,
+        roughness: 0.14,
+        metalness: 0.85,
       });
-      const visor = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.17, 0.16), visorMat);
-      visor.position.set(0, -0.02, 0.23);
+      const visor = new THREE.Mesh(new THREE.BoxGeometry(0.4, 0.16, 0.16), visorMat);
+      visor.position.set(0, -0.02, 0.22);
       head.add(visor);
 
-      // Glowing eyes on visor
       const eyeMat = new THREE.MeshBasicMaterial({ color: 0xe0f2fe });
       const leftEye = new THREE.Mesh(new THREE.SphereGeometry(0.032, 8, 8), eyeMat);
-      leftEye.position.set(-0.09, -0.02, 0.315);
+      leftEye.position.set(-0.085, -0.02, 0.305);
       const rightEye = new THREE.Mesh(new THREE.SphereGeometry(0.032, 8, 8), eyeMat);
-      rightEye.position.set(0.09, -0.02, 0.315);
+      rightEye.position.set(0.085, -0.02, 0.305);
       head.add(leftEye, rightEye);
 
       root.add(head);
 
-      // Arms
-      const armGeo = new THREE.CapsuleGeometry(0.065, 0.18, 6, 10);
+      const armGeo = new THREE.CapsuleGeometry(0.06, 0.17, 6, 10);
       const leftArm = new THREE.Mesh(armGeo, bodyMat);
-      leftArm.position.set(-0.3, 0.36, 0.08);
+      leftArm.position.set(-0.29, 0.35, 0.08);
       leftArm.rotation.x = -0.6;
       const rightArm = new THREE.Mesh(armGeo, bodyMat);
-      rightArm.position.set(0.3, 0.36, 0.08);
+      rightArm.position.set(0.29, 0.35, 0.08);
       rightArm.rotation.x = -0.6;
       root.add(leftArm, rightArm);
 
-      // Status Halo Ring beneath/around robot
       const haloMat = new THREE.MeshBasicMaterial({
-        color: 0x38bdf8,
+        color: 0x00d9ff,
         transparent: true,
-        opacity: 0.35,
+        opacity: 0.38,
         side: THREE.DoubleSide,
       });
-      const haloMesh = new THREE.Mesh(new THREE.RingGeometry(0.34, 0.42, 24), haloMat);
+      const haloMesh = new THREE.Mesh(new THREE.RingGeometry(0.32, 0.4, 24), haloMat);
       haloMesh.rotation.x = -Math.PI / 2;
       haloMesh.position.y = 0.03;
       root.add(haloMesh);
@@ -418,111 +585,202 @@ export const ThreeAspirantOrbitScene: React.FC<ThreeAspirantOrbitSceneProps> = (
       return root;
     };
 
-    // 1. CENTRAL COMMAND HEXAGON — TNPSC ASPIRANT ORBIT
+    // 3A. CENTRAL HEXAGON HQ (Aligned concentrically at 0, 0, 0 with CeilingRing & FloorRing)
     const centralGroup = new THREE.Group();
-    const hexShape = createHexagonShape(4.0);
+    const hexShape = createHexagonShape(3.55);
     const hexGeo = new THREE.ExtrudeGeometry(hexShape, {
-      depth: 0.45,
+      depth: 0.46,
       bevelEnabled: true,
       bevelThickness: 0.08,
       bevelSize: 0.08,
       bevelSegments: 3,
     });
     hexGeo.rotateX(Math.PI / 2);
-    const hexMat = new THREE.MeshStandardMaterial({
-      color: 0x10182b,
-      roughness: 0.45,
-      metalness: 0.55,
-    });
-    const hexDeck = new THREE.Mesh(hexGeo, hexMat);
-    hexDeck.position.y = 0.22;
+    const hexDeck = new THREE.Mesh(
+      hexGeo,
+      new THREE.MeshStandardMaterial({ color: 0x0d182e, roughness: 0.38, metalness: 0.62 })
+    );
+    hexDeck.position.y = 0.24;
     hexDeck.userData = { type: 'department', departmentId: 'central_orbit', label: 'TNPSC ASPIRANT ORBIT' };
     centralGroup.add(hexDeck);
     clickables.push(hexDeck);
 
-    // Central glowing neon hex rim
-    const hexRimGeo = new THREE.RingGeometry(3.96, 4.14, 6);
+    const hexRimGeo = new THREE.RingGeometry(3.48, 3.68, 6);
     hexRimGeo.rotateX(-Math.PI / 2);
     hexRimGeo.rotateY(Math.PI / 6);
-    const hexRimMat = new THREE.MeshBasicMaterial({
-      color: 0x60a5fa,
-      transparent: true,
-      opacity: 0.85,
-      side: THREE.DoubleSide,
-    });
-    const hexRim = new THREE.Mesh(hexRimGeo, hexRimMat);
-    hexRim.position.y = 0.26;
+    const hexRim = new THREE.Mesh(
+      hexRimGeo,
+      new THREE.MeshBasicMaterial({ color: 0x00d9ff, transparent: true, opacity: 0.92, side: THREE.DoubleSide })
+    );
+    hexRim.position.y = 0.28;
     centralGroup.add(hexRim);
 
-    // Vertical Cyan Energy Teleport Beam (Signature visual from reference screenshot!)
-    const beamOuterGeo = new THREE.CylinderGeometry(0.42, 0.52, 16, 24, 1, true);
+    // Central Energy Beam rises vertically from Hexagon Deck (y=0.28) straight through the exact center of the ceiling ring (0, CEILING_RING_Y, 0)
+    const beamBottomY = 0.28;
+    const beamTopY = CEILING_RING_Y + 0.08;
+    const beamHeight = beamTopY - beamBottomY;
     const beamOuterMat = new THREE.MeshBasicMaterial({
-      color: 0x38bdf8,
+      color: 0x00d9ff,
       transparent: true,
-      opacity: 0.28,
+      opacity: 0.3,
       side: THREE.DoubleSide,
       depthWrite: false,
     });
-    const beamOuter = new THREE.Mesh(beamOuterGeo, beamOuterMat);
-    beamOuter.position.set(0, 8.2, -0.5);
+    const beamOuter = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.46, 0.54, beamHeight, 28, 1, true),
+      beamOuterMat
+    );
+    beamOuter.position.set(0, beamBottomY + beamHeight / 2, 0);
     centralGroup.add(beamOuter);
 
-    const beamCoreGeo = new THREE.CylinderGeometry(0.16, 0.2, 16, 16, 1, true);
     const beamCoreMat = new THREE.MeshBasicMaterial({
       color: 0xe0f2fe,
       transparent: true,
-      opacity: 0.72,
+      opacity: 0.78,
       side: THREE.DoubleSide,
       depthWrite: false,
     });
-    const beamCore = new THREE.Mesh(beamCoreGeo, beamCoreMat);
-    beamCore.position.set(0, 8.2, -0.5);
+    const beamCore = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.18, 0.22, beamHeight, 18, 1, true),
+      beamCoreMat
+    );
+    beamCore.position.set(0, beamBottomY + beamHeight / 2, 0);
     centralGroup.add(beamCore);
 
-    // Concentric Glowing Base Rings around Energy Beam
+    // Subtle ceiling connection anchor ring at the exact world-space center of the ceiling circular ring
+    const ceilingAnchorRing = new THREE.Mesh(
+      new THREE.RingGeometry(0.44, 0.7, 32),
+      new THREE.MeshBasicMaterial({
+        color: 0x7dd3fc,
+        transparent: true,
+        opacity: 0.52,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      })
+    );
+    ceilingAnchorRing.rotation.x = Math.PI / 2;
+    ceilingAnchorRing.position.set(0, CEILING_RING_Y, 0);
+    centralGroup.add(ceilingAnchorRing);
+
+    // Concentric Base Rings on Central Hexagon Deck
     const ring1 = new THREE.Mesh(
-      new THREE.RingGeometry(0.55, 0.78, 32),
-      new THREE.MeshBasicMaterial({ color: 0x7dd3fc, transparent: true, opacity: 0.8, side: THREE.DoubleSide })
+      new THREE.RingGeometry(0.62, 0.85, 32),
+      new THREE.MeshBasicMaterial({ color: 0x7dd3fc, transparent: true, opacity: 0.85, side: THREE.DoubleSide })
     );
     ring1.rotation.x = -Math.PI / 2;
-    ring1.position.set(0, 0.27, -0.5);
+    ring1.position.set(0, 0.29, 0);
     const ring2 = new THREE.Mesh(
-      new THREE.RingGeometry(0.95, 1.08, 32),
-      new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.5, side: THREE.DoubleSide })
+      new THREE.RingGeometry(1.12, 1.24, 32),
+      new THREE.MeshBasicMaterial({ color: 0x00d9ff, transparent: true, opacity: 0.55, side: THREE.DoubleSide })
     );
     ring2.rotation.x = -Math.PI / 2;
-    ring2.position.set(0, 0.27, -0.5);
+    ring2.position.set(0, 0.29, 0);
     centralGroup.add(ring1, ring2);
 
-    // Central Command Desk + Orbit Head Robot
+    // Central Command Desk + Orbit Head Robot positioned cleanly in front of the beam
     const centralDesk = new THREE.Mesh(
-      new THREE.BoxGeometry(1.9, 0.42, 0.72),
-      new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.4, metalness: 0.6 })
+      new THREE.BoxGeometry(1.55, 0.38, 0.62),
+      new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.38, metalness: 0.6 })
     );
-    centralDesk.position.set(0, 0.46, 1.15);
+    centralDesk.position.set(0, 0.45, 1.85);
     centralGroup.add(centralDesk);
 
-    const centralScreenMat = new THREE.MeshBasicMaterial({ color: 0x38bdf8 });
-    const centralScreen = new THREE.Mesh(new THREE.BoxGeometry(1.1, 0.34, 0.05), centralScreenMat);
-    centralScreen.position.set(0, 0.82, 1.15);
-    centralGroup.add(centralScreen);
+    // Transparent Holographic Glass Central Command Display (+16% enlarged, zero black fill)
+    const { group: centralMonitor, screenMat: centralScreenMat } = buildAgentMonitor(
+      'central_orbit',
+      0,
+      0x00d9ff,
+      1.56,
+      0.54,
+      0.64,
+      0,
+      1.85
+    );
+    centralGroup.add(centralMonitor);
 
     const orbitHeadRobot = buildRobot(
       'orbit_head',
       'central_orbit',
       'TNPSC Aspirant Orbit Head',
-      0x8b5cf6,
-      new THREE.Vector3(0, 0.25, 0.45),
+      0x865bff,
+      new THREE.Vector3(0, 0.26, 1.22),
       0,
       centralScreenMat,
-      1.18
+      1.15
     );
     centralGroup.add(orbitHeadRobot);
 
-    scene.add(centralGroup);
+    // 3A-2. STATIONARY NEON FLOOR RING — TWO GOLDEN-YELLOW RUNNING-LIGHT SEGMENTS
+    // Preserves the static cyan floor ring in the office backdrop; only the two moving trails are golden yellow.
+    const floorRingUniforms = {
+      uTime: { value: 0 },
+    };
+    const floorRingGeo = new THREE.RingGeometry(
+      FLOOR_RING_RADIUS - 0.24,
+      FLOOR_RING_RADIUS + 0.24,
+      128
+    );
+    const floorRingMat = new THREE.ShaderMaterial({
+      uniforms: floorRingUniforms,
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.NormalBlending,
+      side: THREE.DoubleSide,
+      vertexShader: `
+        varying vec2 vLocalPos;
+        void main() {
+          vLocalPos = position.xy;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }
+      `,
+      fragmentShader: `
+        uniform float uTime;
+        varying vec2 vLocalPos;
+        void main() {
+          float r = length(vLocalPos);
+          float distFromCenter = abs(r - ${FLOOR_RING_RADIUS.toFixed(1)});
+          // Crisp luminous inner core + soft golden bloom halo matching the office ceiling lights
+          float coreBand = 1.0 - smoothstep(0.03, 0.11, distFromCenter);
+          float bloomHalo = 1.0 - smoothstep(0.04, 0.24, distFromCenter);
+          float angle = atan(vLocalPos.y, vLocalPos.x);
+
+          // Two clearly visible golden-yellow light-trail segments 180° apart moving in the same direction
+          float a1 = mod(angle - uTime * 0.85, 6.2831853);
+          float a2 = mod(angle - uTime * 0.85 + 3.14159265, 6.2831853);
+
+          float trail1 = exp(-a1 * 2.15) * smoothstep(0.0, 0.055, a1);
+          float trail2 = exp(-a2 * 2.15) * smoothstep(0.0, 0.055, a2);
+          float intensity = clamp(trail1 + trail2, 0.0, 1.0);
+
+          // Warm golden-yellow palette matched to the office ceiling lights
+          vec3 coreGold = vec3(1.0, 0.94, 0.68);   // Bright warm incandescent gold head
+          vec3 bodyGold = vec3(1.0, 0.78, 0.18);   // Rich golden yellow
+          vec3 tailAmber = vec3(0.92, 0.54, 0.06); // Warm amber-gold bloom tail
+
+          vec3 col = mix(tailAmber, bodyGold, smoothstep(0.08, 0.65, intensity));
+          col = mix(col, coreGold, coreBand * pow(intensity, 1.6));
+
+          float alpha = clamp(coreBand * intensity * 0.96 + bloomHalo * intensity * 0.45, 0.0, 0.98);
+          if (alpha < 0.01) discard;
+          gl_FragColor = vec4(col, alpha);
+        }
+      `,
+    });
+    const floorNeonRunner = new THREE.Mesh(floorRingGeo, floorRingMat);
+    floorNeonRunner.rotation.x = -Math.PI / 2;
+    floorNeonRunner.position.set(0, 0.035, 0);
+    scene.add(floorNeonRunner);
+
+    // 3B. UNIFIED 360° ORBIT PIVOT CONTAINING ALL FIVE PLATFORMS (Central Orbit + 4 Departments)
+    const unifiedOrbitGroup = new THREE.Group();
+    unifiedOrbitGroup.position.set(0, 0, 0);
+    scene.add(unifiedOrbitGroup);
+
+    // Attach Central TNPSC Aspirant Orbit platform into the common 5-platform rotation pivot
+    // (Vertical tube at x=0, z=0 stays coaxial with the ceiling ring during 360° rotation)
+    unifiedOrbitGroup.add(centralGroup);
     islandGroups.set('central_orbit', { group: centralGroup, rim: hexRim, baseY: 0 });
 
-    // 2. FOUR FLOATING DEPARTMENTAL ISLANDS
     const deptIds: OrbitDepartmentId[] = [
       'dept_question_bank',
       'dept_study_notes',
@@ -531,19 +789,19 @@ export const ThreeAspirantOrbitScene: React.FC<ThreeAspirantOrbitSceneProps> = (
     ];
 
     const robotPalette: Record<OrbitDepartmentId, number[]> = {
-      central_orbit: [0x8b5cf6],
+      central_orbit: [0x865bff],
       dept_question_bank: [0xf97316, 0xfacc15, 0x818cf8, 0xfb923c, 0x38bdf8],
       dept_study_notes: [0x22d3ee, 0xf472b6, 0x38bdf8, 0x2dd4bf, 0xa78bfa],
-      dept_mock_tests: [0x60a5fa, 0xfbbf24, 0x818cf8, 0x34d399, 0xc084fc],
+      dept_mock_tests: [0x60a5fa, 0xfbbf24, 0x865bff, 0x34d399, 0xc084fc],
       dept_previous_papers: [0x34d399, 0x94a3b8, 0x2dd4bf, 0xa3e635, 0x38bdf8],
     };
 
     const deptAgentSlots: Array<{ x: number; z: number; rotY: number }> = [
-      { x: -1.65, z: -0.9, rotY: 0.2 },
-      { x: 0, z: -1.1, rotY: 0 },
-      { x: 1.65, z: -0.9, rotY: -0.2 },
-      { x: -0.95, z: 1.05, rotY: 0.35 },
-      { x: 0.95, z: 1.05, rotY: -0.35 },
+      { x: -1.45, z: -0.78, rotY: 0.2 },
+      { x: 0, z: -0.95, rotY: 0 },
+      { x: 1.45, z: -0.78, rotY: -0.2 },
+      { x: -0.82, z: 0.9, rotY: 0.35 },
+      { x: 0.82, z: 0.9, rotY: -0.35 },
     ];
 
     for (const deptId of deptIds) {
@@ -551,8 +809,7 @@ export const ThreeAspirantOrbitScene: React.FC<ThreeAspirantOrbitSceneProps> = (
       const deptGroup = new THREE.Group();
       deptGroup.position.set(coords.x, 0, coords.z);
 
-      // Rounded-square floating deck rotated 45 deg for diamond isometric look (matching reference!)
-      const sqShape = createRoundedSquareShape(5.5, 0.72);
+      const sqShape = createRoundedSquareShape(4.85, 0.65);
       const sqGeo = new THREE.ExtrudeGeometry(sqShape, {
         depth: 0.38,
         bevelEnabled: true,
@@ -561,61 +818,47 @@ export const ThreeAspirantOrbitScene: React.FC<ThreeAspirantOrbitSceneProps> = (
         bevelSegments: 3,
       });
       sqGeo.rotateX(Math.PI / 2);
-      const deckMat = new THREE.MeshStandardMaterial({
-        color: 0x0f172a,
-        roughness: 0.5,
-        metalness: 0.5,
-      });
-      const deck = new THREE.Mesh(sqGeo, deckMat);
-      deck.position.y = 0.2;
+      const deck = new THREE.Mesh(
+        sqGeo,
+        new THREE.MeshStandardMaterial({ color: 0x0e192f, roughness: 0.42, metalness: 0.58 })
+      );
+      deck.position.y = 0.22;
       deck.userData = { type: 'department', departmentId: deptId, label: deptId };
       deptGroup.add(deck);
       clickables.push(deck);
 
-      // Glowing neon perimeter border
-      const rimPoints = sqShape.getPoints(36).map((p) => new THREE.Vector3(p.x, 0.24, p.y));
+      // Glowing Neon Perimeter Tube
+      const rimPoints = sqShape.getPoints(36).map((p) => new THREE.Vector3(p.x, 0.26, p.y));
       const rimCurve = new THREE.CatmullRomCurve3(rimPoints, true);
-      const rimGeo = new THREE.TubeGeometry(rimCurve, 72, 0.055, 8, true);
-      const rimMat = new THREE.MeshBasicMaterial({
-        color: coords.hex,
-        transparent: true,
-        opacity: 0.82,
-      });
-      const rimMesh = new THREE.Mesh(rimGeo, rimMat);
+      const rimMesh = new THREE.Mesh(
+        new THREE.TubeGeometry(rimCurve, 72, 0.06, 8, true),
+        new THREE.MeshBasicMaterial({ color: coords.hex, transparent: true, opacity: 0.9 })
+      );
       deptGroup.add(rimMesh);
 
-      // Back holographic display board on island
-      const boardFrame = new THREE.Mesh(
-        new THREE.BoxGeometry(2.1, 0.95, 0.08),
-        new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.3, metalness: 0.7 })
-      );
-      boardFrame.position.set(0, 1.05, -2.15);
-      deptGroup.add(boardFrame);
-
-      const boardScreen = new THREE.Mesh(
-        new THREE.PlaneGeometry(1.92, 0.78),
-        new THREE.MeshBasicMaterial({ color: coords.hex, transparent: true, opacity: 0.35 })
-      );
-      boardScreen.position.set(0, 1.05, -2.1);
-      deptGroup.add(boardScreen);
-
-      // Place the 5 internal robot workers & desks on this department island
+      // Place 5 miniature AI robots & workstations on this island
       const deptAgents = agentsRef.current.filter((a) => a.departmentId === deptId);
       const colors = robotPalette[deptId];
       deptAgents.slice(0, 5).forEach((ag, idx) => {
         const slot = deptAgentSlots[idx];
-        // Desk in front of robot
         const desk = new THREE.Mesh(
-          new THREE.BoxGeometry(1.05, 0.34, 0.44),
-          new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.45, metalness: 0.55 })
+          new THREE.BoxGeometry(0.92, 0.3, 0.4),
+          new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.42, metalness: 0.58 })
         );
-        desk.position.set(slot.x, 0.39, slot.z + 0.46);
+        desk.position.set(slot.x, 0.37, slot.z + 0.42);
         deptGroup.add(desk);
 
-        // Glowing miniature monitor
-        const screenMat = new THREE.MeshBasicMaterial({ color: coords.hex, transparent: true, opacity: 0.75 });
-        const monitor = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.26, 0.04), screenMat);
-        monitor.position.set(slot.x, 0.69, slot.z + 0.44);
+        // Transparent Holographic Glass Agent Display (+17% enlarged, department-specific live code)
+        const { group: monitor, screenMat } = buildAgentMonitor(
+          deptId,
+          idx,
+          coords.hex,
+          0.7,
+          0.4,
+          0.52,
+          slot.x,
+          slot.z + 0.4
+        );
         deptGroup.add(monitor);
 
         const robot = buildRobot(
@@ -623,59 +866,57 @@ export const ThreeAspirantOrbitScene: React.FC<ThreeAspirantOrbitSceneProps> = (
           deptId,
           `${ag.code} · ${ag.displayName}`,
           colors[idx % colors.length],
-          new THREE.Vector3(slot.x, 0.22, slot.z),
+          new THREE.Vector3(slot.x, 0.23, slot.z),
           slot.rotY,
           screenMat,
-          0.95
+          0.9
         );
         deptGroup.add(robot);
       });
 
-      scene.add(deptGroup);
+      unifiedOrbitGroup.add(deptGroup);
       islandGroups.set(deptId, { group: deptGroup, rim: rimMesh, baseY: 0 });
 
-      // 3. GLOWING CONNECTING BRIDGE from Central Hexagon to this Island
+      // 3C. GLOWING CONNECTING BRIDGE from Central HQ to this Island (attached to unifiedOrbitGroup)
       const startVec = new THREE.Vector3(0, 0.14, 0);
       const endVec = new THREE.Vector3(coords.x, 0.14, coords.z);
       const dir = new THREE.Vector3().subVectors(endVec, startVec);
       const fullLen = dir.length();
-      const bridgeStart = startVec.clone().addScaledVector(dir.clone().normalize(), 3.85);
-      const bridgeEnd = endVec.clone().addScaledVector(dir.clone().normalize(), -2.85);
+      const bridgeStart = startVec.clone().addScaledVector(dir.clone().normalize(), 3.4);
+      const bridgeEnd = endVec.clone().addScaledVector(dir.clone().normalize(), -2.48);
       const bridgeLen = bridgeStart.distanceTo(bridgeEnd);
 
       const bridgeMid = new THREE.Vector3().addVectors(bridgeStart, bridgeEnd).multiplyScalar(0.5);
       const bridgeMesh = new THREE.Mesh(
-        new THREE.BoxGeometry(0.92, 0.1, bridgeLen),
-        new THREE.MeshStandardMaterial({ color: 0x141e33, roughness: 0.5, metalness: 0.6 })
+        new THREE.BoxGeometry(0.84, 0.1, bridgeLen),
+        new THREE.MeshStandardMaterial({ color: 0x132038, roughness: 0.45, metalness: 0.62 })
       );
       bridgeMesh.position.copy(bridgeMid);
       bridgeMesh.lookAt(bridgeEnd);
-      scene.add(bridgeMesh);
+      unifiedOrbitGroup.add(bridgeMesh);
 
-      // Runway light dots along bridge edges (matching reference screenshot!)
-      const dotCount = Math.max(4, Math.floor(fullLen / 1.4));
+      const dotCount = Math.max(4, Math.floor(fullLen / 1.35));
       for (let d = 1; d < dotCount; d++) {
         const t = d / dotCount;
         const p = new THREE.Vector3().lerpVectors(bridgeStart, bridgeEnd, t);
-        const perp = new THREE.Vector3(-dir.z, 0, dir.x).normalize().multiplyScalar(0.38);
-        const dotMat = new THREE.MeshBasicMaterial({ color: coords.hex, transparent: true, opacity: 0.7 });
-        const d1 = new THREE.Mesh(new THREE.SphereGeometry(0.04, 6, 6), dotMat);
+        const perp = new THREE.Vector3(-dir.z, 0, dir.x).normalize().multiplyScalar(0.35);
+        const dotMat = new THREE.MeshBasicMaterial({ color: coords.hex, transparent: true, opacity: 0.78 });
+        const d1 = new THREE.Mesh(new THREE.SphereGeometry(0.042, 6, 6), dotMat);
         d1.position.copy(p).add(perp);
         d1.position.y = 0.21;
-        const d2 = new THREE.Mesh(new THREE.SphereGeometry(0.04, 6, 6), dotMat);
+        const d2 = new THREE.Mesh(new THREE.SphereGeometry(0.042, 6, 6), dotMat);
         d2.position.copy(p).sub(perp);
         d2.position.y = 0.21;
-        scene.add(d1, d2);
+        unifiedOrbitGroup.add(d1, d2);
       }
 
-      // Data-pulse orbs that animate along the bridge ONLY when this department is actively working
       for (let pIdx = 0; pIdx < 2; pIdx++) {
         const orb = new THREE.Mesh(
-          new THREE.SphereGeometry(0.16, 12, 12),
+          new THREE.SphereGeometry(0.15, 12, 12),
           new THREE.MeshBasicMaterial({ color: coords.hex, transparent: true, opacity: 0 })
         );
         orb.position.copy(bridgeStart);
-        scene.add(orb);
+        unifiedOrbitGroup.add(orb);
         bridgePulses.push({
           deptId,
           mesh: orb,
@@ -686,7 +927,9 @@ export const ThreeAspirantOrbitScene: React.FC<ThreeAspirantOrbitSceneProps> = (
       }
     }
 
-    // Pointer interaction (orbit drag + raycast click)
+    // =========================================================================
+    // 4. TABLE-ONLY ORBIT INTERACTION (Camera & Background Remain Completely Static)
+    // =========================================================================
     const raycaster = new THREE.Raycaster();
     const pointer = new THREE.Vector2();
     let isDragging = false;
@@ -712,8 +955,8 @@ export const ThreeAspirantOrbitScene: React.FC<ThreeAspirantOrbitSceneProps> = (
         const dx = e.clientX - lastX;
         const dy = e.clientY - lastY;
         dragDistance += Math.hypot(dx, dy);
-        orbitState.targetTheta -= dx * 0.0065;
-        orbitState.targetPhi = Math.max(0.45, Math.min(1.28, orbitState.targetPhi - dy * 0.005));
+        // Dragging rotates only the 4-table department orbit group around the central Y-axis
+        targetOrbitAngle += dx * 0.0068;
         lastX = e.clientX;
         lastY = e.clientY;
         return;
@@ -750,58 +993,108 @@ export const ThreeAspirantOrbitScene: React.FC<ThreeAspirantOrbitSceneProps> = (
       }
     };
 
-    const onWheel = (e: WheelEvent) => {
-      e.preventDefault();
-      orbitState.targetRadius = Math.max(15, Math.min(38, orbitState.targetRadius + e.deltaY * 0.015));
-    };
-
     domEl.addEventListener('pointerdown', onPointerDown);
     window.addEventListener('pointermove', onPointerMove);
     window.addEventListener('pointerup', onPointerUp);
-    domEl.addEventListener('wheel', onWheel, { passive: false });
 
     const onResize = () => {
       if (!container) return;
-      const w = container.clientWidth || 960;
-      const h = container.clientHeight || 560;
-      camera.aspect = w / h;
-      camera.updateProjectionMatrix();
-      renderer.setSize(w, h);
+      const w = container.clientWidth;
+      const h = container.clientHeight;
+      if (w < 10 || h < 10) return;
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+      syncCameraToOfficeBackdrop(w, h);
+      renderer.setSize(w, h, true);
+      renderer.render(scene, camera);
     };
     window.addEventListener('resize', onResize);
+    const resizeObserver =
+      typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => onResize()) : null;
+    resizeObserver?.observe(container);
 
-    // Animation Loop
+    let isSceneInViewport = true;
+    const intersectionObserver =
+      typeof IntersectionObserver !== 'undefined'
+        ? new IntersectionObserver(
+            (entries) => {
+              if (entries[0]) isSceneInViewport = entries[0].isIntersecting;
+            },
+            { threshold: 0.05 }
+          )
+        : null;
+    intersectionObserver?.observe(container);
+
+    // =========================================================================
+    // 5. SYNCHRONIZED UNIFIED 360° ORBIT, GOLDEN FLOOR NEON & LIVE CODING LOOP
+    // =========================================================================
+    const prefersReducedMotion =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
     let rafId = 0;
     const clock = new THREE.Clock();
-    let frameCount = 0;
     const tempVec = new THREE.Vector3();
+    let monitorCursor = 0;
 
     const animate = () => {
       rafId = requestAnimationFrame(animate);
-      const t = clock.getElapsedTime();
-      frameCount++;
+      const dt = Math.min(clock.getDelta(), 0.05);
+      const t = clock.elapsedTime;
 
-      updateCameraPos();
+      // Pause expensive canvas redraws & WebGL work when tab is hidden or stage is scrolled off-screen
+      if (document.hidden || !isSceneInViewport) {
+        return;
+      }
 
-      // Subtle space drift
-      starField.rotation.y = t * 0.006;
+      // Smooth, continuous, linear 360° rotation of ALL FIVE platforms together around (0, 0, 0)
+      if (autoRotateRef.current && !isDragging && !prefersReducedMotion) {
+        targetOrbitAngle += dt * ORBIT_ANGULAR_SPEED;
+        orbitAngle = targetOrbitAngle;
+      } else {
+        orbitAngle += (targetOrbitAngle - orbitAngle) * 0.14;
+      }
+      unifiedOrbitGroup.rotation.y = orbitAngle;
 
-      // Central Energy Beam breathing shimmer
-      beamOuterMat.opacity = 0.24 + Math.sin(t * 2.5) * 0.06;
-      beamCoreMat.opacity = 0.65 + Math.sin(t * 4.0) * 0.14;
-      ring1.scale.setScalar(1 + Math.sin(t * 2.2) * 0.06);
-      ring2.scale.setScalar(1 + Math.cos(t * 1.8) * 0.08);
+      // Two golden-yellow running-light segments along the stationary cyan floor ring
+      // Animate continuously when Auto Rotate is ON; pause cleanly when Auto Rotate is OFF
+      if (autoRotateRef.current && !prefersReducedMotion) {
+        runnerTime += dt;
+      }
+      floorRingUniforms.uTime.value = runnerTime;
 
-      // Subtle gentle floating motion for islands
+      // Throttled round-robin live coding monitor updates & gentle holographic data particle drift
+      if (!prefersReducedMotion) {
+        if (liveMonitors.length > 0) {
+          const batchSize = Math.min(3, liveMonitors.length);
+          for (let i = 0; i < batchSize; i++) {
+            liveMonitors[monitorCursor].update(t);
+            monitorCursor = (monitorCursor + 1) % liveMonitors.length;
+          }
+        }
+        for (const pf of monitorParticleFields) {
+          pf.points.position.y = pf.baseY + Math.sin(t * 1.4 + pf.phase) * 0.025;
+        }
+      }
+
+      moteField.rotation.y = t * 0.03;
+
+      // Central Energy Beam & Integrated Rings subtle pulse (tube stays strictly vertical & fixed)
+      beamOuterMat.opacity = 0.25 + Math.sin(t * 2.4) * 0.06;
+      beamCoreMat.opacity = 0.72 + Math.sin(t * 3.8) * 0.12;
+      ring1.scale.setScalar(1 + Math.sin(t * 2.2) * 0.05);
+      ring2.scale.setScalar(1 + Math.cos(t * 1.8) * 0.06);
+
+      // Keep central HQ strictly fixed at y=0 (no vertical tube drift); subtle rim highlight on all islands
       islandGroups.forEach((entry, deptId) => {
         const offset = deptId === 'central_orbit' ? 0 : (coordsHash(deptId) % 5) * 0.7;
-        entry.group.position.y = entry.baseY + Math.sin(t * 0.9 + offset) * 0.09;
+        entry.group.position.y = entry.baseY;
         const isSelected = selectedDeptRef.current === deptId;
         const mat = entry.rim.material as THREE.MeshBasicMaterial;
-        mat.opacity = isSelected ? 1.0 : 0.72 + Math.sin(t * 1.8 + offset) * 0.12;
+        mat.opacity = isSelected ? 1.0 : 0.78 + Math.sin(t * 1.8 + offset) * 0.12;
       });
 
-      // Animate Robots STRICTLY according to real backend status
+      // Animate Robots STRICTLY by real backend status
       const currentAgents = agentsRef.current;
       const agentMap = new Map(currentAgents.map((a) => [a.agentId, a]));
       robotRefs.forEach((r, agentId) => {
@@ -814,24 +1107,22 @@ export const ThreeAspirantOrbitScene: React.FC<ThreeAspirantOrbitSceneProps> = (
         const isSel = selectedAgentRef.current === agentId;
 
         if (status === 'WORKING' || status === 'PROCESSING') {
-          // Typing / active workstation motion
-          r.root.position.y = r.baseY + Math.abs(Math.sin(t * 5.2 + r.phase)) * 0.08;
+          r.root.position.y = r.baseY + Math.abs(Math.sin(t * 5.2 + r.phase)) * 0.07;
           r.leftArm.rotation.x = -0.75 + Math.sin(t * 14 + r.phase) * 0.35;
           r.rightArm.rotation.x = -0.75 + Math.cos(t * 14 + r.phase) * 0.35;
           r.head.rotation.y = Math.sin(t * 3 + r.phase) * 0.14;
           r.visorMat.emissiveIntensity = 0.95;
-          r.haloMat.opacity = 0.75 + Math.sin(t * 6) * 0.2;
+          r.haloMat.opacity = 0.78 + Math.sin(t * 6) * 0.2;
           r.haloMesh.scale.setScalar(1.08 + Math.sin(t * 5) * 0.08);
-          if (r.screenMat) r.screenMat.opacity = 0.95;
+          if (r.screenMat) r.screenMat.emissiveIntensity = 1.12;
         } else if (status === 'VERIFYING') {
-          // Scanning / analyzing nod
           r.root.position.y = r.baseY + Math.sin(t * 2.5 + r.phase) * 0.04;
           r.head.rotation.x = Math.sin(t * 4.5 + r.phase) * 0.16;
           r.head.rotation.y = Math.cos(t * 2.8 + r.phase) * 0.25;
           r.visorMat.emissiveIntensity = 1.0;
           r.haloMat.opacity = 0.8;
         } else if (status === 'PUBLISHING') {
-          r.root.position.y = r.baseY + Math.sin(t * 6 + r.phase) * 0.11;
+          r.root.position.y = r.baseY + Math.sin(t * 6 + r.phase) * 0.1;
           r.leftArm.rotation.x = -1.2;
           r.rightArm.rotation.x = -1.2;
           r.visorMat.emissiveIntensity = 1.1;
@@ -840,7 +1131,7 @@ export const ThreeAspirantOrbitScene: React.FC<ThreeAspirantOrbitSceneProps> = (
           r.root.position.y = r.baseY + Math.sin(t * 1.8 + r.phase) * 0.03;
           r.leftArm.rotation.x = -0.5;
           r.rightArm.rotation.x = -0.5;
-          r.visorMat.emissiveIntensity = 0.7;
+          r.visorMat.emissiveIntensity = 0.72;
           r.haloMat.opacity = 0.55 + Math.sin(t * 3.5) * 0.25;
         } else if (status === 'FAILED') {
           r.root.position.y = r.baseY;
@@ -850,27 +1141,26 @@ export const ThreeAspirantOrbitScene: React.FC<ThreeAspirantOrbitSceneProps> = (
         } else if (status === 'PAUSED') {
           r.root.position.y = r.baseY;
           r.head.rotation.set(0.15, 0, 0);
-          r.visorMat.emissiveIntensity = 0.15;
+          r.visorMat.emissiveIntensity = 0.18;
           r.haloMat.opacity = 0.2;
         } else if (status === 'COMPLETED') {
-          r.root.position.y = r.baseY + Math.sin(t * 1.6 + r.phase) * 0.035;
+          r.root.position.y = r.baseY + Math.sin(t * 1.6 + r.phase) * 0.03;
           r.head.rotation.set(0, 0, 0);
           r.visorMat.emissiveIntensity = 0.65;
           r.haloMat.opacity = 0.75;
         } else {
-          // IDLE — gentle natural breathing
-          r.root.position.y = r.baseY + Math.sin(t * 1.4 + r.phase) * 0.025;
+          r.root.position.y = r.baseY + Math.sin(t * 1.4 + r.phase) * 0.02;
           r.leftArm.rotation.x = -0.55;
           r.rightArm.rotation.x = -0.55;
           r.head.rotation.set(0, Math.sin(t * 0.6 + r.phase) * 0.06, 0);
-          r.visorMat.emissiveIntensity = 0.35;
-          r.haloMat.opacity = isSel ? 0.9 : 0.25;
+          r.visorMat.emissiveIntensity = 0.38;
+          r.haloMat.opacity = isSel ? 0.9 : 0.28;
           r.haloMesh.scale.setScalar(isSel ? 1.18 : 1.0);
-          if (r.screenMat) r.screenMat.opacity = 0.55;
+          if (r.screenMat) r.screenMat.emissiveIntensity = 0.88;
         }
       });
 
-      // Animate glowing energy pulses along bridges ONLY when department has active backend work
+      // Animate glowing energy pulses along bridges ONLY when department is actively working
       const deptMap = new Map(departmentsRef.current.map((d) => [d.departmentId, d]));
       for (const pulse of bridgePulses) {
         const dept = deptMap.get(pulse.deptId);
@@ -879,7 +1169,7 @@ export const ThreeAspirantOrbitScene: React.FC<ThreeAspirantOrbitSceneProps> = (
         if (isActive) {
           const progress = (t * 0.55 + pulse.phase) % 1;
           pulse.mesh.position.lerpVectors(pulse.start, pulse.end, progress);
-          mat.opacity = 0.92;
+          mat.opacity = 0.95;
         } else {
           mat.opacity = 0;
         }
@@ -887,29 +1177,24 @@ export const ThreeAspirantOrbitScene: React.FC<ThreeAspirantOrbitSceneProps> = (
 
       renderer.render(scene, camera);
 
-      // Project floating pill badges every 3 frames for smooth, zero-jank DOM overlays
-      if (frameCount % 3 === 0) {
-        const w = container.clientWidth || width;
-        const h = container.clientHeight || height;
-        const nextLabels: ProjectedLabel[] = departmentsRef.current.map((dept) => {
-          const c = ISLAND_COORDS[dept.departmentId];
-          const labelY = dept.departmentId === 'central_orbit' ? 3.2 : 2.35;
-          tempVec.set(c.x, labelY, c.z).project(camera);
-          const x = (tempVec.x * 0.5 + 0.5) * w;
-          const y = (-tempVec.y * 0.5 + 0.5) * h;
-          return {
-            departmentId: dept.departmentId,
-            name: dept.name,
-            accentColor: dept.accentColor,
-            status: dept.status,
-            activeAgents: dept.activeAgents,
-            totalAgents: dept.totalAgents,
-            x,
-            y,
-            visible: tempVec.z < 1,
-          };
-        });
-        setLabels(nextLabels);
+      // Project floating pill badges directly from each platform's live 3D world position every frame
+      const w = container.clientWidth || width;
+      const h = container.clientHeight || height;
+      for (const dept of departmentsRef.current) {
+        const el = labelElsRef.current.get(dept.departmentId);
+        if (!el) continue;
+        const entry = islandGroups.get(dept.departmentId);
+        if (!entry) continue;
+        entry.group.getWorldPosition(tempVec);
+        tempVec.y += dept.departmentId === 'central_orbit' ? 2.85 : 2.15;
+        tempVec.project(camera);
+        const x = (tempVec.x * 0.5 + 0.5) * w;
+        const y = (-tempVec.y * 0.5 + 0.5) * h;
+        const visible = tempVec.z < 1 && x > -40 && x < w + 40 && y > -20 && y < h + 20;
+        el.style.left = `${x.toFixed(1)}px`;
+        el.style.top = `${y.toFixed(1)}px`;
+        el.style.opacity = visible ? '1' : '0';
+        el.style.pointerEvents = visible ? 'auto' : 'none';
       }
     };
 
@@ -920,9 +1205,11 @@ export const ThreeAspirantOrbitScene: React.FC<ThreeAspirantOrbitSceneProps> = (
       domEl.removeEventListener('pointerdown', onPointerDown);
       window.removeEventListener('pointermove', onPointerMove);
       window.removeEventListener('pointerup', onPointerUp);
-      domEl.removeEventListener('wheel', onWheel);
       window.removeEventListener('resize', onResize);
+      resizeObserver?.disconnect();
+      intersectionObserver?.disconnect();
 
+      disposableTextures.forEach((tx) => tx.dispose());
       scene.traverse((obj) => {
         if ((obj as THREE.Mesh).geometry) (obj as THREE.Mesh).geometry.dispose();
         const mat = (obj as THREE.Mesh).material;
@@ -931,7 +1218,7 @@ export const ThreeAspirantOrbitScene: React.FC<ThreeAspirantOrbitSceneProps> = (
       });
       renderer.dispose();
     };
-  }, [force2D, webglFailed]);
+  }, [force2D, webglFailed, agentsStructureKey]);
 
   const show2D = force2D || webglFailed;
 
@@ -943,68 +1230,92 @@ export const ThreeAspirantOrbitScene: React.FC<ThreeAspirantOrbitSceneProps> = (
         </div>
       )}
 
-      <div className="aorb-stage-toolbar">
-        <div className="aorb-stage-hint">
-          {show2D
-            ? '2D Space Orbit Fallback Active · Click any Island or Agent'
-            : hoveredName
-              ? `Inspect: ${hoveredName}`
-              : 'Drag to orbit · Scroll to zoom · Click any Floating Island or AI Robot'}
-        </div>
-        <div className="aorb-stage-actions">
-          {!show2D && (
-            <button type="button" className="aorb-mini-btn" onClick={handleResetView}>
+      {/* Floating Top-Right 360° Orbit Controls */}
+      <div className="aorb-floating-controls">
+        {!show2D && (
+          <>
+            <button
+              type="button"
+              className={`aorb-float-btn ${autoRotate ? 'active' : ''}`}
+              onClick={() => setAutoRotate((prev) => !prev)}
+              title="Toggle smooth 360° Auto-Rotation of the AI Operations Center"
+            >
+              {autoRotate ? '360° Auto Rotate: ON' : '360° Auto Rotate: OFF'}
+            </button>
+            <button
+              type="button"
+              className="aorb-float-btn"
+              onClick={handleResetView}
+              title="Reset 360° Camera & Orbit Framing (Drag to rotate · Scroll to zoom)"
+            >
               Reset Orbit
             </button>
-          )}
-          <button
-            type="button"
-            className="aorb-mini-btn"
-            onClick={() => setForce2D((prev) => !prev)}
-            title="Switch between WebGL 3D Space Orbit and Low-Resource 2D Mode"
-          >
-            {show2D ? 'Switch to 3D WebGL' : '2D Lite Mode'}
-          </button>
-        </div>
+          </>
+        )}
+        <button
+          type="button"
+          className="aorb-float-btn"
+          onClick={() => setForce2D((prev) => !prev)}
+          title="Switch between 360° WebGL 3D Office and Low-Resource 2D Mode"
+        >
+          {show2D ? '3D WebGL' : '2D Lite Mode'}
+        </button>
       </div>
+
+      {/* Subtle Floating Hover Badge */}
+      {!show2D && hoveredName && (
+        <div className="aorb-floating-hover-chip" aria-live="polite">
+          Inspect: {hoveredName}
+        </div>
+      )}
 
       {!show2D ? (
         <div className="aorb-webgl-container">
+          {/* Exact Master Reference Office Room (ZERO dark blur overlay, 100% original clarity & branding) */}
+          <img
+            src="/assets/tnpsc-exact-office-room.jpg"
+            alt="TNPSC Aspirant Orbit AI Operations Center"
+            className="aorb-exact-office-bg"
+            loading="eager"
+            decoding="async"
+          />
           <div ref={mountRef} className="aorb-webgl-mount" />
-          {/* Floating Glassmorphic Island Pill Badges (projected from 3D coordinates) */}
+          {/* Projected Glassmorphic Island Pill Badges (stay crisp & anchored to rotating department platforms) */}
           <div className="aorb-label-overlay">
-            {labels.map(
-              (lbl) =>
-                lbl.visible && (
-                  <button
-                    key={lbl.departmentId}
-                    type="button"
-                    className={`aorb-island-pill ${selectedDepartmentId === lbl.departmentId ? 'selected' : ''} ${
-                      lbl.departmentId === 'central_orbit' ? 'central' : ''
-                    }`}
-                    style={{
-                      left: `${lbl.x}px`,
-                      top: `${lbl.y}px`,
-                      borderColor: `${lbl.accentColor}88`,
-                      boxShadow: `0 0 18px ${lbl.accentColor}33`,
-                    }}
-                    onClick={() => onSelectDepartment(lbl.departmentId)}
-                  >
-                    <span
-                      className={`aorb-pill-dot ${ACTIVE_STATUSES.has(lbl.status) ? 'pulse' : ''}`}
-                      style={{ backgroundColor: lbl.accentColor }}
-                    />
-                    <span className="aorb-pill-name">{lbl.name}</span>
-                    <span className="aorb-pill-count">
-                      {lbl.activeAgents}/{lbl.totalAgents}
-                    </span>
-                  </button>
-                )
-            )}
+            {departments.map((dept) => (
+              <button
+                key={dept.departmentId}
+                ref={(el) => {
+                  if (el) labelElsRef.current.set(dept.departmentId, el);
+                  else labelElsRef.current.delete(dept.departmentId);
+                }}
+                type="button"
+                className={`aorb-island-pill ${selectedDepartmentId === dept.departmentId ? 'selected' : ''} ${
+                  dept.departmentId === 'central_orbit' ? 'central' : ''
+                }`}
+                style={{
+                  left: '50%',
+                  top: '50%',
+                  opacity: 0,
+                  borderColor: `${dept.accentColor}99`,
+                  boxShadow: `0 0 18px ${dept.accentColor}38`,
+                }}
+                onClick={() => onSelectDepartment(dept.departmentId)}
+              >
+                <span
+                  className={`aorb-pill-dot ${ACTIVE_STATUSES.has(dept.status) ? 'pulse' : ''}`}
+                  style={{ backgroundColor: dept.accentColor }}
+                />
+                <span className="aorb-pill-name">{dept.name}</span>
+                <span className="aorb-pill-count">
+                  {dept.activeAgents}/{dept.totalAgents}
+                </span>
+              </button>
+            ))}
           </div>
         </div>
       ) : (
-        /* Low-Resource / Non-WebGL 2D Space Orbit Fallback */
+        /* Low-Resource / Non-WebGL 2D Fallback */
         <div className="aorb-fallback-grid">
           {departments.map((dept) => {
             const deptAgents = agents.filter((a) => a.departmentId === dept.departmentId);

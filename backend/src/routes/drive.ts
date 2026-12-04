@@ -1,5 +1,6 @@
 import { Router, Request, Response, NextFunction } from 'express';
-import { verifyAdminToken, AuthenticatedRequest } from '../middleware/auth';
+import pool from '../db';
+import { verifyAdminToken, requireStudentOrAdminAuth, AuthenticatedRequest } from '../middleware/auth';
 import {
   applyDriveTextbookWorkflowAction,
   createDriveAuthorizationUrl,
@@ -31,6 +32,20 @@ import {
   queryDriveTextbooksPaginated,
   restoreTrashedDriveTextbooks,
 } from '../services/driveBulkTextbookService';
+import {
+  extractAndPersistPdf,
+  getExtractionStatus,
+  getExtractedPages,
+  extractAllPendingMaterials,
+  getOverallExtractionOverview,
+  retryAllFailedPages,
+} from '../services/pdfExtractionService';
+import {
+  initiateResumableUpload,
+  verifyUploadedFile,
+  deleteDriveFile,
+} from '../services/googleDriveService';
+import { classifyPdf } from '../services/bulkClassificationService';
 
 const router = Router();
 
@@ -96,7 +111,7 @@ router.use((_req: Request, res: Response, next: NextFunction) => {
   next();
 });
 
-router.get('/oauth/start', requireDriveAdminAuth, (req: AuthenticatedRequest, res: Response) => {
+router.get(['/oauth/start', '/auth/url'], requireDriveAdminAuth, (req: AuthenticatedRequest, res: Response) => {
   try {
     const reqHost = String(req.headers['x-forwarded-host'] || req.headers.host || '');
     const originHint =
@@ -122,7 +137,7 @@ router.get('/oauth/start', requireDriveAdminAuth, (req: AuthenticatedRequest, re
   }
 });
 
-router.get('/oauth/diagnose', requireDriveAdminAuth, async (req: AuthenticatedRequest, res: Response) => {
+router.get(['/oauth/diagnose', '/config-check'], requireDriveAdminAuth, async (req: AuthenticatedRequest, res: Response) => {
   try {
     const reqHost = String(req.headers['x-forwarded-host'] || req.headers.host || '');
     const cfg = validateDriveOAuthConfig(reqHost);
@@ -148,7 +163,7 @@ router.get('/oauth/diagnose', requireDriveAdminAuth, async (req: AuthenticatedRe
   }
 });
 
-router.get('/oauth/callback', async (req: Request, res: Response) => {
+router.get(['/oauth/callback', '/callback'], async (req: Request, res: Response) => {
   const { code, state, error: googleError } = req.query;
   const reqHost = String(req.headers['x-forwarded-host'] || req.headers.host || '');
   const canonicalRedirect = resolveCanonicalRedirectUri(reqHost);
@@ -197,11 +212,42 @@ router.get('/oauth/callback', async (req: Request, res: Response) => {
 router.get('/status', requireDriveAdminAuth, async (req: AuthenticatedRequest, res: Response) => {
   try {
     const reqHost = String(req.headers['x-forwarded-host'] || req.headers.host || '');
-    const forceVerify = req.query.verify === 'true';
+    const forceVerify = req.query.verify === 'true' || req.query.refresh === 'true';
     const summary = forceVerify
       ? await verifyLiveDriveConnection(reqHost)
       : await getDriveConnectionSummary(reqHost);
-    return res.status(200).json({ status: 'success', data: summary });
+
+    // Aggregate persisted storage size from textbooks without altering existing records
+    let storageUsedBytes = 0;
+    try {
+      const sizeRes = await pool.query(`SELECT COALESCE(SUM(file_size), 0)::bigint AS total_bytes FROM textbooks WHERE deleted_at IS NULL`);
+      storageUsedBytes = Number(sizeRes.rows[0]?.total_bytes || 0);
+    } catch {
+      storageUsedBytes = 0;
+    }
+
+    const isTrulyConnected = Boolean(summary.connected && summary.oauthVerified && summary.driveApiAccessible);
+    const connectionState = isTrulyConnected
+      ? 'CONNECTED'
+      : summary.tokenStatus === 'EXPIRED'
+      ? 'TOKEN_EXPIRED'
+      : summary.tokenStatus === 'MISSING' || summary.status === 'NOT_CONNECTED'
+      ? 'AUTHORIZATION_REQUIRED'
+      : 'CONNECTION_ERROR';
+
+    return res.status(200).json({
+      status: 'success',
+      data: {
+        ...summary,
+        connected: isTrulyConnected,
+        email: summary.accountEmail,
+        connectionState,
+        error: summary.lastError,
+        pdfCount: summary.counts.drivePdfsDiscovered,
+        totalFiles: summary.counts.drivePdfsDiscovered,
+        storageUsedBytes,
+      },
+    });
   } catch (err: any) {
     return res.status(err?.statusCode || 500).json({
       status: 'error',
@@ -526,6 +572,287 @@ router.get('/textbooks/audit-logs', requireDriveAdminAuth, async (req: Authentic
     return res.status(200).json({ status: 'success', data: logs });
   } catch (err: any) {
     return res.status(500).json({ status: 'error', message: err?.message || 'Failed to load audit logs.' });
+  }
+});
+
+// ============================================================================
+// PDF MATERIALS, EXTRACTION OVERVIEW & UPLOAD COMPATIBILITY ROUTES
+// Preserves all Admin Dashboard PDF Materials & Student Viewer integrations.
+// ============================================================================
+
+router.get('/extraction-overview', async (_req: Request, res: Response) => {
+  try {
+    const overview = await getOverallExtractionOverview();
+    return res.status(200).json({ status: 'success', data: overview });
+  } catch (err: any) {
+    return res.status(500).json({
+      status: 'error',
+      message: err?.message || 'Failed to compute PDF extraction overview.',
+    });
+  }
+});
+
+router.get('/materials', async (req: Request, res: Response) => {
+  try {
+    const group = typeof req.query.group === 'string' ? req.query.group.trim() : '';
+    const standard = typeof req.query.standard === 'string' ? req.query.standard.trim() : '';
+    const subject = typeof req.query.subject === 'string' ? req.query.subject.trim() : '';
+    const term = typeof req.query.term === 'string' ? req.query.term.trim() : '';
+    const search = typeof req.query.search === 'string' ? req.query.search.trim() : '';
+    const limit = Math.min(500, Math.max(1, parseInt(String(req.query.limit || '200'), 10) || 200));
+
+    // Query existing textbooks table (136+ persisted Samacheer Kalvi textbooks)
+    const where: string[] = ['deleted_at IS NULL'];
+    const params: any[] = [];
+    if (group && group !== 'all') {
+      params.push(group.toLowerCase());
+      where.push(`LOWER(COALESCE(group_id, 'group4')) = $${params.length}`);
+    }
+    if (standard && standard !== 'all') {
+      const stdNum = parseInt(standard.replace(/\D/g, ''), 10);
+      if (Number.isFinite(stdNum)) {
+        params.push(stdNum);
+        where.push(`standard = $${params.length}`);
+      }
+    }
+    if (subject && subject !== 'all') {
+      params.push(`%${subject.toLowerCase()}%`);
+      where.push(`LOWER(COALESCE(subject, '')) LIKE $${params.length}`);
+    }
+    if (term && term !== 'all') {
+      params.push(`%${term.toLowerCase()}%`);
+      where.push(`(LOWER(COALESCE(term, '')) LIKE $${params.length} OR LOWER(COALESCE(volume, '')) LIKE $${params.length})`);
+    }
+    if (search) {
+      params.push(`%${search.toLowerCase()}%`);
+      where.push(`(LOWER(COALESCE(book_name, '')) LIKE $${params.length} OR LOWER(COALESCE(file_name, '')) LIKE $${params.length} OR LOWER(COALESCE(subject, '')) LIKE $${params.length})`);
+    }
+    params.push(limit);
+
+    const rowsRes = await pool.query(
+      `SELECT id, group_id, book_name, standard, term, volume, subject, medium, unit,
+              file_name, mime_type, file_size, google_drive_file_id, publication_status,
+              review_status, created_at, updated_at
+       FROM textbooks
+       WHERE ${where.join(' AND ')}
+       ORDER BY standard ASC, subject ASC, id DESC
+       LIMIT $${params.length}`,
+      params
+    );
+
+    const data = rowsRes.rows.map((r: any) => ({
+      id: r.id,
+      textbookId: r.id,
+      title: r.book_name || r.file_name,
+      bookName: r.book_name || r.file_name,
+      fileName: r.file_name,
+      group: r.group_id || 'group4',
+      groupId: r.group_id || 'group4',
+      standard: r.standard,
+      subject: r.subject,
+      term: r.term || r.volume || '',
+      volume: r.volume || '',
+      medium: r.medium || 'English',
+      unit: r.unit,
+      fileSize: Number(r.file_size || 0),
+      mimeType: r.mime_type || 'application/pdf',
+      googleDriveFileId: r.google_drive_file_id,
+      publicationStatus: r.publication_status,
+      reviewStatus: r.review_status,
+      viewUrl: `/api/drive/view/${r.id}`,
+      createdAt: r.created_at,
+      updatedAt: r.updated_at,
+    }));
+
+    return res.status(200).json({ status: 'success', total: data.length, data });
+  } catch (err: any) {
+    return res.status(500).json({
+      status: 'error',
+      message: err?.message || 'Failed to fetch Google Drive PDF materials.',
+    });
+  }
+});
+
+router.get('/view/:id(\\d+)', requireStudentOrAdminAuth, async (req: Request, res: Response) => {
+  try {
+    const isAdmin = Boolean((req as any).adminUser);
+    const { stream, fileName, fileSize, mimeType } = await openDriveTextbookPdfStream({
+      textbookId: Number(req.params.id),
+      isAdmin,
+    });
+    const safeAscii = fileName.replace(/["\\\r\n]/g, '_');
+    res.setHeader('Content-Type', mimeType);
+    res.setHeader(
+      'Content-Disposition',
+      `inline; filename="${safeAscii}"; filename*=UTF-8''${encodeURIComponent(fileName)}`
+    );
+    if (fileSize > 0) res.setHeader('Content-Length', String(fileSize));
+
+    req.on('close', () => {
+      if (typeof (stream as any).destroy === 'function') (stream as any).destroy();
+    });
+    stream.on('error', () => {
+      if (!res.headersSent) res.status(502).json({ status: 'error', message: 'Failed to stream PDF from Google Drive.' });
+      else res.end();
+    });
+    stream.pipe(res);
+  } catch (err: any) {
+    return res.status(err?.statusCode || 500).json({
+      status: 'error',
+      message: err?.message || 'Unable to stream PDF from Google Drive.',
+    });
+  }
+});
+
+router.post(['/extract/:id(\\d+)', '/materials/:id(\\d+)/extract'], requireDriveAdminAuth, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const id = Number(req.params.id);
+    const result = await extractAndPersistPdf({
+      textbookId: id,
+      forceReExtract: req.query.force === 'true' || Boolean(req.body?.force),
+    });
+    return res.status(200).json({ status: 'success', data: result });
+  } catch (err: any) {
+    return res.status(err?.statusCode || 500).json({
+      status: 'error',
+      message: err?.message || 'PDF extraction failed.',
+    });
+  }
+});
+
+router.get(['/extract/:id(\\d+)/status', '/materials/:id(\\d+)/extraction-status'], async (req: Request, res: Response) => {
+  try {
+    const status = await getExtractionStatus({ textbookId: Number(req.params.id) });
+    return res.status(200).json({ status: 'success', data: status });
+  } catch (err: any) {
+    return res.status(err?.statusCode || 500).json({
+      status: 'error',
+      message: err?.message || 'Failed to read extraction status.',
+    });
+  }
+});
+
+router.get(['/extract/:id(\\d+)/pages', '/materials/:id(\\d+)/extracted-pages'], requireStudentOrAdminAuth, async (req: Request, res: Response) => {
+  try {
+    const pages = await getExtractedPages({ textbookId: Number(req.params.id) });
+    return res.status(200).json({ status: 'success', data: pages });
+  } catch (err: any) {
+    return res.status(err?.statusCode || 500).json({
+      status: 'error',
+      message: err?.message || 'Failed to read extracted pages.',
+    });
+  }
+});
+
+router.post(['/extract/:id(\\d+)/retry-failed', '/materials/:id(\\d+)/retry-failed'], requireDriveAdminAuth, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const result = await extractAndPersistPdf({
+      textbookId: Number(req.params.id),
+      forceReExtract: false,
+    });
+    return res.status(200).json({ status: 'success', data: result });
+  } catch (err: any) {
+    return res.status(err?.statusCode || 500).json({
+      status: 'error',
+      message: err?.message || 'Retry failed pages operation failed.',
+    });
+  }
+});
+
+router.post('/extract-all-pending', requireDriveAdminAuth, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const chunked = req.query.chunked === 'true' || Boolean(req.body?.chunked);
+    const limit = parseInt(String(req.query.limit || req.body?.limit || '10'), 10) || 10;
+    const result = await extractAllPendingMaterials({ chunked, limit });
+    return res.status(200).json({ status: 'success', data: result });
+  } catch (err: any) {
+    return res.status(err?.statusCode || 500).json({
+      status: 'error',
+      message: err?.message || 'Bulk PDF extraction failed.',
+    });
+  }
+});
+
+router.post('/retry-all-failed', requireDriveAdminAuth, async (_req: AuthenticatedRequest, res: Response) => {
+  try {
+    const result = await retryAllFailedPages();
+    return res.status(200).json({ status: 'success', data: result });
+  } catch (err: any) {
+    return res.status(err?.statusCode || 500).json({
+      status: 'error',
+      message: err?.message || 'Failed to retry failed extraction pages.',
+    });
+  }
+});
+
+router.post('/upload/initiate', requireDriveAdminAuth, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const { fileName, mimeType, fileSize, group, standard, subject, term } = req.body || {};
+    if (!fileName || typeof fileName !== 'string') {
+      return res.status(400).json({ status: 'error', message: 'fileName is required to initiate Drive upload.' });
+    }
+    const result = await initiateResumableUpload({
+      fileName: fileName.trim(),
+      mimeType: typeof mimeType === 'string' && mimeType ? mimeType : 'application/pdf',
+      fileSize: Number(fileSize) || 0,
+      origin: typeof req.headers.origin === 'string' ? req.headers.origin : undefined,
+      group: typeof group === 'string' ? group : undefined,
+      subject: typeof subject === 'string' ? subject : undefined,
+    });
+    return res.status(200).json({ status: 'success', data: result });
+  } catch (err: any) {
+    return res.status(err?.statusCode || 500).json({
+      status: 'error',
+      message: err?.message || 'Failed to initiate Google Drive resumable upload.',
+    });
+  }
+});
+
+router.post('/upload/complete', requireDriveAdminAuth, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const { fileId } = req.body || {};
+    if (!fileId || typeof fileId !== 'string') {
+      return res.status(400).json({ status: 'error', message: 'fileId is required to complete Drive upload.' });
+    }
+    const verified = await verifyUploadedFile(fileId.trim());
+    return res.status(200).json({ status: 'success', data: verified });
+  } catch (err: any) {
+    return res.status(err?.statusCode || 500).json({
+      status: 'error',
+      message: err?.message || 'Failed to verify completed Google Drive upload.',
+    });
+  }
+});
+
+router.post('/bulk/classify', requireDriveAdminAuth, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const files = Array.isArray(req.body?.files) ? req.body.files : [];
+    const results = files.map((f: any) =>
+      classifyPdf({
+        fileName: String(f?.fileName || f?.name || ''),
+        fileSize: Number(f?.fileSize || f?.size || 0),
+      })
+    );
+    return res.status(200).json({ status: 'success', data: results });
+  } catch (err: any) {
+    return res.status(400).json({ status: 'error', message: err?.message || 'Bulk PDF classification failed.' });
+  }
+});
+
+router.delete('/materials/:id(\\d+)', requireDriveAdminAuth, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const id = Number(req.params.id);
+    const existing = await pool.query(`SELECT id, google_drive_file_id FROM textbooks WHERE id = $1`, [id]);
+    if (existing.rows.length === 0) {
+      return res.status(404).json({ status: 'error', message: 'Material record not found.' });
+    }
+    await pool.query(`UPDATE textbooks SET deleted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = $1`, [id]);
+    if (req.query.deleteFromDrive === 'true' && existing.rows[0].google_drive_file_id) {
+      await deleteDriveFile(String(existing.rows[0].google_drive_file_id)).catch(() => {});
+    }
+    return res.status(200).json({ status: 'success', message: 'Material moved to trash.' });
+  } catch (err: any) {
+    return res.status(500).json({ status: 'error', message: err?.message || 'Failed to delete material.' });
   }
 });
 

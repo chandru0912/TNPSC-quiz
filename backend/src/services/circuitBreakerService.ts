@@ -66,11 +66,11 @@ export const SERVICE_BREAKER_PROFILES: Record<string, BreakerProfileConfig> = {
   },
   gemini_api: {
     name: 'gemini_api',
-    timeoutMs: parseEnvInt('CB_AI_TIMEOUT_MS', 45_000),
-    errorThresholdPercentage: parseEnvInt('CB_ERROR_THRESHOLD_PCT', 50),
-    resetTimeoutMs: parseEnvInt('CB_RESET_TIMEOUT_MS', 30_000),
-    volumeThreshold: parseEnvInt('CB_VOLUME_THRESHOLD', 3),
-    maxRetries: 0, // GeminiRetryService already handles model fallback
+    timeoutMs: parseEnvInt('CB_GEMINI_TIMEOUT_MS', 52_000), // Strictly > 45s inner AbortController; wraps single Gemini call, NOT multi-retry loop
+    errorThresholdPercentage: parseEnvInt('CB_ERROR_THRESHOLD_PCT', 60),
+    resetTimeoutMs: parseEnvInt('CB_RESET_TIMEOUT_MS', 20_000),
+    volumeThreshold: parseEnvInt('CB_VOLUME_THRESHOLD', 4),
+    maxRetries: 0, // GeminiRetryService wraps each call and handles exponential backoff + model fallback
     baseBackoffMs: 400,
   },
   razorpay_orders: {

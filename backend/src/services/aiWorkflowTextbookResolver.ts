@@ -18,6 +18,7 @@ import { getMappedTextbookSubjects } from './mcqCascadeService';
 import { processAutomaticPdfExtraction } from './pdfExtractionService';
 import { indexTextbookPages, extractBilingualKeywords } from './textbookIndexingService';
 import { isFrontOrBackMatterPage, normalizeTamilPdfText } from './pdfProcessor';
+import { getDriveConnectionSummary } from './driveOAuthService';
 import {
   UnifiedLessonMappingService,
   resolveOfficialSyllabusRecord,
@@ -833,6 +834,80 @@ export async function resolveLessonMapping(
   );
 }
 
+export interface GoogleDrivePreflightResult {
+  ok: boolean;
+  status: string;
+  connected: boolean;
+  tokenStatus: string;
+  accountEmail: string | null;
+  needsReconnect: boolean;
+  message: string;
+}
+
+/**
+ * Preflight Google Drive OAuth health check before attempting Drive-hosted textbook PDF access.
+ * Detects disconnected, expired, or revoked OAuth tokens and returns an actionable reconnect message.
+ */
+export async function checkGoogleDrivePreflightHealth(): Promise<GoogleDrivePreflightResult> {
+  try {
+    const summary = await getDriveConnectionSummary();
+    const expiredOrRevoked =
+      summary.tokenStatus === 'EXPIRED' ||
+      summary.tokenStatus === 'REVOKED' ||
+      summary.status === 'TOKEN_EXPIRED' ||
+      summary.status === 'REAUTHORIZATION_REQUIRED';
+
+    if (expiredOrRevoked) {
+      return {
+        ok: false,
+        status: summary.status,
+        connected: false,
+        tokenStatus: summary.tokenStatus,
+        accountEmail: summary.accountEmail,
+        needsReconnect: true,
+        message:
+          'Google Drive authorization expired. Please reconnect Google Drive in Admin Panel → Google Drive Textbooks before starting textbook-based MCQ generation.',
+      };
+    }
+
+    if (!summary.connected || summary.status === 'NOT_CONNECTED' || summary.status === 'CONNECTION_FAILED') {
+      return {
+        ok: false,
+        status: summary.status,
+        connected: false,
+        tokenStatus: summary.tokenStatus,
+        accountEmail: summary.accountEmail,
+        needsReconnect: true,
+        message:
+          summary.lastError ||
+          'Google Drive is disconnected. Please connect Google Drive in Admin Panel → Google Drive Textbooks to access textbook PDFs.',
+      };
+    }
+
+    return {
+      ok: true,
+      status: summary.status,
+      connected: true,
+      tokenStatus: summary.tokenStatus,
+      accountEmail: summary.accountEmail,
+      needsReconnect: false,
+      message: summary.accountEmail
+        ? `Google Drive connected (${summary.accountEmail})`
+        : 'Google Drive connected and verified',
+    };
+  } catch (err: any) {
+    return {
+      ok: false,
+      status: 'CONNECTION_FAILED',
+      connected: false,
+      tokenStatus: 'MISSING',
+      accountEmail: null,
+      needsReconnect: true,
+      message: `Google Drive health check failed: ${err?.message || 'Unable to verify OAuth connection.'}`,
+    };
+  }
+}
+
 /**
  * STAGE 6 — Textbook Reading & PDF Extraction Agent
  * Retrieves verified textbook chunks. If the PDF exists in Textbook Management but is not
@@ -894,6 +969,17 @@ export async function extractAndReadTextbookLesson(
   // Auto-recovery: if PDF exists in Textbook Management but is unextracted or partially extracted,
   // run real extraction + indexing so the full textbook (including Civics/Polity chapters) is searchable.
   if (lessonMap.requiresAutoExtraction || textbook.needsExtraction) {
+    // Preflight Google Drive OAuth health check whenever the textbook PDF is hosted on Google Drive
+    if (textbook.googleDriveFileId) {
+      const driveHealth = await checkGoogleDrivePreflightHealth();
+      if (!driveHealth.ok) {
+        const driveErr = new Error(driveHealth.message) as any;
+        driveErr.code = 'DRIVE_AUTH_EXPIRED';
+        driveErr.statusCode = 401;
+        throw driveErr;
+      }
+    }
+
     const extractAll = textbook.pageCount === 0 || textbook.pageCount <= 400;
     callbacks?.onProgress?.(
       20,

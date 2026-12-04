@@ -495,10 +495,10 @@ export const AdminSidebar: React.FC<AdminSidebarProps> = ({
                   type="button"
                   className={`nav-tree-btn ${isItemActive('/admin/ai-aspirant-orbit') ? 'active' : ''}`}
                   onClick={() => handleNavClick('/admin/ai-aspirant-orbit')}
-                  title="AI Aspirant Orbit — 3D Space Multi-Agent Command Center"
+                  title="AI Assistant Orbit — 3D Multi-Agent Command Center"
                 >
                   <Orbit size={17} className="btn-lead-icon" />
-                  <span className="btn-label-text">AI ASPIRANT ORBIT</span>
+                  <span className="btn-label-text">AI Assistant Orbit</span>
                   <span className="btn-tag purple">3D</span>
                 </button>
               </li>

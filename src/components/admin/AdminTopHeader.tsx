@@ -76,7 +76,7 @@ export const AdminTopHeader: React.FC<AdminTopHeaderProps> = ({
       case 'ai-agent-workflow':
         return { group: 'AI Agent Automation', page: 'Live Workflow' };
       case 'ai-aspirant-orbit':
-        return { group: 'AI Agent Automation', page: 'AI Aspirant Orbit (3D)' };
+        return { group: 'AI Agent Automation', page: 'AI Assistant Orbit' };
       default:
         return { group: 'Admin', page: 'Control Panel' };
     }

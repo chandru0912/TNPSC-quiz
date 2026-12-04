@@ -1,21 +1,14 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef, lazy, Suspense } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import {
-  Orbit,
-  Database,
-  BookOpen,
-  ClipboardCheck,
-  FileText,
   Activity,
-  History,
-  AlertOctagon,
-  Settings,
   Play,
-  Pause,
+  Square,
   RotateCcw,
-  RefreshCw,
   ExternalLink,
   ShieldCheck,
   Cpu,
+  AlertTriangle,
 } from 'lucide-react';
 import { apiFetch, getApiUrl, parseApiResponse } from '../../utils/api';
 import { useSyllabusCascade, type GroupFilterValue } from '../SyllabusCascadeSelector';
@@ -25,21 +18,30 @@ import type {
   OrbitAgentId,
   OrbitAgentStatus,
 } from './ThreeAspirantOrbitScene';
+import { OrbitFullScreenLayout } from './orbit/OrbitFullScreenLayout';
+import { OrbitTopHeader } from './orbit/OrbitTopHeader';
+import { OrbitRightNavigation, type OrbitSubSection } from './orbit/OrbitRightNavigation';
+import {
+  OrbitAgentCard,
+  getAgentActionPolicy,
+  type OrbitAgentCardData,
+} from './orbit/OrbitAgentCard';
 import './AiAspirantOrbit.css';
 
 // Lazy-load Three.js Space Orbit scene so non-orbit & student routes never download Three.js
 const ThreeAspirantOrbitScene = lazy(() => import('./ThreeAspirantOrbitScene'));
 
-type OrbitSubSection =
-  | 'overview'
-  | 'question-bank'
-  | 'study-notes'
-  | 'mock-tests'
-  | 'previous-papers'
-  | 'workflow-monitoring'
-  | 'task-history'
-  | 'error-logs'
-  | 'agent-config';
+const VALID_TABS: ReadonlySet<OrbitSubSection> = new Set<OrbitSubSection>([
+  'overview',
+  'question-bank',
+  'study-notes',
+  'mock-tests',
+  'previous-papers',
+  'workflow-monitoring',
+  'task-history',
+  'error-logs',
+  'agent-config',
+]);
 
 interface OrbitDepartmentSummary {
   departmentId: OrbitDepartmentId;
@@ -59,27 +61,7 @@ interface OrbitDepartmentSummary {
   status: OrbitAgentStatus;
 }
 
-interface OrbitAgentRecord {
-  agentId: OrbitAgentId;
-  departmentId: OrbitDepartmentId;
-  code: string;
-  displayName: string;
-  roleTitle: string;
-  roleDescription: string;
-  accentColor: string;
-  status: OrbitAgentStatus;
-  progressPercent: number;
-  currentTaskId: string | null;
-  currentTaskSummary: string | null;
-  lastError: string | null;
-  completedTasksCount: number;
-  failedTasksCount: number;
-  config: Record<string, unknown>;
-  startedAt: string | null;
-  completedAt: string | null;
-  lastActiveAt: string | null;
-  updatedAt: string;
-}
+type OrbitAgentRecord = OrbitAgentCardData;
 
 interface OrbitTaskRecord {
   taskId: string;
@@ -90,6 +72,11 @@ interface OrbitTaskRecord {
   status: OrbitAgentStatus;
   progressPercent: number;
   linkedWorkflowId: string | null;
+  executionId?: string | null;
+  durationMs?: number | null;
+  cancellationReason?: string | null;
+  cancelledBy?: string | null;
+  cancelledAt?: string | null;
   resultSummary: Record<string, unknown> | null;
   errorMessage: string | null;
   createdBy: string;
@@ -115,6 +102,7 @@ interface OrbitMonitoringMetrics {
   tasksInProgress: number;
   completedTasks: number;
   failedTasks: number;
+  cancelledTasks?: number;
   pendingApprovals: number;
   questionsTotal: number;
   questionsStaging: number;
@@ -132,11 +120,91 @@ interface OrbitMonitoringMetrics {
 
 interface AiAspirantOrbitProps {
   token: string;
+  adminUser?: { username?: string; name?: string; role?: string } | null;
+  isFullScreen?: boolean;
+  onToggleFullScreen?: () => void;
+  onExitFullScreen?: () => void;
   onNavigate?: (path: string) => void;
 }
 
-export const AiAspirantOrbit: React.FC<AiAspirantOrbitProps> = ({ token, onNavigate }) => {
-  const [activeTab, setActiveTab] = useState<OrbitSubSection>('overview');
+export const AiAspirantOrbit: React.FC<AiAspirantOrbitProps> = ({
+  token,
+  adminUser,
+  isFullScreen: controlledFullScreen,
+  onToggleFullScreen,
+  onExitFullScreen,
+  onNavigate,
+}) => {
+  const [searchParams, setSearchParams] = useSearchParams();
+  const urlTab = searchParams.get('tab') as OrbitSubSection | null;
+  const activeTab: OrbitSubSection = urlTab && VALID_TABS.has(urlTab) ? urlTab : 'overview';
+
+  const setActiveTab = useCallback(
+    (nextTab: OrbitSubSection) => {
+      setSearchParams(
+        (prev) => {
+          const updated = new URLSearchParams(prev);
+          if (nextTab === 'overview') updated.delete('tab');
+          else updated.set('tab', nextTab);
+          return updated;
+        },
+        { replace: true }
+      );
+    },
+    [setSearchParams]
+  );
+
+  const [rightNavCollapsed, setRightNavCollapsed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('tnpsc_orbit_rnav_collapsed') === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [internalFullScreen, setInternalFullScreen] = useState(false);
+  const isFullScreen = controlledFullScreen ?? internalFullScreen;
+  const shellRef = useRef<HTMLDivElement | null>(null);
+
+  const exitFullScreenMode = useCallback(() => {
+    if (controlledFullScreen === undefined) {
+      setInternalFullScreen(false);
+    }
+    onExitFullScreen?.();
+  }, [controlledFullScreen, onExitFullScreen]);
+
+  const toggleFullScreenMode = useCallback(() => {
+    if (onToggleFullScreen) {
+      onToggleFullScreen();
+      return;
+    }
+    setInternalFullScreen((prev) => !prev);
+  }, [onToggleFullScreen]);
+
+  useEffect(() => {
+    if (!isFullScreen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        exitFullScreenMode();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [isFullScreen, exitFullScreenMode]);
+
+  const toggleRightNav = useCallback(() => {
+    setRightNavCollapsed((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem('tnpsc_orbit_rnav_collapsed', String(next));
+      } catch {
+        // ignore storage restrictions
+      }
+      return next;
+    });
+  }, []);
   const [departments, setDepartments] = useState<OrbitDepartmentSummary[]>([]);
   const [agents, setAgents] = useState<OrbitAgentRecord[]>([]);
   const [metrics, setMetrics] = useState<OrbitMonitoringMetrics | null>(null);
@@ -149,7 +217,23 @@ export const AiAspirantOrbit: React.FC<AiAspirantOrbitProps> = ({ token, onNavig
   const [sseConnected, setSseConnected] = useState(false);
   const [connectionLost, setConnectionLost] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [stopping, setStopping] = useState(false);
   const [notice, setNotice] = useState<{ type: 'info' | 'err'; text: string } | null>(null);
+  const [stopModal, setStopModal] = useState<
+    | null
+    | { mode: 'pipeline'; workflowId: string; title: string }
+    | { mode: 'agent'; agent: OrbitAgentRecord }
+  >(null);
+  const [stopReason, setStopReason] = useState('');
+  const [lastCancelledSummary, setLastCancelledSummary] = useState<{
+    workflowId: string | null;
+    taskId: string | null;
+    reason: string;
+    cancelledAt: string;
+    completedAgents: string[];
+    cancelledAgents: string[];
+    blockedAgents: string[];
+  } | null>(null);
 
   // Shared Syllabus Cascade (single source of truth for Question Bank, Study Notes, Mock Tests)
   const cascade = useSyllabusCascade({
@@ -167,16 +251,87 @@ export const AiAspirantOrbit: React.FC<AiAspirantOrbitProps> = ({ token, onNavig
   const [configDisplayName, setConfigDisplayName] = useState('');
 
   const abortRef = useRef<AbortController | null>(null);
+  const lastAgentMetaRef = useRef<
+    Map<OrbitAgentId, { seq: number; updatedAtMs: number; executionId: string | null; status: OrbitAgentStatus }>
+  >(new Map());
+  const overviewRefreshTimerRef = useRef<number | null>(null);
+
+  const TERMINAL_STATUSES = useMemo(
+    () => new Set<OrbitAgentStatus>(['COMPLETED', 'FAILED', 'CANCELLED', 'TIMED_OUT']),
+    []
+  );
+  const RUNNING_STATUSES = useMemo(
+    () => new Set<OrbitAgentStatus>(['WORKING', 'PROCESSING', 'VERIFYING', 'STAGING', 'PUBLISHING']),
+    []
+  );
 
   const applyOverview = useCallback((data: any) => {
     if (!data) return;
     if (Array.isArray(data.departments)) setDepartments(data.departments);
-    if (Array.isArray(data.agents)) setAgents(data.agents);
+    if (Array.isArray(data.agents)) {
+      const incoming = data.agents as OrbitAgentRecord[];
+      setAgents((prev) => {
+        if (prev.length !== incoming.length) {
+          for (const ag of incoming) {
+            lastAgentMetaRef.current.set(ag.agentId, {
+              seq: lastAgentMetaRef.current.get(ag.agentId)?.seq ?? 0,
+              updatedAtMs: Date.parse(ag.updatedAt) || 0,
+              executionId: ag.executionId ?? null,
+              status: ag.status,
+            });
+          }
+          return incoming;
+        }
+        const prevMap = new Map(prev.map((a) => [a.agentId, a]));
+        let changed = false;
+        const next = incoming.map((ag) => {
+          const old = prevMap.get(ag.agentId);
+          const meta = lastAgentMetaRef.current.get(ag.agentId);
+          const incomingTs = Date.parse(ag.updatedAt) || 0;
+          // Preserve object identity for unchanged agents so React.memo skips re-rendering them
+          if (
+            old &&
+            old.status === ag.status &&
+            old.progressPercent === ag.progressPercent &&
+            old.currentTaskSummary === ag.currentTaskSummary &&
+            old.currentTaskId === ag.currentTaskId &&
+            old.durationMs === ag.durationMs &&
+            old.completedTasksCount === ag.completedTasksCount &&
+            old.failedTasksCount === ag.failedTasksCount &&
+            old.cancellationReason === ag.cancellationReason
+          ) {
+            return old;
+          }
+          // Reject stale snapshot overwriting a newer terminal status from the same executionId
+          if (
+            old &&
+            meta &&
+            incomingTs > 0 &&
+            incomingTs < meta.updatedAtMs &&
+            meta.executionId &&
+            meta.executionId === (ag.executionId ?? null) &&
+            TERMINAL_STATUSES.has(meta.status) &&
+            !TERMINAL_STATUSES.has(ag.status)
+          ) {
+            return old;
+          }
+          changed = true;
+          lastAgentMetaRef.current.set(ag.agentId, {
+            seq: meta?.seq ?? 0,
+            updatedAtMs: Math.max(incomingTs, meta?.updatedAtMs ?? 0),
+            executionId: ag.executionId ?? null,
+            status: ag.status,
+          });
+          return ag;
+        });
+        return changed ? next : prev;
+      });
+    }
     if (data.metrics) setMetrics(data.metrics);
     if (Array.isArray(data.recentTasks)) setRecentTasks(data.recentTasks);
     if (Array.isArray(data.recentLogs)) setRecentLogs(data.recentLogs);
     if (Array.isArray(data.errorLogs)) setErrorLogs(data.errorLogs);
-  }, []);
+  }, [TERMINAL_STATUSES]);
 
   const fetchOverview = useCallback(async () => {
     try {
@@ -194,6 +349,16 @@ export const AiAspirantOrbit: React.FC<AiAspirantOrbitProps> = ({ token, onNavig
       setConnectionLost(true);
     }
   }, [token, applyOverview]);
+
+  const scheduleOverviewRefresh = useCallback(() => {
+    if (overviewRefreshTimerRef.current) {
+      window.clearTimeout(overviewRefreshTimerRef.current);
+    }
+    overviewRefreshTimerRef.current = window.setTimeout(() => {
+      overviewRefreshTimerRef.current = null;
+      void fetchOverview();
+    }, 240);
+  }, [fetchOverview]);
 
   // Real-time SSE connection via fetch() with Bearer Admin Token
   useEffect(() => {
@@ -247,9 +412,79 @@ export const AiAspirantOrbit: React.FC<AiAspirantOrbitProps> = ({ token, onNavig
               const parsed = JSON.parse(dataLine);
               if (evName === 'snapshot') {
                 applyOverview(parsed);
+              } else if (evName === 'agent_status' && parsed?.data?.agentId) {
+                const payload = parsed.data;
+                const agId = payload.agentId as OrbitAgentId;
+                const nextStatus = payload.status as OrbitAgentStatus;
+                const incomingSeq = typeof parsed.seq === 'number' ? parsed.seq : 0;
+                const incomingTs = Date.parse(payload.updatedAt || parsed.timestamp || '') || Date.now();
+                const incomingExecId: string | null = payload.executionId ?? null;
+
+                const prevMeta = lastAgentMetaRef.current.get(agId);
+                // Safe event ordering: reject out-of-order seq/timestamp or delayed non-terminal reverting terminal status
+                if (prevMeta) {
+                  if (incomingSeq > 0 && prevMeta.seq > 0 && incomingSeq < prevMeta.seq) continue;
+                  if (incomingTs < prevMeta.updatedAtMs) continue;
+                  if (
+                    incomingExecId &&
+                    prevMeta.executionId === incomingExecId &&
+                    TERMINAL_STATUSES.has(prevMeta.status) &&
+                    RUNNING_STATUSES.has(nextStatus)
+                  ) {
+                    continue;
+                  }
+                }
+
+                lastAgentMetaRef.current.set(agId, {
+                  seq: Math.max(incomingSeq, prevMeta?.seq ?? 0),
+                  updatedAtMs: Math.max(incomingTs, prevMeta?.updatedAtMs ?? 0),
+                  executionId: incomingExecId ?? prevMeta?.executionId ?? null,
+                  status: nextStatus,
+                });
+
+                // Surgical per-agent state patch (unchanged agents keep identical object references)
+                setAgents((prev) => {
+                  const idx = prev.findIndex((a) => a.agentId === agId);
+                  if (idx < 0) return prev;
+                  const old = prev[idx];
+                  const updated: OrbitAgentRecord = {
+                    ...old,
+                    status: nextStatus,
+                    progressPercent:
+                      typeof payload.progressPercent === 'number' ? payload.progressPercent : old.progressPercent,
+                    currentTaskId:
+                      payload.currentTaskId !== undefined ? payload.currentTaskId : old.currentTaskId,
+                    currentTaskSummary:
+                      payload.currentTaskSummary !== undefined ? payload.currentTaskSummary : old.currentTaskSummary,
+                    executionId: incomingExecId !== null ? incomingExecId : old.executionId,
+                    durationMs:
+                      payload.durationMs !== undefined ? payload.durationMs : old.durationMs,
+                    cancellationReason:
+                      payload.cancellationReason !== undefined ? payload.cancellationReason : old.cancellationReason,
+                    cancelledAt:
+                      payload.cancelledAt !== undefined ? payload.cancelledAt : old.cancelledAt,
+                    lastError: payload.lastError !== undefined ? payload.lastError : old.lastError,
+                    updatedAt: payload.updatedAt || old.updatedAt,
+                  };
+                  const copy = prev.slice();
+                  copy[idx] = updated;
+                  return copy;
+                });
+              } else if (evName === 'activity_log' && parsed?.data?.id) {
+                const newLog = parsed.data as OrbitActivityLogRecord;
+                setRecentLogs((prev) => {
+                  if (prev.some((l) => l.id === newLog.id)) return prev;
+                  return [newLog, ...prev].slice(0, 80);
+                });
+                if (newLog.level === 'error') {
+                  setErrorLogs((prev) => {
+                    if (prev.some((l) => l.id === newLog.id)) return prev;
+                    return [newLog, ...prev].slice(0, 50);
+                  });
+                }
               } else {
-                // On any live backend transition, refresh authoritative overview state
-                void fetchOverview();
+                // On task_update or metrics_refresh, run a debounced overview sync
+                scheduleOverviewRefresh();
               }
             } catch {
               // ignore malformed chunk
@@ -272,8 +507,9 @@ export const AiAspirantOrbit: React.FC<AiAspirantOrbitProps> = ({ token, onNavig
       active = false;
       abortRef.current?.abort();
       if (reconnectTimer) window.clearTimeout(reconnectTimer);
+      if (overviewRefreshTimerRef.current) window.clearTimeout(overviewRefreshTimerRef.current);
     };
-  }, [token, fetchOverview, applyOverview]);
+  }, [token, fetchOverview, applyOverview, scheduleOverviewRefresh, TERMINAL_STATUSES, RUNNING_STATUSES]);
 
   const dispatchOrbitTask = async (
     taskType: string,
@@ -304,7 +540,181 @@ export const AiAspirantOrbit: React.FC<AiAspirantOrbitProps> = ({ token, onNavig
     }
   };
 
-  const handlePauseToggle = async (agent: OrbitAgentRecord) => {
+  const activeQuestionBankTask = useMemo(
+    () =>
+      recentTasks.find(
+        (t) =>
+          t.departmentId === 'dept_question_bank' &&
+          (RUNNING_STATUSES.has(t.status) || t.status === 'QUEUED' || t.status === 'CANCEL_REQUESTED')
+      ) || null,
+    [recentTasks, RUNNING_STATUSES]
+  );
+
+  const latestQuestionBankTask = useMemo(
+    () =>
+      recentTasks.find(
+        (t) => t.departmentId === 'dept_question_bank' && t.taskType === 'question_bank_workflow'
+      ) || null,
+    [recentTasks]
+  );
+
+  const canStopQuestionBankPipeline = Boolean(
+    activeQuestionBankTask &&
+      (RUNNING_STATUSES.has(activeQuestionBankTask.status) || activeQuestionBankTask.status === 'QUEUED')
+  );
+
+  const canRetryFailedQuestionBankStage = Boolean(
+    !canStopQuestionBankPipeline &&
+      latestQuestionBankTask &&
+      (latestQuestionBankTask.status === 'FAILED' || latestQuestionBankTask.status === 'TIMED_OUT')
+  );
+
+  const canResumeQuestionBankPipeline = Boolean(
+    !canStopQuestionBankPipeline &&
+      latestQuestionBankTask &&
+      (latestQuestionBankTask.status === 'FAILED' ||
+        latestQuestionBankTask.status === 'TIMED_OUT' ||
+        latestQuestionBankTask.status === 'PAUSED' ||
+        latestQuestionBankTask.status === 'CANCELLED')
+  );
+
+  const handleRetryFailedStage = useCallback(
+    async (workflowOrTaskId: string) => {
+      setBusy(true);
+      setNotice(null);
+      setLastCancelledSummary(null);
+      try {
+        const res = await apiFetch(
+          `/api/admin/orbit/pipelines/${encodeURIComponent(workflowOrTaskId)}/retry-stage`,
+          {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${token}` },
+          }
+        );
+        const { data: json } = await parseApiResponse<any>(res);
+        if (!res.ok || json?.status !== 'success') {
+          throw new Error(json?.message || 'Failed to retry failed stage.');
+        }
+        setNotice({
+          type: 'info',
+          text: `Retrying failed stage on ${json.task?.linkedWorkflowId || workflowOrTaskId} — completed upstream agents preserved.`,
+        });
+        await fetchOverview();
+      } catch (err: any) {
+        setNotice({ type: 'err', text: err?.message || 'Failed to retry stage.' });
+      } finally {
+        setBusy(false);
+      }
+    },
+    [token, fetchOverview]
+  );
+
+  const handleResumePipeline = useCallback(
+    async (workflowOrTaskId: string) => {
+      setBusy(true);
+      setNotice(null);
+      setLastCancelledSummary(null);
+      try {
+        const res = await apiFetch(
+          `/api/admin/orbit/pipelines/${encodeURIComponent(workflowOrTaskId)}/resume`,
+          {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${token}` },
+          }
+        );
+        const { data: json } = await parseApiResponse<any>(res);
+        if (!res.ok || json?.status !== 'success') {
+          throw new Error(json?.message || 'Failed to resume pipeline.');
+        }
+        setNotice({
+          type: 'info',
+          text: `Resumed pipeline ${json.task?.linkedWorkflowId || workflowOrTaskId} from first incomplete stage.`,
+        });
+        await fetchOverview();
+      } catch (err: any) {
+        setNotice({ type: 'err', text: err?.message || 'Failed to resume pipeline.' });
+      } finally {
+        setBusy(false);
+      }
+    },
+    [token, fetchOverview]
+  );
+
+  const handleSelectAgentCard = useCallback((ag: OrbitAgentRecord) => {
+    setSelectedDeptId(ag.departmentId);
+    setSelectedAgentId(ag.agentId);
+  }, []);
+
+  const handleRequestStopAgent = useCallback((ag: OrbitAgentRecord) => {
+    setStopReason('');
+    setStopModal({ mode: 'agent', agent: ag });
+  }, []);
+
+  const executeConfirmedStop = async () => {
+    if (!stopModal) return;
+    setStopping(true);
+    setBusy(true);
+    setNotice(null);
+    const reasonText = stopReason.trim() || 'Stopped by administrator';
+    try {
+      if (stopModal.mode === 'pipeline') {
+        const targetId = encodeURIComponent(stopModal.workflowId || 'active');
+        const res = await apiFetch(`/api/admin/orbit/pipelines/${targetId}/stop`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ reason: reasonText }),
+        });
+        const { data: json } = await parseApiResponse<any>(res);
+        if (!res.ok || json?.status !== 'success') {
+          throw new Error(json?.message || 'Failed to stop pipeline.');
+        }
+        setLastCancelledSummary({
+          workflowId: json.workflowId || null,
+          taskId: json.taskId || null,
+          reason: json.reason || reasonText,
+          cancelledAt: json.cancelledAt || new Date().toISOString(),
+          completedAgents: Array.isArray(json.completedAgents) ? json.completedAgents : [],
+          cancelledAgents: Array.isArray(json.cancelledAgents) ? json.cancelledAgents : [],
+          blockedAgents: Array.isArray(json.blockedAgents) ? json.blockedAgents : [],
+        });
+        setNotice({
+          type: 'info',
+          text: `PIPELINE STATUS: CANCELLED — ${json.reason || reasonText}.`,
+        });
+      } else {
+        const ag = stopModal.agent;
+        const res = await apiFetch(`/api/admin/orbit/agents/${ag.agentId}/stop`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ reason: reasonText }),
+        });
+        const { data: json } = await parseApiResponse<any>(res);
+        if (!res.ok || json?.status !== 'success') {
+          throw new Error(json?.message || `Failed to stop agent ${ag.code}.`);
+        }
+        setNotice({
+          type: 'info',
+          text: `Agent ${ag.code} (${ag.displayName}) stopped (${json.agentStatus || 'CANCELLED'}).`,
+        });
+      }
+      setStopModal(null);
+      setStopReason('');
+      await fetchOverview();
+    } catch (err: any) {
+      setNotice({ type: 'err', text: err?.message || 'Cancellation failed.' });
+    } finally {
+      setStopping(false);
+      setBusy(false);
+    }
+  };
+
+  const handlePauseToggle = useCallback(async (agent: OrbitAgentRecord) => {
     setBusy(true);
     setNotice(null);
     try {
@@ -322,9 +732,9 @@ export const AiAspirantOrbit: React.FC<AiAspirantOrbitProps> = ({ token, onNavig
     } finally {
       setBusy(false);
     }
-  };
+  }, [token, fetchOverview]);
 
-  const handleRetryTask = async (taskId: string) => {
+  const handleRetryTask = useCallback(async (taskId: string) => {
     setBusy(true);
     setNotice(null);
     try {
@@ -341,7 +751,7 @@ export const AiAspirantOrbit: React.FC<AiAspirantOrbitProps> = ({ token, onNavig
     } finally {
       setBusy(false);
     }
-  };
+  }, [token, fetchOverview]);
 
   const handleSaveConfig = async () => {
     if (!configDisplayName.trim()) return;
@@ -538,41 +948,18 @@ export const AiAspirantOrbit: React.FC<AiAspirantOrbitProps> = ({ token, onNavig
           <h3 className="aorb-panel-title">Internal Agent Roles ({deptAgents.length})</h3>
           <div className="aorb-agent-list">
             {deptAgents.map((ag) => (
-              <div
+              <OrbitAgentCard
                 key={ag.agentId}
-                className={`aorb-agent-card ${selectedAgentId === ag.agentId ? 'selected' : ''}`}
-                onClick={() => {
-                  setSelectedDeptId(deptId);
-                  setSelectedAgentId(ag.agentId);
-                }}
-              >
-                <div className="aorb-agent-card-top">
-                  <strong>
-                    {ag.code} · {ag.displayName}
-                  </strong>
-                  <span className={`aorb-status-chip st-${ag.status.toLowerCase()}`}>{ag.status}</span>
-                </div>
-                <p className="aorb-agent-desc">{ag.roleDescription}</p>
-                <div className="aorb-agent-meta">
-                  {ag.currentTaskSummary || 'Standing by for Central Orchestrator task.'}
-                </div>
-                <div className="aorb-btn-row" style={{ marginTop: '0.2rem' }}>
-                  <button
-                    type="button"
-                    className="aorb-mini-btn"
-                    disabled={busy}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      void handlePauseToggle(ag);
-                    }}
-                  >
-                    {ag.status === 'PAUSED' ? 'Resume' : 'Pause'}
-                  </button>
-                  <span style={{ fontSize: '0.7rem', color: '#94a3b8', alignSelf: 'center' }}>
-                    Done: {ag.completedTasksCount} · Failed: {ag.failedTasksCount}
-                  </span>
-                </div>
-              </div>
+                agent={ag}
+                variant="detailed"
+                selected={selectedAgentId === ag.agentId}
+                disabled={busy || stopping}
+                onSelect={handleSelectAgentCard}
+                onRequestStop={handleRequestStopAgent}
+                onResume={handlePauseToggle}
+                onRetryTask={handleRetryTask}
+                onOpenApproval={() => onNavigate?.('/admin/question-bank')}
+              />
             ))}
           </div>
         </div>
@@ -619,68 +1006,37 @@ export const AiAspirantOrbit: React.FC<AiAspirantOrbitProps> = ({ token, onNavig
   };
 
   return (
-    <div className="aorb-root">
-      {/* Top Command Bar */}
-      <div className="aorb-topbar">
-        <div className="aorb-topbar-left">
-          <div className="aorb-orbit-emblem">
-            <Orbit size={20} />
-          </div>
-          <div>
-            <h2 className="aorb-topbar-title">TNPSC ASPIRANT ORBIT</h2>
-            <p className="aorb-topbar-sub">
-              Space-Based Multi-Agent Command Center · 1 Central Supervisor + 4 Departments (21 Real Agents)
-            </p>
-          </div>
-        </div>
-        <div className="aorb-topbar-right">
-          <span className={`aorb-conn-pill ${connectionLost || !sseConnected ? 'lost' : 'live'}`}>
-            <span className="aorb-dot" />
-            {connectionLost || !sseConnected ? 'CONNECTION LOST' : 'LIVE SSE STREAM'}
-          </span>
-          <button type="button" className="aorb-mini-btn" onClick={() => void fetchOverview()}>
-            <RefreshCw size={13} style={{ marginRight: 4, verticalAlign: 'middle' }} />
-            Refresh
-          </button>
-        </div>
-      </div>
-
+    <OrbitFullScreenLayout
+      shellRef={shellRef}
+      isFullScreen={isFullScreen}
+      workspaceClassName={activeTab === 'overview' ? 'overview-mode' : ''}
+      header={
+        <OrbitTopHeader
+          sseConnected={sseConnected}
+          connectionLost={connectionLost}
+          activeAgentsCount={metrics?.activeAgents ?? 0}
+          adminUser={adminUser}
+          isFullScreen={isFullScreen}
+          onRefresh={() => void fetchOverview()}
+          onToggleFullScreen={toggleFullScreenMode}
+          onOpenMobileNav={() => setMobileNavOpen(true)}
+        />
+      }
+      rightNavigation={
+        <OrbitRightNavigation
+          activeTab={activeTab}
+          onSelectTab={setActiveTab}
+          collapsed={rightNavCollapsed}
+          onToggleCollapse={toggleRightNav}
+          mobileOpen={mobileNavOpen}
+          onCloseMobile={() => setMobileNavOpen(false)}
+          errorCount={errorLogs.length}
+          activeAgentsCount={metrics?.activeAgents ?? 0}
+          pendingApprovalsCount={metrics?.pendingApprovals ?? 0}
+        />
+      }
+    >
       {notice && <div className={`aorb-notice ${notice.type === 'err' ? 'err' : ''}`}>{notice.text}</div>}
-
-      {/* 9 Admin Sub-Sections */}
-      <div className="aorb-subnav" role="tablist">
-        {(
-          [
-            { id: 'overview', label: 'Orbit Overview', icon: Orbit },
-            { id: 'question-bank', label: 'Question Bank Team', icon: Database },
-            { id: 'study-notes', label: 'Study Notes Team', icon: BookOpen },
-            { id: 'mock-tests', label: 'Mock Test Team', icon: ClipboardCheck },
-            { id: 'previous-papers', label: 'Previous Year Papers Team', icon: FileText },
-            { id: 'workflow-monitoring', label: 'Workflow Monitoring', icon: Activity },
-            { id: 'task-history', label: 'Task History', icon: History },
-            { id: 'error-logs', label: 'Error Logs', icon: AlertOctagon, count: errorLogs.length },
-            { id: 'agent-config', label: 'Agent Configuration', icon: Settings },
-          ] as Array<{ id: OrbitSubSection; label: string; icon: React.ComponentType<any>; count?: number }>
-        ).map((tab) => {
-          const Icon = tab.icon;
-          return (
-            <button
-              key={tab.id}
-              type="button"
-              role="tab"
-              aria-selected={activeTab === tab.id}
-              className={`aorb-tab-btn ${activeTab === tab.id ? 'active' : ''}`}
-              onClick={() => setActiveTab(tab.id)}
-            >
-              <Icon size={14} />
-              <span>{tab.label}</span>
-              {typeof tab.count === 'number' && tab.count > 0 && (
-                <span className="aorb-badge-err">{tab.count}</span>
-              )}
-            </button>
-          );
-        })}
-      </div>
 
       {/* Compact Central Monitoring Panel (7 Required KPIs) */}
       <div className="aorb-kpi-strip">
@@ -707,6 +1063,10 @@ export const AiAspirantOrbit: React.FC<AiAspirantOrbitProps> = ({ token, onNavig
         <div className="aorb-kpi-card red">
           <span className="aorb-kpi-label">Failed Tasks</span>
           <span className="aorb-kpi-value">{metrics?.failedTasks ?? 0}</span>
+        </div>
+        <div className="aorb-kpi-card amber">
+          <span className="aorb-kpi-label">Cancelled Tasks</span>
+          <span className="aorb-kpi-value">{metrics?.cancelledTasks ?? 0}</span>
         </div>
         <div className="aorb-kpi-card amber">
           <span className="aorb-kpi-label">Pending Approvals</span>
@@ -744,7 +1104,7 @@ export const AiAspirantOrbit: React.FC<AiAspirantOrbitProps> = ({ token, onNavig
 
           <div className="aorb-lower-grid">
             {/* Interactive Department or Agent Details Panel */}
-            <div className="aorb-panel">
+            <div className="aorb-panel aorb-bottom-panel">
               {selectedAgent ? (
                 <>
                   <div className="aorb-panel-header">
@@ -756,39 +1116,62 @@ export const AiAspirantOrbit: React.FC<AiAspirantOrbitProps> = ({ token, onNavig
                       {selectedAgent.status}
                     </span>
                   </div>
-                  <p className="aorb-agent-desc">{selectedAgent.roleDescription}</p>
-                  <div className="aorb-agent-meta">
-                    <div><strong>Agent ID:</strong> <code>{selectedAgent.agentId}</code></div>
-                    <div><strong>Department:</strong> {selectedAgent.departmentId}</div>
-                    <div><strong>Assigned Task:</strong> {selectedAgent.currentTaskSummary || 'Idle — no active task'}</div>
-                    <div><strong>Progress:</strong> {selectedAgent.progressPercent}%</div>
-                    <div>
-                      <strong>Last Active:</strong>{' '}
-                      {selectedAgent.lastActiveAt ? new Date(selectedAgent.lastActiveAt).toLocaleString() : 'Never'}
-                    </div>
-                    {selectedAgent.lastError && (
-                      <div style={{ color: '#fca5a5' }}>
-                        <strong>Last Error:</strong> {selectedAgent.lastError}
+                  <div className="aorb-panel-scroll">
+                    <p className="aorb-agent-desc">{selectedAgent.roleDescription}</p>
+                    <div className="aorb-agent-meta" style={{ marginTop: '0.45rem' }}>
+                      <div><strong>Agent ID:</strong> <code>{selectedAgent.agentId}</code></div>
+                      <div><strong>Department:</strong> {selectedAgent.departmentId}</div>
+                      <div><strong>Assigned Task:</strong> {selectedAgent.currentTaskSummary || 'Idle — no active task'}</div>
+                      <div><strong>Progress:</strong> {selectedAgent.progressPercent}%</div>
+                      <div>
+                        <strong>Last Active:</strong>{' '}
+                        {selectedAgent.lastActiveAt ? new Date(selectedAgent.lastActiveAt).toLocaleString() : 'Never'}
                       </div>
-                    )}
-                  </div>
-                  <div className="aorb-btn-row">
-                    <button
-                      type="button"
-                      className="aorb-btn"
-                      disabled={busy}
-                      onClick={() => void handlePauseToggle(selectedAgent)}
-                    >
-                      {selectedAgent.status === 'PAUSED' ? <Play size={14} /> : <Pause size={14} />}
-                      {selectedAgent.status === 'PAUSED' ? 'Resume Agent' : 'Pause Agent'}
-                    </button>
-                    <button
-                      type="button"
-                      className="aorb-btn"
-                      onClick={() => setSelectedAgentId(null)}
-                    >
-                      Back to Department
-                    </button>
+                      {selectedAgent.lastError && (
+                        <div style={{ color: '#fca5a5' }}>
+                          <strong>Last Error:</strong> {selectedAgent.lastError}
+                        </div>
+                      )}
+                    </div>
+                    <div className="aorb-btn-row" style={{ marginTop: '0.55rem' }}>
+                      {getAgentActionPolicy(selectedAgent.status).showStop && (
+                        <button
+                          type="button"
+                          className="aorb-btn danger"
+                          disabled={busy || stopping}
+                          onClick={() => handleRequestStopAgent(selectedAgent)}
+                        >
+                          <Square size={14} /> STOP AGENT
+                        </button>
+                      )}
+                      {getAgentActionPolicy(selectedAgent.status).showResume && (
+                        <button
+                          type="button"
+                          className="aorb-btn"
+                          disabled={busy}
+                          onClick={() => void handlePauseToggle(selectedAgent)}
+                        >
+                          <Play size={14} /> Resume Agent
+                        </button>
+                      )}
+                      {getAgentActionPolicy(selectedAgent.status).showRetry && selectedAgent.currentTaskId && (
+                        <button
+                          type="button"
+                          className="aorb-btn"
+                          disabled={busy}
+                          onClick={() => void handleRetryTask(selectedAgent.currentTaskId!)}
+                        >
+                          <RotateCcw size={14} /> Retry Task
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="aorb-btn"
+                        onClick={() => setSelectedAgentId(null)}
+                      >
+                        Back to Department
+                      </button>
+                    </div>
                   </div>
                 </>
               ) : selectedDepartment ? (
@@ -806,37 +1189,35 @@ export const AiAspirantOrbit: React.FC<AiAspirantOrbitProps> = ({ token, onNavig
                     </span>
                   </div>
 
-                  <div className="aorb-workflow-chain">
-                    {selectedDepartment.workflowSteps.map((step, idx) => (
-                      <React.Fragment key={step}>
-                        <span className="aorb-wf-step">{step}</span>
-                        {idx < selectedDepartment.workflowSteps.length - 1 && (
-                          <span className="aorb-wf-arrow">→</span>
-                        )}
-                      </React.Fragment>
-                    ))}
-                  </div>
-
-                  <div className="aorb-agent-list">
-                    {agents
-                      .filter((a) => a.departmentId === selectedDepartment.departmentId)
-                      .map((ag) => (
-                        <div
-                          key={ag.agentId}
-                          className="aorb-agent-card"
-                          onClick={() => setSelectedAgentId(ag.agentId)}
-                        >
-                          <div className="aorb-agent-card-top">
-                            <strong>
-                              {ag.code} · {ag.displayName}
-                            </strong>
-                            <span className={`aorb-status-chip st-${ag.status.toLowerCase()}`}>{ag.status}</span>
-                          </div>
-                          <div className="aorb-agent-meta">
-                            {ag.currentTaskSummary || ag.roleTitle}
-                          </div>
-                        </div>
+                  <div className="aorb-panel-scroll">
+                    <div className="aorb-workflow-chain" style={{ marginBottom: '0.55rem' }}>
+                      {selectedDepartment.workflowSteps.map((step, idx) => (
+                        <React.Fragment key={step}>
+                          <span className="aorb-wf-step">{step}</span>
+                          {idx < selectedDepartment.workflowSteps.length - 1 && (
+                            <span className="aorb-wf-arrow">→</span>
+                          )}
+                        </React.Fragment>
                       ))}
+                    </div>
+
+                    <div className="aorb-agent-list">
+                      {agents
+                        .filter((a) => a.departmentId === selectedDepartment.departmentId)
+                        .map((ag) => (
+                          <OrbitAgentCard
+                            key={ag.agentId}
+                            agent={ag}
+                            variant="compact"
+                            selected={selectedAgentId === ag.agentId}
+                            disabled={busy || stopping}
+                            onSelect={handleSelectAgentCard}
+                            onRequestStop={handleRequestStopAgent}
+                            onResume={handlePauseToggle}
+                            onRetryTask={handleRetryTask}
+                          />
+                        ))}
+                    </div>
                   </div>
                 </>
               ) : (
@@ -845,7 +1226,7 @@ export const AiAspirantOrbit: React.FC<AiAspirantOrbitProps> = ({ token, onNavig
             </div>
 
             {/* Live Task Activity Panel */}
-            <div className="aorb-panel">
+            <div className="aorb-panel aorb-bottom-panel">
               <div className="aorb-panel-header">
                 <h3 className="aorb-panel-title">
                   <Activity size={16} />
@@ -853,13 +1234,13 @@ export const AiAspirantOrbit: React.FC<AiAspirantOrbitProps> = ({ token, onNavig
                 </h3>
                 <span style={{ fontSize: '0.72rem', color: '#94a3b8' }}>Real Backend Events</span>
               </div>
-              <div className="aorb-log-list">
+              <div className="aorb-log-list aorb-panel-scroll">
                 {recentLogs.length === 0 ? (
                   <p className="aorb-agent-desc">
                     No activity events recorded yet. Dispatch a real department workflow to begin live telemetry.
                   </p>
                 ) : (
-                  recentLogs.slice(0, 25).map((log) => (
+                  recentLogs.map((log) => (
                     <div key={log.id} className={`aorb-log-item lv-${log.level}`}>
                       <div className="aorb-log-meta">
                         <span>
@@ -887,8 +1268,9 @@ export const AiAspirantOrbit: React.FC<AiAspirantOrbitProps> = ({ token, onNavig
               <button
                 type="button"
                 className="aorb-btn primary"
-                disabled={busy}
-                onClick={() =>
+                disabled={busy || canStopQuestionBankPipeline}
+                onClick={() => {
+                  setLastCancelledSummary(null);
                   void dispatchOrbitTask(
                     'question_bank_workflow',
                     `Generate ${questionCount} MCQs — ${cascade.effectiveGroupId.toUpperCase()} Std ${cascade.currentClassId} ${cascade.selectedSubjectObj?.name || cascade.currentSubjectId}`,
@@ -901,11 +1283,56 @@ export const AiAspirantOrbit: React.FC<AiAspirantOrbitProps> = ({ token, onNavig
                       language,
                       questionCount,
                     }
-                  )
-                }
+                  );
+                }}
               >
                 <Play size={14} /> Launch Full MCQ Pipeline (A1 → A5)
               </button>
+              {canStopQuestionBankPipeline && activeQuestionBankTask && (
+                <button
+                  type="button"
+                  className="aorb-btn danger"
+                  disabled={stopping}
+                  onClick={() => {
+                    setStopReason('');
+                    setStopModal({
+                      mode: 'pipeline',
+                      workflowId: activeQuestionBankTask.linkedWorkflowId || activeQuestionBankTask.taskId,
+                      title: activeQuestionBankTask.title || 'Active Question Bank MCQ Pipeline',
+                    });
+                  }}
+                >
+                  <Square size={14} /> {stopping ? 'STOPPING…' : 'STOP PIPELINE'}
+                </button>
+              )}
+              {canRetryFailedQuestionBankStage && latestQuestionBankTask && (
+                <button
+                  type="button"
+                  className="aorb-btn"
+                  disabled={busy}
+                  onClick={() =>
+                    void handleRetryFailedStage(
+                      latestQuestionBankTask.linkedWorkflowId || latestQuestionBankTask.taskId
+                    )
+                  }
+                >
+                  <RotateCcw size={14} /> Retry Failed Stage
+                </button>
+              )}
+              {canResumeQuestionBankPipeline && latestQuestionBankTask && (
+                <button
+                  type="button"
+                  className="aorb-btn"
+                  disabled={busy}
+                  onClick={() =>
+                    void handleResumePipeline(
+                      latestQuestionBankTask.linkedWorkflowId || latestQuestionBankTask.taskId
+                    )
+                  }
+                >
+                  <Play size={14} /> Resume Pipeline
+                </button>
+              )}
               <button
                 type="button"
                 className="aorb-btn"
@@ -930,6 +1357,21 @@ export const AiAspirantOrbit: React.FC<AiAspirantOrbitProps> = ({ token, onNavig
                 </button>
               )}
             </div>
+            {lastCancelledSummary && latestQuestionBankTask?.status === 'CANCELLED' && (
+              <div className="aorb-cancel-banner" role="status">
+                <div className="aorb-cancel-banner-head">
+                  <AlertTriangle size={15} />
+                  <strong>PIPELINE STATUS: CANCELLED</strong>
+                  <span>{new Date(lastCancelledSummary.cancelledAt).toLocaleTimeString()}</span>
+                </div>
+                <div className="aorb-cancel-banner-meta">
+                  <span><strong>Reason:</strong> {lastCancelledSummary.reason}</span>
+                  <span><strong>Completed:</strong> {lastCancelledSummary.completedAgents.join(', ') || 'None'}</span>
+                  <span><strong>Cancelled:</strong> {lastCancelledSummary.cancelledAgents.join(', ') || 'None'}</span>
+                  <span><strong>Blocked / Not Started:</strong> {lastCancelledSummary.blockedAgents.join(', ') || 'None'}</span>
+                </div>
+              </div>
+            )}
           </>
         )}
 
@@ -1216,7 +1658,58 @@ export const AiAspirantOrbit: React.FC<AiAspirantOrbitProps> = ({ token, onNavig
           </div>
         </div>
       )}
-    </div>
+      {/* Cancellation Confirmation Modal */}
+      {stopModal && (
+        <div className="aorb-modal-backdrop" role="dialog" aria-modal="true" aria-label="Confirm Cancellation">
+          <div className="aorb-modal-card">
+            <div className="aorb-modal-head">
+              <AlertTriangle size={18} color="#f87171" />
+              <h3>
+                {stopModal.mode === 'pipeline'
+                  ? 'Stop Active Pipeline?'
+                  : `Stop Agent ${stopModal.agent.code} — ${stopModal.agent.displayName}?`}
+              </h3>
+            </div>
+            <p className="aorb-modal-desc">
+              {stopModal.mode === 'pipeline'
+                ? `This will immediately cancel "${stopModal.title}", stop running backend work, preserve already completed agent outputs, and block unstarted downstream stages.`
+                : `This will cancel only ${stopModal.agent.code} (${stopModal.agent.displayName}), preserve upstream completed work, and block dependent downstream agents from starting.`}
+            </p>
+            <div className="aorb-field">
+              <label>Cancellation Reason (Optional)</label>
+              <input
+                type="text"
+                placeholder="e.g. Incorrect syllabus unit selected, pausing generation..."
+                value={stopReason}
+                onChange={(e) => setStopReason(e.target.value)}
+                disabled={stopping}
+              />
+            </div>
+            <div className="aorb-btn-row" style={{ justifyContent: 'flex-end', marginTop: '0.85rem' }}>
+              <button
+                type="button"
+                className="aorb-btn"
+                disabled={stopping}
+                onClick={() => {
+                  setStopModal(null);
+                  setStopReason('');
+                }}
+              >
+                Keep Running
+              </button>
+              <button
+                type="button"
+                className="aorb-btn danger"
+                disabled={stopping}
+                onClick={() => void executeConfirmedStop()}
+              >
+                <Square size={14} /> {stopping ? 'Stopping…' : 'Confirm Stop'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </OrbitFullScreenLayout>
   );
 };
 

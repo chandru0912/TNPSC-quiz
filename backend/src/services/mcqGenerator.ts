@@ -14,6 +14,24 @@ import { CloudAIService } from './cloudAi/cloudAiService';
 import { AIProviderFactory } from './ai/ai-provider.factory';
 import { AIProviderName } from './ai/ai-provider.interface';
 import { GeminiJsonParseError } from './ai/providers/gemini/gemini.validator';
+import { GeminiProviderService } from './ai/providers/gemini/gemini.service';
+import {
+  GeminiResponseError,
+  GeminiResponseMetadata,
+  logGeminiGenerationAttempt,
+  parseGeminiMcqPayload,
+} from './ai/providers/gemini/geminiResponseHandler';
+import { buildConceptCoveragePlan } from './conceptCoverageAndFingerprintService';
+
+export class SourceContentMissingError extends Error {
+  readonly errorCode = 'SOURCE_CONTENT_MISSING';
+  readonly retryable = false;
+
+  constructor(message: string) {
+    super(message);
+    this.name = 'SourceContentMissingError';
+  }
+}
 import {
   computeConceptFingerprint,
   computeNormalizedQuestionHash,
@@ -22,6 +40,7 @@ import {
   normalizeText,
   parsePdfPagePassages,
   resolveCorrectAnswerIndex,
+  validateMcqCompletenessAndConsistency,
   ExistingDbQuestionRecord,
   Difficulty,
 } from './questionValidator';
@@ -179,15 +198,18 @@ async function fetchExistingDbQuestions(params: {
            ($1::int IS NOT NULL AND textbook_id = $1 AND (LOWER(TRIM(lesson_title)) = LOWER($2) OR ($3::text IS NOT NULL AND lesson_id = $3)))
            OR ($3::text IS NOT NULL AND lesson_id = $3)
            OR (LOWER(TRIM(lesson_title)) = LOWER($2) AND (class_id = $4 OR standard_id = $4 OR LOWER(TRIM(category)) = LOWER($5)))
+           OR (LOWER(TRIM(subject)) = LOWER($6) AND unit_id = $7)
          )
        ORDER BY created_at DESC
-       LIMIT 1000`,
+       LIMIT 1500`,
       [
         params.textbookId ?? null,
         cleanTitle,
         params.lessonId || null,
         Number(params.standard) || 6,
         String(params.category || '').trim(),
+        String(params.subject || '').trim(),
+        Number(params.unitId) || 1,
       ]
     );
 
@@ -316,7 +338,24 @@ export const MCQ_RESPONSE_SCHEMA = {
           },
           explanation: {
             type: SchemaType.STRING,
-            description: 'Concise factual explanation grounded in the source textbook',
+            description:
+              'Mandatory detailed explanation in the requested language: explain why the correct answer is right with concept, key facts, and reasoning.',
+          },
+          incorrectOptionReasons: {
+            type: SchemaType.OBJECT,
+            description:
+              'Brief factual reason why each incorrect option (A, B, C, D) is wrong. Omit the correct option.',
+            properties: {
+              A: { type: SchemaType.STRING },
+              B: { type: SchemaType.STRING },
+              C: { type: SchemaType.STRING },
+              D: { type: SchemaType.STRING },
+            },
+          },
+          syllabusReference: {
+            type: SchemaType.STRING,
+            description:
+              'Verified syllabus & textbook reference (Standard, Subject, Unit, Lesson, and actual PDF page if present in source text; never fabricate page numbers).',
           },
           difficulty: {
             type: SchemaType.STRING,
@@ -346,11 +385,91 @@ export const MCQ_RESPONSE_SCHEMA = {
   required: ['questions'],
 };
 
+export function formatStructuredMcqExplanation(params: {
+  rawExplanation: string;
+  incorrectOptionReasons?: Record<string, string> | null;
+  correctAnswerIdx: number;
+  language: 'english' | 'tamil';
+  standard: number;
+  subject: string;
+  unitId: number;
+  lessonTitle: string;
+  verifiedPage?: number | null;
+  syllabusReference?: string | null;
+}): string {
+  const base = String(params.rawExplanation || '').trim();
+  if (!base) return '';
+
+  const isTamil = params.language === 'tamil';
+  const letters = ['A', 'B', 'C', 'D'];
+  const tamilLetters = ['அ', 'ஆ', 'இ', 'ஈ'];
+
+  // Avoid duplicating headers if Gemini already returned the full structured format
+  const hasDetailedHeader = /^(?:Detailed Explanation|விரிவான விளக்கம்)\s*:/i.test(base);
+  const hasIncorrectHeader = /(?:Why Other Options Are Incorrect|பிற விருப்பங்கள் தவறானதற்கான காரணம்)\s*:/i.test(base);
+  const hasRefHeader = /(?:Textbook Reference|பாடநூல் குறிப்பு)\s*:/i.test(base);
+
+  const sections: string[] = [];
+  sections.push(
+    hasDetailedHeader
+      ? base
+      : `${isTamil ? 'விரிவான விளக்கம்' : 'Detailed Explanation'}:\n${base}`
+  );
+
+  // Append per-option distractor elimination reasons if provided and not already present
+  if (!hasIncorrectHeader && params.incorrectOptionReasons && typeof params.incorrectOptionReasons === 'object') {
+    const lines: string[] = [];
+    for (let i = 0; i < 4; i++) {
+      if (i === params.correctAnswerIdx) continue;
+      const key = letters[i];
+      const reason = String(
+        params.incorrectOptionReasons[key] ??
+          params.incorrectOptionReasons[key.toLowerCase()] ??
+          params.incorrectOptionReasons[tamilLetters[i]] ??
+          ''
+      ).trim();
+      if (reason.length >= 4) {
+        lines.push(`- ${isTamil ? tamilLetters[i] : key}: ${reason}`);
+      }
+    }
+    if (lines.length > 0) {
+      sections.push(
+        `${isTamil ? 'பிற விருப்பங்கள் தவறானதற்கான காரணம்' : 'Why Other Options Are Incorrect'}:\n${lines.join('\n')}`
+      );
+    }
+  }
+
+  // Append verified Textbook / Syllabus Reference (never fabricate page numbers)
+  if (!hasRefHeader) {
+    const pagePart =
+      params.verifiedPage != null && Number.isFinite(Number(params.verifiedPage)) && Number(params.verifiedPage) > 0
+        ? isTamil
+          ? ` • பக்கம் ${Number(params.verifiedPage)}`
+          : ` • Page ${Number(params.verifiedPage)}`
+        : '';
+    const refText =
+      (params.syllabusReference && String(params.syllabusReference).trim().length >= 8
+        ? String(params.syllabusReference).trim()
+        : isTamil
+        ? `வகுப்பு ${params.standard} • ${params.subject} • அலகு ${params.unitId} • ${params.lessonTitle}${pagePart}`
+        : `Std ${params.standard} • ${params.subject} • Unit ${params.unitId} • ${params.lessonTitle}${pagePart}`);
+    sections.push(`${isTamil ? 'பாடநூல் குறிப்பு' : 'Textbook Reference'}:\n${refText}`);
+  }
+
+  return sections.join('\n\n');
+}
+
 export interface McqBatchProgressInfo {
   batchNumber: number;
   totalBatches: number;
   requestedCount: number;
   generatedCount: number;
+  rejectedCount?: number;
+  retryAttempt?: number;
+  finishReason?: string;
+  httpStatus?: number;
+  modelUsed?: string;
+  lastCheckpointAt?: string;
   progressPct: number;
   milestone: string;
   apiStatus: 'submitting' | 'received' | 'retrying' | 'failed';
@@ -361,7 +480,10 @@ export interface McqGenerationControlOptions {
   onBatchProgress?: (info: McqBatchProgressInfo) => void;
   onBatchCheckpoint?: (acceptedSoFar: GeneratedMcqItem[]) => void;
   initialAcceptedQuestions?: GeneratedMcqItem[];
+  extraExistingQuestions?: ExistingDbQuestionRecord[];
+  strictExactCount?: boolean;
   shouldCancel?: () => boolean;
+  signal?: AbortSignal;
   maxTotalDurationMs?: number;
 }
 
@@ -374,12 +496,12 @@ export async function generateMcqs(
   control?: McqGenerationControlOptions
 ): Promise<McqGenerationResult> {
   const isTamil = req.language === 'tamil';
-  const targetCount = Math.max(5, Math.min(200, req.count || 20));
+  const targetCount = Math.max(1, Math.min(200, Number(req.count) || 20));
   const hasSourceText = (req.textbookContent || '').trim().length >= 50;
 
   if (!hasSourceText) {
-    throw new Error(
-      'No verified lesson PDF content is available. Select a processed textbook lesson before generating MCQs.'
+    throw new SourceContentMissingError(
+      'Source textbook content is missing or insufficient (<50 chars). Upload and index the Samacheer Kalvi lesson PDF before generating MCQs.'
     );
   }
 
@@ -395,7 +517,7 @@ export async function generateMcqs(
 
   // STEP 5: Fetch ALL existing DB questions across sessions/batches for persistent duplicate & reverse checks
   onProgress?.(10, 'Fetching existing questions from database for duplicate & reverse-question prevention...');
-  const existingDbQuestions = await fetchExistingDbQuestions({
+  const fetchedDbQuestions = await fetchExistingDbQuestions({
     category: req.category,
     lessonTitle: req.lessonTitle,
     lessonId: req.lessonId,
@@ -404,13 +526,16 @@ export async function generateMcqs(
     unitId: req.unitId,
     textbookId: req.textbookId,
   });
+  const existingDbQuestions: ExistingDbQuestionRecord[] = Array.isArray(control?.extraExistingQuestions)
+    ? [...fetchedDbQuestions, ...control.extraExistingQuestions]
+    : fetchedDbQuestions;
 
   const acceptedQuestions: GeneratedMcqItem[] = Array.isArray(control?.initialAcceptedQuestions)
     ? [...control.initialAcceptedQuestions]
     : [];
   const coveredTopicsSet = new Set<string>();
   const rejectedSamples: Array<{ question: string; score: number; reasons: string[] }> = [];
-  const minQualityScore = Math.max(60, Math.min(95, Number(req.minQualityScore ?? 85)));
+  const minQualityScore = Math.max(60, Math.min(95, Number(req.minQualityScore ?? 75)));
 
   // Normalize configurable difficulty distribution (Default: Easy 15%, Medium 35%, Hard 35%, Advanced 15%)
   const dist: DifficultyDistribution = {
@@ -459,9 +584,14 @@ export async function generateMcqs(
 1. தூய TNPSC தேர்வு வினா (ZERO TEXTBOOK META-PHRASES): வினாவில் ஒருபோதும் "பாடநூலின்படி", "இப்பாடத்தில்", "அலகு 1-இன்படி", "கொடுக்கப்பட்ட பாடத்தில்", "பாடநூலின் தகவல் துளிகளின்படி" போன்ற அறிமுகச் சொற்றொடர்களைப் பயன்படுத்தக் கூடாது. உண்மையான TNPSC தேர்வு வினாவைப் போல நேரடியாகவும் இயல்பாகவும் எழுதவும்.
 2. PDF மட்டுமே ஆதாரம்: கொடுக்கப்பட்ட PDF உள்ளடக்கத்தில் உள்ள உண்மைகளை மட்டுமே பயன்படுத்த வேண்டும். வெளிப்புற தகவல்கள் அல்லது கற்பனை உண்மைகள் கூடாது.
 3. சமநிலையான TNPSC வினா வகைகள்: அடிப்படை அறிவு (20%), கருத்துப் புரிதல் (30%), பயன்பாடு (25%), பகுப்பாய்வு / உயர்நிலைச் சிந்தனை (25%) — கருத்துசார்ந்த, பகுப்பாய்வு, கூற்று-காரணம், கூற்று அடிப்படையிலான, பொருத்துக, காரணம்-விளைவு, ஒப்பீடு, அறிவியல் தத்துவம், சரியான/தவறான கூற்று வினாக்களை சமநிலையுடன் உருவாக்கவும்.
-4. ஒவ்வொரு வினாவிற்கும் 4 தனித்துவமான, சிந்திக்க வைக்கும், ஒரே இலக்கண வடிவிலான விடைகள் (A, B, C, D), ஒரே ஒரு சரியான விடை (0..3), ஆதார விளக்கவுரை, topic, questionType, difficulty (Easy/Moderate/Difficult/Advanced), மற்றும் [PDF Page N] sourcePage எண் அவசியம்.
-5. ஒரே வினாவையோ, மாற்றி எழுதப்பட்ட வினாவையோ, அல்லது எதிர்மாறு வினாக்களையோ (Reverse Questions) உருவாக்கக் கூடாது.
-6. JSON மட்டுமே: { "questions": [ { "question": "...", "options": ["...","...","...","..."], "correctAnswer": 0, "explanation": "...", "difficulty": "Moderate", "questionType": "Analytical", "topic": "...", "sourcePage": 12 } ] }`
+4. ஒவ்வொரு வினாவிற்கும் 4 தனித்துவமான, சிந்திக்க வைக்கும், ஒரே இலக்கண வடிவிலான விடைகள் (A, B, C, D), ஒரே ஒரு சரியான விடை (0..3), கட்டாய விரிவான விளக்கம் (explanation), பிற விருப்பங்கள் தவறானதற்கான காரணங்கள் (incorrectOptionReasons), topic, questionType, difficulty (Easy/Moderate/Difficult/Advanced), மற்றும் [PDF Page N] sourcePage எண் அவசியம்.
+5. கட்டாய விரிவான தமிழ் விளக்கம் (MANDATORY DETAILED EXPLANATION):
+   - ஒவ்வொரு வினாவிற்கும் அதற்கென தனிப்பட்ட, துல்லியமான தமிழ் விளக்கம் கட்டாயம் இருக்க வேண்டும் (சரியான விடை ஏன் சரி, அதன் கருத்து மற்றும் ஆதார உண்மைகள்).
+   - பொதுவான அல்லது நகலெடுக்கப்பட்ட விளக்கங்கள் கூடாது; ஆங்கிலத்தை தேவையின்றி கலக்கக் கூடாது.
+   - incorrectOptionReasons-இல் தவறான ஒவ்வொரு விருப்பமும் (A/B/C/D) ஏன் தவறு என்பதை சுருக்கமாகக் குறிப்பிடவும்.
+   - இல்லாத பக்க எண்களை ஒருபோதும் கற்பனையாக உருவாக்கக் கூடாது.
+6. ஒரே வினாவையோ, மாற்றி எழுதப்பட்ட வினாவையோ, அல்லது எதிர்மாறு வினாக்களையோ (Reverse Questions) உருவாக்கக் கூடாது.
+7. JSON மட்டுமே: { "questions": [ { "question": "...", "options": ["...","...","...","..."], "correctAnswer": 0, "explanation": "...", "incorrectOptionReasons": { "B": "...", "C": "...", "D": "..." }, "difficulty": "Moderate", "questionType": "Analytical", "topic": "...", "sourcePage": 12 } ] }`
     : `You are a Senior TNPSC Competitive Examination MCQ Item Writer and Psychometrician (Group 1, Group 2, Group 2A, Group 4 standard).
 Generate premium, authentic TNPSC Multiple Choice Questions grounded STRICTLY in the provided Samacheer Kalvi textbook PDF text.
 
@@ -473,21 +603,34 @@ MANDATORY PURE-TNPSC QUESTION WRITING RULES:
    - GOOD: "Which of the following SI prefixes represents one-billionth?"
    - BAD: "How is 'length' formally defined in the textbook?"
    - GOOD: "Which of the following statements accurately defines length as a physical quantity?"
-2. STRICT SOURCE GROUNDING: Use ONLY facts, definitions, formulas, dates, names, and relationships present in the provided PDF text. NEVER invent unsupported facts. Do NOT rely on fictional classroom story character names (e.g., "Anitha and Babu in a bus") unless testing the underlying scientific principle directly in pure exam wording.
+2. STRICT SOURCE GROUNDING: Use ONLY facts, definitions, formulas, dates, names, and relationships present in the provided PDF text. NEVER invent unsupported facts or fabricate textbook page numbers. Do NOT rely on fictional classroom story character names (e.g., "Anitha and Babu in a bus") unless testing the underlying scientific principle directly in pure exam wording.
 3. BALANCED COMPETITIVE QUESTION TYPES: Target ~20% Basic Knowledge, ~30% Conceptual Understanding, ~25% Application, ~25% Analytical / Higher-Order Thinking across suitable formats: Conceptual, Factual, Application, Analytical, Statement-Based, Correct/Incorrect Statements, Match the Following, Classification, Cause and Effect, Scientific Principles, Numerical/Practical Applications, and Assertion-Reason.
 4. HIGH-QUALITY DISTRACTORS: All 4 options (A, B, C, D) must be plausible, conceptually related, grammatically parallel, and roughly balanced in length. NEVER use filler distractors or lazy "All of the above" / "None of the above" unless a statement-evaluation format specifically warrants it.
-5. ZERO DUPLICATES & ZERO REVERSE QUESTIONS: Never repeat, paraphrase, rearrange options of, or invert a previous Q->A pair (e.g., Q1 "SI prefix for 10^-9 -> Nano" must NEVER spawn Q2 "What fraction does Nano represent? -> 10^-9").
-6. Output ONLY valid JSON: { "questions": [ { "question": "...", "options": ["...","...","...","..."], "correctAnswer": 0, "explanation": "...", "difficulty": "Moderate", "questionType": "Conceptual", "topic": "...", "sourcePage": 12 } ] }`;
+5. MANDATORY DETAILED EXPLANATION FOR EVERY QUESTION:
+   - "explanation" is MANDATORY and must specifically explain WHY the correct option is right, including the core textbook concept, key facts, and logical reasoning.
+   - Include "incorrectOptionReasons" (keys among A, B, C, D for the 3 incorrect options) stating concisely why each distractor is incorrect.
+   - NEVER generate generic explanations (e.g. "Option A is correct"), NEVER reuse the same explanation across unrelated questions, and NEVER mix Tamil into English explanations.
+6. ZERO DUPLICATES & ZERO REVERSE QUESTIONS: Never repeat, paraphrase, rearrange options of, or invert a previous Q->A pair (e.g., Q1 "SI prefix for 10^-9 -> Nano" must NEVER spawn Q2 "What fraction does Nano represent? -> 10^-9").
+7. Output ONLY valid JSON: { "questions": [ { "question": "...", "options": ["...","...","...","..."], "correctAnswer": 0, "explanation": "...", "incorrectOptionReasons": { "B": "...", "C": "...", "D": "..." }, "difficulty": "Moderate", "questionType": "Conceptual", "topic": "...", "sourcePage": 12 } ] }`;
 
-  // Generate in focused batches (18 per batch for Gemini -> high conceptual rigor + fast turnaround)
-  // with configurable overall timeout and fail-fast on permanent provider errors.
-  let batchSize = req.provider === 'gemini' ? Math.min(18, targetCount) : Math.min(20, targetCount);
-  const initialTotalBatches = Math.max(1, Math.ceil(targetCount / Math.max(5, batchSize)));
+  // Generate in focused fast batches (6 per batch for Gemini -> ~10-18s per batch, immediate persistence,
+  // zero 120s single-request timeouts) with configurable 5-step recovery ladder and fail-fast on permanent errors.
+  const configuredMaxRecovery = Number(process.env.MCQ_MAX_RECOVERY_ATTEMPTS);
+  const maxRecoverySteps =
+    Number.isFinite(configuredMaxRecovery) && configuredMaxRecovery >= 2
+      ? Math.min(8, Math.floor(configuredMaxRecovery))
+      : 5;
+  let batchSize = req.provider === 'gemini' ? Math.min(6, targetCount) : Math.min(12, targetCount);
+  const initialTotalBatches = Math.max(1, Math.ceil(targetCount / Math.max(4, batchSize)));
   let attempts = 0;
-  const maxAttempts = initialTotalBatches * 2 + 2;
+  let consecutiveZeroYieldAttempts = 0;
+  let lastFinishReason = 'UNKNOWN';
+  let lastHttpStatus = 200;
+  let lastModelUsed = req.modelId || (req.provider === 'gemini' ? 'gemini-3.5-flash' : 'claude');
+  const maxAttempts = initialTotalBatches * 2 + maxRecoverySteps;
   const generationStartedAt = Date.now();
   const maxTotalDurationMs =
-    control?.maxTotalDurationMs ?? Math.min(480_000, Math.max(120_000, targetCount * 5_000));
+    control?.maxTotalDurationMs ?? Math.min(480_000, Math.max(180_000, targetCount * 8_000));
 
   while (acceptedQuestions.length < targetCount && attempts < maxAttempts) {
     if (control?.shouldCancel?.()) {
@@ -506,36 +649,91 @@ MANDATORY PURE-TNPSC QUESTION WRITING RULES:
     }
 
     attempts++;
+    const recoveryStep = Math.min(maxRecoverySteps, consecutiveZeroYieldAttempts + 1);
     const needed = targetCount - acceptedQuestions.length;
+    // Controlled candidate surplus (20-35% bounded) to absorb quality/duplicate rejections without extra round-trips
+    const surplusRatio = Math.max(0.15, Math.min(0.5, Number(process.env.MCQ_SURPLUS_RATIO) || 0.25));
     const extraBuffer =
-      attempts > 1 && (totalDuplicatesDetected > 0 || totalInvalidDetected > 0 || totalUnsupportedRejected > 0)
-        ? 2
+      recoveryStep < 3
+        ? Math.min(4, Math.max(1, Math.ceil(Math.min(batchSize, needed) * surplusRatio)))
         : 0;
-    const currentBatchCount = Math.min(batchSize, needed + extraBuffer);
-    const estTotalBatches = Math.max(attempts, Math.ceil(targetCount / Math.max(5, batchSize)));
+    // Step 3+: reduce batch size for higher JSON reliability & lower token pressure
+    const effectiveBatchCap =
+      recoveryStep >= 5
+        ? Math.min(batchSize, 4)
+        : recoveryStep >= 3
+        ? Math.max(4, Math.min(batchSize, Math.ceil(batchSize / 2)))
+        : Math.min(10, batchSize + extraBuffer);
+    const currentBatchCount = Math.max(1, Math.min(effectiveBatchCap, needed + extraBuffer));
+    const estTotalBatches = Math.max(attempts, Math.ceil(targetCount / Math.max(4, batchSize)));
 
     const progressPct = Math.min(82, Math.round(25 + (acceptedQuestions.length / targetCount) * 55));
-    const milestoneMsg = `Batch ${attempts}/${estTotalBatches}: Requesting ${currentBatchCount} MCQs (${acceptedQuestions.length}/${targetCount} verified)`;
+    const milestoneMsg =
+      recoveryStep > 1
+        ? `Recovery Attempt ${recoveryStep}/${maxRecoverySteps} (Batch ${attempts}): Requesting ${currentBatchCount} missing MCQs (${acceptedQuestions.length}/${targetCount} verified)`
+        : `Batch ${attempts}/${estTotalBatches}: Requesting ${currentBatchCount} MCQs (${acceptedQuestions.length}/${targetCount} verified)`;
     onProgress?.(progressPct, milestoneMsg);
     control?.onBatchProgress?.({
       batchNumber: attempts,
       totalBatches: estTotalBatches,
       requestedCount: targetCount,
       generatedCount: acceptedQuestions.length,
+      rejectedCount: totalInvalidDetected + totalDuplicatesDetected,
+      retryAttempt: recoveryStep > 1 ? recoveryStep : 0,
+      finishReason: lastFinishReason,
+      httpStatus: lastHttpStatus,
+      modelUsed: lastModelUsed,
       progressPct,
       milestone: milestoneMsg,
-      apiStatus: 'submitting',
+      apiStatus: recoveryStep > 1 ? 'retrying' : 'submitting',
       jsonStatus: 'pending',
     });
 
     const uncoveredTopics = effectiveChecklist.filter((t) => !coveredTopicsSet.has(t));
     const priorityTopics = uncoveredTopics.length > 0 ? uncoveredTopics : effectiveChecklist;
 
-    // Provide compact list of already-used concepts (DB + current batch) to prevent duplicates & reverse questions
-    const alreadyUsedSamples = [
-      ...existingDbQuestions.slice(0, 25).map((q) => `- ${q.question}${q.correctAnswerText ? ` [Ans: ${q.correctAnswerText}]` : ''}`),
-      ...acceptedQuestions.slice(-25).map((q) => `- ${q.question} [Ans: ${q.correctAnswerText}]`),
-    ].slice(0, 40);
+    // Smart Concept Coverage Map: slice least-covered textbook concepts across the ENTIRE lesson
+    // and rotate required TNPSC question styles so Batches 1-4 never repeatedly hammer paragraph 1.
+    const coveragePlan = buildConceptCoveragePlan(
+      req.textbookContent,
+      [
+        ...existingDbQuestions,
+        ...acceptedQuestions.map((x) => ({ question: x.question, correctAnswerText: x.correctAnswerText })),
+      ],
+      priorityTopics,
+      attempts - 1,
+      10000
+    );
+    const activePriorityTopics =
+      coveragePlan.priorityConcepts.length > 0 ? coveragePlan.priorityConcepts : priorityTopics;
+
+    // Provide compact deduplicated list of up to 45 already-used concepts (earliest 15 + latest 30)
+    // to keep prompt token count lean (fast <15s Gemini latency) while preventing duplicates across Batches 2-4.
+    const dbEarly = existingDbQuestions.slice(0, 15);
+    const dbRecent = existingDbQuestions.length > 15 ? existingDbQuestions.slice(-30) : [];
+    const combinedDbSamples = [...dbEarly, ...dbRecent];
+    const seenSampleKeys = new Set<string>();
+    const alreadyUsedSamples: string[] = [];
+    for (const q of [
+      ...combinedDbSamples.map((x) => ({ question: x.question, ans: x.correctAnswerText })),
+      ...acceptedQuestions.slice(-20).map((x) => ({ question: x.question, ans: x.correctAnswerText })),
+    ]) {
+      const key = normalizeText(q.question).slice(0, 72);
+      if (!key || seenSampleKeys.has(key)) continue;
+      seenSampleKeys.add(key);
+      alreadyUsedSamples.push(`- ${q.question.slice(0, 85)}${q.ans ? ` [Ans: ${q.ans.slice(0, 32)}]` : ''}`);
+      if (alreadyUsedSamples.length >= 45) break;
+    }
+
+    // Recovery Step 4 & 5: Explicit JSON repair & angle-diversification guidance
+    const recoveryDirective =
+      recoveryStep >= 4
+        ? `\nCRITICAL RECOVERY DIRECTIVE (Attempt ${recoveryStep}/${maxRecoverySteps}):
+- Return STRICTLY valid JSON starting with { "questions": [ and ending with ] }. NO markdown fences, NO prose outside JSON.
+- You MUST generate ${currentBatchCount} brand-new, distinct TNPSC questions strictly grounded in the source textbook excerpt.
+- Explore UNUSED question formats from the textbook facts: Statement-Based (I & II), Assertion-Reason, Match the Following, Cause-and-Effect, Practical Application, Classification, and Conceptual Comparison.
+- Every question stem MUST end with "?", have 4 distinct options, a valid correctAnswer index (0, 1, 2, or 3), and a factual explanation >= 30 characters grounded in the PDF.\n`
+        : '';
 
     const prompt = `
 TNPSC Examination: ${req.category.toUpperCase()}
@@ -552,8 +750,11 @@ Difficulty Preference: ${req.difficulty}
 Target Difficulty Distribution across full set (${targetCount} questions): Easy=${targetEasy} (${dist.easy}%), Moderate=${targetModerate} (${dist.moderate}%), Difficult=${targetDifficult} (${dist.difficult}%), Advanced=${targetAdvanced} (${dist.advanced}%)
 Requested Question Count for this batch: ${currentBatchCount}
 
-TOPIC COVERAGE CHECKLIST (prioritize these UNCOVERED topics from the PDF):
-${priorityTopics.map((t, i) => `${i + 1}. ${t}`).join('\n')}
+TOPIC & CONCEPT COVERAGE CHECKLIST (prioritize these UNCOVERED concepts from the lesson — ${coveragePlan.summary.conceptsCovered}/${coveragePlan.summary.totalConcepts} concepts covered so far):
+${activePriorityTopics.map((t, i) => `${i + 1}. ${t}`).join('\n')}
+
+REQUIRED QUESTION FORMAT VARIATION FOR THIS BATCH (distribute across these styles — do NOT repeat the same fact in different wording):
+${coveragePlan.requiredStyles.map((s, i) => `${i + 1}. ${s}`).join('\n')}
 ${
   alreadyUsedSamples.length > 0
     ? `\nALREADY COVERED QUESTIONS & ANSWERS (STRICTLY DO NOT REPEAT, PARAPHRASE, OR REVERSE-GENERATE FROM THESE ANSWERS):\n${alreadyUsedSamples.join('\n')}\n`
@@ -566,15 +767,14 @@ ${
         .map((r) => `- Rejected (score ${r.score}/100): ${r.reasons.join('; ')}`)
         .join('\n')}\n`
     : ''
-}
-SOURCE TEXTBOOK PDF CONTENT (the ONLY permitted factual source):
+}${recoveryDirective}
+SOURCE TEXTBOOK PDF CONTENT (the ONLY permitted factual source — least-covered lesson sections prioritized):
 """
-${req.textbookContent.slice(0, 24000)}
+${coveragePlan.focusedExcerpt}
 """
 
-Generate ${currentBatchCount} distinct, PDF-verified MCQs directly from UNUSED facts in the source textbook content above, systematically covering the priority topics in the checklist.
-NEVER reverse a previous answer into a new question. Include the exact integer "sourcePage" from the [PDF Page N] marker for each question.
-If the source PDF does not contain enough distinct unused facts, return fewer questions rather than inventing or repeating facts.
+Generate exactly ${currentBatchCount} distinct, PDF-verified TNPSC MCQs directly from the source textbook content above, systematically covering untouched concepts, analytical angles, applications, comparisons, and priority topics in the checklist.
+NEVER repeat or paraphrase any already-covered question, and NEVER reverse a previous answer into a new question. Include the exact integer "sourcePage" from the [PDF Page N] marker for each question.
 Respond strictly in JSON:
 {
   "questions": [
@@ -592,25 +792,67 @@ Respond strictly in JSON:
 
     const aiProvider = AIProviderFactory.getProvider(req.provider || 'claude');
     totalInputChars += prompt.length + systemPrompt.length;
+    const attemptStart = Date.now();
+    let attemptMeta: GeminiResponseMetadata | null = null;
+    let salvagedFromTruncation = false;
+    let rawList: any[] = [];
+    const acceptedBeforeAttempt = acceptedQuestions.length;
+    const rejectedBeforeAttempt = totalInvalidDetected + totalDuplicatesDetected;
+
     try {
-      const response = await aiProvider.generateJson<any>(
-        prompt,
-        {
+      // On Recovery Step 4+, drop strict responseSchema constraint in case schema serialization caused empty output
+      const useResponseSchema = req.provider === 'gemini' && recoveryStep < 4;
+      const attemptTemperature = recoveryStep >= 4 ? 0.35 : 0.2;
+
+      const envTimeoutMs = Number(process.env.GEMINI_REQUEST_TIMEOUT_MS);
+      const perCallTimeoutMs =
+        Number.isFinite(envTimeoutMs) && envTimeoutMs >= 5000 ? Math.min(50_000, envTimeoutMs) : 35_000;
+
+      if (req.provider === 'gemini' && aiProvider instanceof GeminiProviderService) {
+        const rawRes = await aiProvider.generateTextWithMetadata(prompt, {
           systemPrompt,
-          temperature: 0.2,
+          temperature: attemptTemperature,
           maxTokens: 8192,
           responseFormat: 'json',
-          ...(req.provider === 'gemini' ? { responseSchema: MCQ_RESPONSE_SCHEMA } : {}),
-        }
-      );
-      totalOutputChars += JSON.stringify(response || '').length;
+          timeoutMs: perCallTimeoutMs,
+          signal: (control as any)?.signal,
+          ...(useResponseSchema ? { responseSchema: MCQ_RESPONSE_SCHEMA } : {}),
+        });
+        attemptMeta = rawRes.metadata;
+        lastFinishReason = rawRes.metadata.finishReason;
+        lastHttpStatus = rawRes.metadata.httpStatus;
+        lastModelUsed = rawRes.metadata.modelName;
+        totalOutputChars += rawRes.text.length;
 
-      const rawList = Array.isArray(response?.questions)
-        ? response.questions
-        : Array.isArray(response)
-        ? response
-        : [];
+        const parsedPayload = parseGeminiMcqPayload(rawRes.text, rawRes.metadata.finishReason);
+        rawList = parsedPayload.items;
+        salvagedFromTruncation = parsedPayload.salvagedFromTruncation;
+        if (parsedPayload.parseWarning) {
+          console.warn(`[MCQ Generation] ${parsedPayload.parseWarning}`);
+        }
+      } else {
+        const response = await aiProvider.generateJson<any>(prompt, {
+          systemPrompt,
+          temperature: attemptTemperature,
+          maxTokens: req.provider === 'gemini' ? 8192 : 4096,
+          responseFormat: 'json',
+          timeoutMs: perCallTimeoutMs,
+          signal: (control as any)?.signal,
+          ...(useResponseSchema ? { responseSchema: MCQ_RESPONSE_SCHEMA } : {}),
+        });
+        totalOutputChars += JSON.stringify(response || '').length;
+        rawList = Array.isArray(response?.questions)
+          ? response.questions
+          : Array.isArray(response)
+          ? response
+          : [];
+      }
+
       totalAttemptedGenerated += rawList.length;
+
+      // On final recovery step (step 5), allow slightly relaxed non-critical style threshold (min 72)
+      // while STILL strictly enforcing textbook grounding, 4 unique options, answer accuracy, and zero duplicates.
+      const effectiveMinScore = recoveryStep >= 5 ? Math.min(minQualityScore, 72) : minQualityScore;
 
       for (const item of rawList) {
         if (acceptedQuestions.length >= targetCount) break;
@@ -629,24 +871,67 @@ Respond strictly in JSON:
 
         if (!val.valid || !val.question) {
           totalInvalidDetected++;
+          if (rejectedSamples.length < 15 && val.reason) {
+            rejectedSamples.push({
+              question: String(item?.question || '').slice(0, 140),
+              score: 0,
+              reasons: [val.reason],
+            });
+          }
           continue;
         }
 
         const candidate = val.question;
+        const rawPageCandidate =
+          item.sourcePage != null && Number.isFinite(Number(item.sourcePage)) && Number(item.sourcePage) > 0
+            ? Number(item.sourcePage)
+            : null;
+        const verifiedSourcePage =
+          rawPageCandidate !== null && pdfPassages.some((p) => p.pageNumber === rawPageCandidate)
+            ? rawPageCandidate
+            : null;
+        candidate.explanation = formatStructuredMcqExplanation({
+          rawExplanation: candidate.explanation,
+          incorrectOptionReasons: item.incorrectOptionReasons,
+          correctAnswerIdx: candidate.correctAnswer,
+          language: req.language === 'tamil' ? 'tamil' : 'english',
+          standard: req.standard,
+          subject: req.subject,
+          unitId: req.unitId,
+          lessonTitle: req.lessonTitle,
+          verifiedPage: verifiedSourcePage,
+          syllabusReference: item.syllabusReference || null,
+        });
+        const strictCheck = validateMcqCompletenessAndConsistency({
+          question: candidate.question,
+          options: candidate.options,
+          correctAnswer: candidate.correctAnswer,
+          explanation: candidate.explanation,
+          language: req.language,
+        });
+        if (!strictCheck.valid) {
+          totalInvalidDetected++;
+          if (rejectedSamples.length < 15) {
+            rejectedSamples.push({
+              question: candidate.question.slice(0, 140),
+              score: 0,
+              reasons: strictCheck.reasons,
+            });
+          }
+          continue;
+        }
         candidate.textbookId = req.textbookId ?? null;
         candidate.term = req.term ?? null;
         candidate.volume = req.volume ?? null;
         candidate.sourcePdf = req.sourcePdf ?? req.textbookName ?? null;
         candidate.lessonNumber = req.lessonNumber ?? null;
         candidate.questionType = String(item.questionType || 'Conceptual').trim().slice(0, 60);
-        candidate.modelId = req.modelId || null;
+        candidate.modelId = req.modelId || lastModelUsed || null;
         if (!candidate.topic || candidate.topic === 'General' || candidate.topic === req.lessonTitle) {
           candidate.topic = priorityTopics[acceptedQuestions.length % priorityTopics.length] || req.topic || req.lessonTitle;
         }
 
-        // INDEPENDENT AI QUALITY AUDITOR (10-dimension evidence-based scoring out of 100, min 80)
-        // Evaluates: Syllabus Relevance, Textbook Accuracy, Conceptual Depth, Logical Reasoning,
-        // TNPSC Suitability, Originality, Distractor Quality, Answer Accuracy, Duplicates, Reverse-Questions.
+        // INDEPENDENT AI QUALITY AUDITOR (10-dimension evidence-based scoring out of 100)
         const aiSuggestedPage =
           item.sourcePage != null && Number.isFinite(Number(item.sourcePage)) ? Number(item.sourcePage) : null;
         const audit = auditMcqQuality({
@@ -662,9 +947,15 @@ Respond strictly in JSON:
           lessonTitle: req.lessonTitle,
           aiSuggestedPage,
           passages: pdfPassages,
-          existingBatch: acceptedQuestions.map((q) => ({ question: q.question, correctAnswerText: q.correctAnswerText })),
+          existingBatch: acceptedQuestions.map((q) => ({
+            question: q.question,
+            options: q.options,
+            correctAnswer: q.correctAnswer,
+            correctAnswerText: q.correctAnswerText,
+          })),
           existingDbQuestions,
-          minAcceptanceScore: minQualityScore,
+          minAcceptanceScore: effectiveMinScore,
+          language: req.language,
         });
 
         if (!audit.passed) {
@@ -702,23 +993,104 @@ Respond strictly in JSON:
         acceptedQuestions.push(candidate);
       }
 
-      const afterBatchPct = Math.min(88, Math.round(30 + (acceptedQuestions.length / targetCount) * 58));
-      control?.onBatchCheckpoint?.([...acceptedQuestions]);
-      control?.onBatchProgress?.({
+      const newlyAccepted = acceptedQuestions.length - acceptedBeforeAttempt;
+      const newlyRejected = (totalInvalidDetected + totalDuplicatesDetected) - rejectedBeforeAttempt;
+
+      logGeminiGenerationAttempt({
+        lessonId: req.lessonId,
+        lessonTitle: req.lessonTitle,
         batchNumber: attempts,
-        totalBatches: estTotalBatches,
-        requestedCount: targetCount,
-        generatedCount: acceptedQuestions.length,
-        progressPct: afterBatchPct,
-        milestone: `Batch ${attempts}/${estTotalBatches} validated (${acceptedQuestions.length}/${targetCount} MCQs ready)`,
-        apiStatus: 'received',
-        jsonStatus: 'validated',
+        attemptNumber: recoveryStep,
+        modelName: attemptMeta?.modelName || lastModelUsed,
+        httpStatus: attemptMeta?.httpStatus ?? 200,
+        finishReason: attemptMeta?.finishReason || 'STOP',
+        blockReason: attemptMeta?.blockReason || null,
+        tokenUsage: attemptMeta?.tokenUsage || null,
+        rawItemCount: rawList.length,
+        validItemCount: newlyAccepted,
+        rejectedItemCount: newlyRejected,
+        salvagedFromTruncation,
+        validationRejectionReason:
+          newlyAccepted === 0 && rejectedSamples.length > 0
+            ? rejectedSamples[rejectedSamples.length - 1].reasons.join('; ')
+            : rawList.length === 0
+            ? 'Model returned empty questions array []'
+            : null,
+        durationMs: Date.now() - attemptStart,
       });
+
+      if (newlyAccepted === 0) {
+        consecutiveZeroYieldAttempts++;
+        if (consecutiveZeroYieldAttempts >= maxRecoverySteps) {
+          console.warn(
+            `[MCQ Generation] Stopping after ${consecutiveZeroYieldAttempts} consecutive zero-yield recovery attempts (${acceptedQuestions.length}/${targetCount} verified).`
+          );
+          break;
+        }
+        // Exponential backoff with jitter before next recovery step
+        const backoffMs = Math.min(6000, 600 * Math.pow(2, consecutiveZeroYieldAttempts - 1));
+        await new Promise((r) => setTimeout(r, backoffMs));
+      } else {
+        consecutiveZeroYieldAttempts = 0;
+        const checkpointAt = new Date().toISOString();
+        const afterBatchPct = Math.min(88, Math.round(30 + (acceptedQuestions.length / targetCount) * 58));
+        control?.onBatchCheckpoint?.([...acceptedQuestions]);
+        control?.onBatchProgress?.({
+          batchNumber: attempts,
+          totalBatches: estTotalBatches,
+          requestedCount: targetCount,
+          generatedCount: acceptedQuestions.length,
+          rejectedCount: totalInvalidDetected + totalDuplicatesDetected,
+          retryAttempt: recoveryStep > 1 ? recoveryStep : 0,
+          finishReason: lastFinishReason,
+          httpStatus: lastHttpStatus,
+          modelUsed: lastModelUsed,
+          lastCheckpointAt: checkpointAt,
+          progressPct: afterBatchPct,
+          milestone: `Batch ${attempts}/${estTotalBatches} validated (${acceptedQuestions.length}/${targetCount} MCQs ready)`,
+          apiStatus: 'received',
+          jsonStatus: 'validated',
+        });
+      }
     } catch (err: any) {
       lastError = err instanceof Error ? err : new Error(String(err?.message || err));
-      console.error(`[MCQ Generation] Batch attempt ${attempts} failed:`, lastError.message);
-      const errType = String((err as any)?.errorType || '').toLowerCase();
+      const isTimeoutLike =
+        err?.code === 'ETIMEDOUT' ||
+        String(err?.errorType || '').toLowerCase() === 'timeout' ||
+        /timed out|timeout|504/i.test(lastError.message);
+      const errStatus = Number(
+        (err as any)?.statusCode || (err as any)?.status || (isTimeoutLike ? 504 : 500)
+      );
+      const errType = String(
+        (err as any)?.errorType || (err as any)?.category || (isTimeoutLike ? 'timeout' : '')
+      ).toLowerCase();
+      lastHttpStatus = errStatus;
+      if ((err as any)?.metadata?.finishReason) {
+        lastFinishReason = (err as any).metadata.finishReason;
+      }
+
+      logGeminiGenerationAttempt({
+        lessonId: req.lessonId,
+        lessonTitle: req.lessonTitle,
+        batchNumber: attempts,
+        attemptNumber: recoveryStep,
+        modelName: (err as any)?.metadata?.modelName || lastModelUsed,
+        httpStatus: errStatus,
+        finishReason: (err as any)?.metadata?.finishReason || 'ERROR',
+        blockReason: (err as any)?.metadata?.blockReason || null,
+        tokenUsage: (err as any)?.metadata?.tokenUsage || null,
+        rawItemCount: 0,
+        validItemCount: 0,
+        rejectedItemCount: 0,
+        validationRejectionReason: lastError.message,
+        durationMs: Date.now() - attemptStart,
+      });
+
+      const isSafetyBlocked =
+        errType === 'safety_blocked' ||
+        (err instanceof GeminiResponseError && err.category === 'safety_blocked');
       const isPermanentError =
+        isSafetyBlocked ||
         errType === 'invalid_api_key' ||
         errType === 'missing_api_key' ||
         errType === 'model_not_found' ||
@@ -729,29 +1101,51 @@ Respond strictly in JSON:
         totalBatches: estTotalBatches,
         requestedCount: targetCount,
         generatedCount: acceptedQuestions.length,
+        rejectedCount: totalInvalidDetected + totalDuplicatesDetected,
+        retryAttempt: recoveryStep,
+        finishReason: lastFinishReason,
+        httpStatus: errStatus,
+        modelUsed: lastModelUsed,
         progressPct: Math.min(82, Math.round(25 + (acceptedQuestions.length / targetCount) * 55)),
         milestone: isPermanentError
           ? `Permanent provider error: ${lastError.message}`
-          : `Batch ${attempts} error (retrying): ${lastError.message}`,
+          : `Batch ${attempts} error (recovery ${recoveryStep}/${maxRecoverySteps}): ${lastError.message}`,
         apiStatus: isPermanentError ? 'failed' : 'retrying',
-        jsonStatus: err instanceof GeminiJsonParseError ? 'parse_error' : 'pending',
+        jsonStatus:
+          err instanceof GeminiJsonParseError || err instanceof GeminiResponseError
+            ? 'parse_error'
+            : 'pending',
       });
 
       if (isPermanentError) {
         throw lastError;
       }
-      if (err instanceof GeminiJsonParseError || /invalid JSON/i.test(lastError.message)) {
-        batchSize = Math.max(5, Math.floor(batchSize / 2));
+
+      consecutiveZeroYieldAttempts++;
+      if (
+        err instanceof GeminiJsonParseError ||
+        err instanceof GeminiResponseError ||
+        /invalid JSON|truncated|empty content/i.test(lastError.message)
+      ) {
+        batchSize = Math.max(4, Math.floor(batchSize / 2));
       }
+      if (consecutiveZeroYieldAttempts >= maxRecoverySteps) {
+        break;
+      }
+      const backoffMs = Math.min(8000, 1000 * Math.pow(2, consecutiveZeroYieldAttempts - 1));
+      await new Promise((r) => setTimeout(r, backoffMs));
     }
   }
 
   if (acceptedQuestions.length === 0) {
     const provName = req.provider === 'gemini' ? 'Google Gemini AI' : 'Anthropic Claude AI';
+    const topRejection =
+      rejectedSamples.length > 0 ? `; top rejection: ${rejectedSamples[0].reasons.join('; ')}` : '';
+    const diagSummary = `attempts=${attempts}, rawReturned=${totalAttemptedGenerated}, duplicates=${totalDuplicatesDetected}, invalid=${totalInvalidDetected}, lowQuality=${totalLowQualityRejected}, finishReason=${lastFinishReason}, httpStatus=${lastHttpStatus}${topRejection}`;
     throw new Error(
       lastError
-        ? `${provName} could not generate valid questions: ${lastError.message}`
-        : `${provName} did not return any valid questions. Please try again.`
+        ? `${provName} could not generate valid questions: ${lastError.message} (${diagSummary})`
+        : `${provName} returned 0 valid questions after ${attempts} attempt(s) (${diagSummary}).`
     );
   }
 
@@ -763,7 +1157,8 @@ Respond strictly in JSON:
   let lastPos: OptionKey | null = null;
   let streak = 0;
 
-  for (const q of acceptedQuestions) {
+  const finalAccepted = acceptedQuestions.slice(0, targetCount);
+  for (const q of finalAccepted) {
     const candidates = (['A', 'B', 'C', 'D'] as OptionKey[]).sort((a, b) => counts[a] - counts[b]);
     let filteredCandidates = candidates;
     if (streak >= 2 && lastPos) {

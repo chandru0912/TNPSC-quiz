@@ -7,7 +7,6 @@ import {
   RotateCcw,
   CheckCircle2,
   XCircle,
-  AlertTriangle,
   Clock,
   Cpu,
   BookOpen,
@@ -24,7 +23,6 @@ import {
   Terminal,
   Package,
   X,
-  ArrowRight,
   RefreshCw,
   UploadCloud,
   Layers,
@@ -34,6 +32,20 @@ import {
 import { apiFetch, getApiUrl, parseApiResponse } from '../../utils/api';
 import { useSyllabusCascade, type GroupFilterValue } from '../SyllabusCascadeSelector';
 import { TNPSC_GROUPS } from '../../data/unifiedSyllabusRegistry';
+import {
+  FullSyllabusAutomationPanel,
+  type AutomationJobSnapshot,
+  type AutomationJobSummary,
+  type PipelineHealthSnapshot,
+} from './FullSyllabusAutomationPanel';
+import {
+  Stage12ApprovalPanel,
+  type BatchApprovalSummary,
+} from './Stage12ApprovalPanel';
+import {
+  AutomationRunManagementBar,
+  type UnifiedAutomationRunRecord,
+} from './AutomationRunManagementBar';
 import './AiAgentWorkflowCanvas.css';
 
 export type WorkflowStageKey =
@@ -127,6 +139,7 @@ export interface WorkflowStartConfig {
 
 export interface WorkflowRunSnapshot {
   workflowId: string;
+  batchId?: string;
   adminUser: string;
   status: WorkflowRunStatus;
   currentStageKey: WorkflowStageKey;
@@ -137,6 +150,7 @@ export interface WorkflowRunSnapshot {
   packets: WorkflowDataPacket[];
   stagedQuestionIds: number[];
   publishedQuestionIds: number[];
+  approvalSummary?: BatchApprovalSummary;
   rejectionReason: string | null;
   lastEventId: number;
   startedAt: string;
@@ -476,7 +490,7 @@ export const AiAgentWorkflowCanvas: React.FC<AiAgentWorkflowCanvasProps> = ({
   const prefersReducedMotion = Boolean(useReducedMotion());
   const [workflow, setWorkflow] = useState<WorkflowRunSnapshot | null>(null);
   const [recentWorkflows, setRecentWorkflows] = useState<RecentWorkflowSummary[]>([]);
-  const [sseState, setSseState] = useState<'idle' | 'connected' | 'reconnecting'>('idle');
+  const [sseState, setSseState] = useState<'standby' | 'connected' | 'reconnecting' | 'error'>('standby');
   const [selectedStageKey, setSelectedStageKey] = useState<WorkflowStageKey | null>(null);
   const [selectedPacket, setSelectedPacket] = useState<WorkflowDataPacket | null>(null);
   const [showGlobalLogs, setShowGlobalLogs] = useState(false);
@@ -484,6 +498,35 @@ export const AiAgentWorkflowCanvas: React.FC<AiAgentWorkflowCanvasProps> = ({
   const [actionBusy, setActionBusy] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [rejectReason, setRejectReason] = useState('');
+
+  // Automation Mode: Single Lesson (existing) vs Full Syllabus Automation (Standard-wise Sequential)
+  const [automationMode, setAutomationMode] = useState<'single_lesson' | 'full_syllabus'>('single_lesson');
+  const [fullSyllabusStandard, setFullSyllabusStandard] = useState<number>(6);
+  const [fullSyllabusQuestionsPerLesson, setFullSyllabusQuestionsPerLesson] = useState<50 | 100 | 200>(100);
+  const [fullSyllabusJob, setFullSyllabusJob] = useState<AutomationJobSnapshot | null>(null);
+  const [recentFullJobs, setRecentFullJobs] = useState<AutomationJobSummary[]>([]);
+  const [fullSyllabusPreview, setFullSyllabusPreview] = useState<{
+    selectedStandard: number | null;
+    totalStandards: number;
+    standards: number[];
+    totalUnits: number;
+    totalLessons: number;
+    batchesPerLesson: number;
+    totalQuestionsTargeted: number;
+    loading: boolean;
+  }>({
+    selectedStandard: 6,
+    totalStandards: 0,
+    standards: [],
+    totalUnits: 0,
+    totalLessons: 0,
+    batchesPerLesson: 4,
+    totalQuestionsTargeted: 0,
+    loading: false,
+  });
+  const [showFullLogs, setShowFullLogs] = useState(false);
+  const [runManagementRefreshTick, setRunManagementRefreshTick] = useState(0);
+  const [pipelineHealth, setPipelineHealth] = useState<PipelineHealthSnapshot | null>(null);
 
   // Shared Syllabus Cascade (Exact single source of truth from Create New MCQ Questions)
   const syllabusCascade = useSyllabusCascade({
@@ -534,21 +577,55 @@ export const AiAgentWorkflowCanvas: React.FC<AiAgentWorkflowCanvasProps> = ({
     }
   }, [token]);
 
+  const fetchPipelineHealth = useCallback(async () => {
+    if (!token) return;
+    try {
+      const res = await apiFetch('/api/admin/ai-workflow/health', {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const { data } = await parseApiResponse(res);
+      if (res.ok && data?.status === 'success') {
+        setPipelineHealth({
+          gemini: data.gemini,
+          googleDrive: data.googleDrive,
+          checkedAt: data.checkedAt,
+        });
+      }
+    } catch {
+      // non-fatal
+    }
+  }, [token]);
+
   useEffect(() => {
     void fetchActiveWorkflow();
-  }, [fetchActiveWorkflow]);
+    void fetchPipelineHealth();
+  }, [fetchActiveWorkflow, fetchPipelineHealth]);
 
-  // Live SSE streaming client via fetch() ReadableStream (token strictly in Authorization header)
+  const onQuestionsUpdatedRef = useRef(onQuestionsUpdated);
+  onQuestionsUpdatedRef.current = onQuestionsUpdated;
+
+  // Persistent Admin Live SSE client via fetch() ReadableStream (token strictly in Authorization header).
+  // Connects immediately on mount (never stuck on Standby), handles BOTH Single Lesson workflows
+  // and Full Syllabus Automation jobs, avoids duplicate subscriptions, and reconnects with exponential backoff.
   useEffect(() => {
-    const wfId = workflow?.workflowId;
-    if (!wfId || !token) {
-      setSseState('idle');
+    if (!token) {
+      setSseState('standby');
       return;
     }
 
     let cancelled = false;
     let reconnectTimer: number | null = null;
     let attempt = 0;
+
+    const scheduleReconnect = () => {
+      if (cancelled) return;
+      attempt += 1;
+      setSseState(attempt >= 3 ? 'error' : 'reconnecting');
+      const delayMs = Math.min(15000, Math.round(1000 * Math.pow(1.6, attempt - 1)));
+      reconnectTimer = window.setTimeout(() => {
+        void connectStream();
+      }, delayMs);
+    };
 
     const connectStream = async () => {
       if (cancelled) return;
@@ -557,11 +634,14 @@ export const AiAgentWorkflowCanvas: React.FC<AiAgentWorkflowCanvasProps> = ({
       streamAbortRef.current = controller;
 
       try {
-        setSseState(attempt === 0 ? 'connected' : 'reconnecting');
-        const url = getApiUrl(`/api/admin/ai-workflow/${encodeURIComponent(wfId)}/stream`);
+        if (attempt > 0) {
+          setSseState(attempt >= 3 ? 'error' : 'reconnecting');
+        }
+        const url = getApiUrl('/api/admin/ai-workflow/stream');
         const headers: Record<string, string> = {
           Authorization: `Bearer ${token}`,
           Accept: 'text/event-stream',
+          'Cache-Control': 'no-cache',
         };
         if (lastEventIdRef.current > 0) {
           headers['Last-Event-ID'] = String(lastEventIdRef.current);
@@ -578,6 +658,7 @@ export const AiAgentWorkflowCanvas: React.FC<AiAgentWorkflowCanvasProps> = ({
           throw new Error(`SSE stream failed (HTTP ${resp.status})`);
         }
 
+        // Only mark LIVE CONNECTED after the actual HTTP 200 event-stream is established
         attempt = 0;
         setSseState('connected');
 
@@ -587,7 +668,13 @@ export const AiAgentWorkflowCanvas: React.FC<AiAgentWorkflowCanvasProps> = ({
 
         while (!cancelled) {
           const { done, value } = await reader.read();
-          if (done) break;
+          if (done) {
+            // Stream closed by server/proxy — reconnect cleanly instead of freezing
+            if (!cancelled) {
+              scheduleReconnect();
+            }
+            return;
+          }
           buffer += decoder.decode(value, { stream: true });
 
           const frames = buffer.split('\n\n');
@@ -609,27 +696,72 @@ export const AiAgentWorkflowCanvas: React.FC<AiAgentWorkflowCanvasProps> = ({
             try {
               const parsed = JSON.parse(dataStr);
 
-              if (eventName === 'snapshot' && parsed.workflow) {
-                setWorkflow(parsed.workflow);
-                lastEventIdRef.current = Math.max(
-                  lastEventIdRef.current,
-                  Number(parsed.workflow.lastEventId || 0)
-                );
+              if (eventName === 'connected' || eventName === 'heartbeat') {
+                setSseState('connected');
                 continue;
               }
 
+              if (eventName === 'snapshot') {
+                if (parsed.workflow) {
+                  setWorkflow((prev) => prev || parsed.workflow);
+                  lastEventIdRef.current = Math.max(
+                    lastEventIdRef.current,
+                    Number(parsed.workflow.lastEventId || 0)
+                  );
+                }
+                if (parsed.fullSyllabusJob) {
+                  setFullSyllabusJob((prev) => prev || parsed.fullSyllabusJob);
+                }
+                continue;
+              }
+
+              if (eventName === 'full_syllabus_update') {
+                if (parsed.job) {
+                  setFullSyllabusJob(parsed.job);
+                  if (
+                    ['job.started', 'job.completed', 'job.stopped', 'job.paused', 'task.completed', 'task.failed'].includes(
+                      String(parsed.eventType || '')
+                    )
+                  ) {
+                    setRunManagementRefreshTick((t) => t + 1);
+                  }
+                  if (parsed.eventType === 'task.completed' || parsed.eventType === 'job.synced') {
+                    onQuestionsUpdatedRef.current?.();
+                  }
+                } else if (parsed.eventType === 'task.stage_progress' && parsed.jobId) {
+                  setFullSyllabusJob((prev) => {
+                    if (!prev || prev.jobId !== parsed.jobId) return prev;
+                    return {
+                      ...prev,
+                      currentAgent: parsed.agentName || prev.currentAgent,
+                      currentStage: parsed.stageKey || prev.currentStage,
+                      currentWorkflowId: parsed.workflowId || prev.currentWorkflowId,
+                      currentBatch:
+                        typeof parsed.batchNumber === 'number' ? parsed.batchNumber : prev.currentBatch,
+                      totalBatchesInLesson:
+                        typeof parsed.totalBatches === 'number'
+                          ? parsed.totalBatches
+                          : prev.totalBatchesInLesson,
+                    };
+                  });
+                }
+                continue;
+              }
+
+              const evtWorkflowId = String(parsed.workflowId || '');
               const evtId = Number(parsed.eventId || 0);
               if (evtId > 0) {
-                if (processedEventIdsRef.current.has(evtId)) {
+                const dedupKey = `${evtWorkflowId}:${evtId}`;
+                if ((processedEventIdsRef.current as unknown as Set<string>).has(dedupKey)) {
                   continue;
                 }
-                processedEventIdsRef.current.add(evtId);
+                (processedEventIdsRef.current as unknown as Set<string>).add(dedupKey);
                 lastEventIdRef.current = Math.max(lastEventIdRef.current, evtId);
               }
 
               const payload = parsed.payload || {};
               setWorkflow((prev) => {
-                if (!prev || prev.workflowId !== wfId) return prev;
+                if (!prev || (evtWorkflowId && prev.workflowId !== evtWorkflowId)) return prev;
                 const nextStages = payload.stage
                   ? prev.stages.map((s) => (s.key === payload.stage.key ? payload.stage : s))
                   : prev.stages;
@@ -685,7 +817,8 @@ export const AiAgentWorkflowCanvas: React.FC<AiAgentWorkflowCanvasProps> = ({
                 parsed.eventType === 'staging.uploaded' ||
                 parsed.eventType === 'publishing.completed'
               ) {
-                onQuestionsUpdated?.();
+                setRunManagementRefreshTick((t) => t + 1);
+                onQuestionsUpdatedRef.current?.();
               }
             } catch {
               // Ignore malformed SSE chunks
@@ -694,12 +827,7 @@ export const AiAgentWorkflowCanvas: React.FC<AiAgentWorkflowCanvasProps> = ({
         }
       } catch (err: any) {
         if (cancelled || err?.name === 'AbortError') return;
-        setSseState('reconnecting');
-        attempt += 1;
-        const delayMs = Math.min(8000, 1000 * Math.pow(1.6, attempt));
-        reconnectTimer = window.setTimeout(() => {
-          void connectStream();
-        }, delayMs);
+        scheduleReconnect();
       }
     };
 
@@ -710,7 +838,7 @@ export const AiAgentWorkflowCanvas: React.FC<AiAgentWorkflowCanvasProps> = ({
       if (reconnectTimer) window.clearTimeout(reconnectTimer);
       streamAbortRef.current?.abort();
     };
-  }, [workflow?.workflowId, token, onQuestionsUpdated]);
+  }, [token]);
 
   const handleStartWorkflow = async () => {
     const resolvedLessonTitle = syllabusCascade.currentLessonTitle.trim();
@@ -770,7 +898,7 @@ export const AiAgentWorkflowCanvas: React.FC<AiAgentWorkflowCanvasProps> = ({
   };
 
   const runControlAction = async (
-    action: 'pause' | 'resume' | 'stop' | 'retry' | 'approve' | 'reject',
+    action: 'pause' | 'resume' | 'stop' | 'retry' | 'approve' | 'publish' | 'reject',
     body?: Record<string, unknown>
   ) => {
     if (!workflow) return;
@@ -792,7 +920,7 @@ export const AiAgentWorkflowCanvas: React.FC<AiAgentWorkflowCanvasProps> = ({
       if (data?.workflow) {
         setWorkflow(data.workflow);
       }
-      if (action === 'approve' || action === 'reject') {
+      if (action === 'approve' || action === 'publish' || action === 'reject') {
         setRejectReason('');
         onQuestionsUpdated?.();
       }
@@ -821,6 +949,192 @@ export const AiAgentWorkflowCanvas: React.FC<AiAgentWorkflowCanvasProps> = ({
       }
     } catch (err: any) {
       setErrorBanner(err?.message || 'Failed to load workflow snapshot.');
+    }
+  };
+
+  // ============================================================================
+  // SEQUENTIAL FULL SYLLABUS AUTOMATION — API & LIVE SYNC HANDLERS
+  // ============================================================================
+  const fetchFullSyllabusJobs = useCallback(async () => {
+    if (!token) return;
+    try {
+      const res = await apiFetch('/api/admin/ai-workflow/full-syllabus/jobs', {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const { data } = await parseApiResponse(res);
+      if (res.ok && data?.status === 'success') {
+        setRecentFullJobs(Array.isArray(data.jobs) ? data.jobs : []);
+        if (data.activeJob) {
+          setFullSyllabusJob((prev) => prev || data.activeJob);
+        }
+      }
+    } catch {
+      // non-fatal
+    }
+  }, [token]);
+
+  useEffect(() => {
+    if (automationMode === 'full_syllabus') {
+      void fetchFullSyllabusJobs();
+    }
+  }, [automationMode, fetchFullSyllabusJobs]);
+
+  // Live preview of mapped units/lessons/targeted MCQs whenever Group + Subject + Standard + Questions/Lesson change
+  useEffect(() => {
+    if (automationMode !== 'full_syllabus' || !token) return;
+    let cancelled = false;
+    setFullSyllabusPreview((prev) => ({ ...prev, loading: true }));
+    void (async () => {
+      try {
+        const grp = encodeURIComponent(syllabusCascade.effectiveGroupId);
+        const subj = encodeURIComponent(syllabusCascade.currentSubjectId);
+        const std = encodeURIComponent(String(fullSyllabusStandard));
+        const qpl = encodeURIComponent(String(fullSyllabusQuestionsPerLesson));
+        const res = await apiFetch(
+          `/api/admin/ai-workflow/full-syllabus/preview?group=${grp}&subject=${subj}&standard=${std}&questionsPerLesson=${qpl}`,
+          {
+            headers: { Authorization: `Bearer ${token}` },
+          }
+        );
+        const { data } = await parseApiResponse(res);
+        if (!cancelled && res.ok && data?.status === 'success') {
+          setFullSyllabusPreview({
+            selectedStandard: data.selectedStandard != null ? Number(data.selectedStandard) : fullSyllabusStandard,
+            totalStandards: Number(data.totalStandards || 0),
+            standards: Array.isArray(data.standards) ? data.standards : [],
+            totalUnits: Number(data.totalUnits || 0),
+            totalLessons: Number(data.totalLessons || 0),
+            batchesPerLesson: Number(data.batchesPerLesson || Math.ceil(fullSyllabusQuestionsPerLesson / 25)),
+            totalQuestionsTargeted: Number(
+              data.totalQuestionsTargeted ?? Number(data.totalLessons || 0) * fullSyllabusQuestionsPerLesson
+            ),
+            loading: false,
+          });
+        } else if (!cancelled) {
+          setFullSyllabusPreview((prev) => ({ ...prev, loading: false }));
+        }
+      } catch {
+        if (!cancelled) setFullSyllabusPreview((prev) => ({ ...prev, loading: false }));
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    automationMode,
+    token,
+    syllabusCascade.effectiveGroupId,
+    syllabusCascade.currentSubjectId,
+    fullSyllabusStandard,
+    fullSyllabusQuestionsPerLesson,
+  ]);
+
+  // Poll active Full Syllabus job every 2.5s while running so progress bars & tree update smoothly
+  useEffect(() => {
+    if (!token || !fullSyllabusJob) return;
+    if (!['running', 'queued'].includes(fullSyllabusJob.status)) return;
+    const jobId = fullSyllabusJob.jobId;
+    const timer = setInterval(() => {
+      void (async () => {
+        try {
+          const res = await apiFetch(`/api/admin/ai-workflow/full-syllabus/jobs/${encodeURIComponent(jobId)}`, {
+            headers: { Authorization: `Bearer ${token}` },
+          });
+          const { data } = await parseApiResponse(res);
+          if (res.ok && data?.job) {
+            setFullSyllabusJob(data.job);
+            if (data.job.currentWorkflowId && data.job.currentWorkflowId !== workflow?.workflowId) {
+              void handleSelectRecentWorkflow(data.job.currentWorkflowId);
+            }
+          }
+        } catch {
+          // ignore transient poll errors
+        }
+      })();
+    }, 2500);
+    return () => clearInterval(timer);
+  }, [token, fullSyllabusJob?.jobId, fullSyllabusJob?.status, workflow?.workflowId]);
+
+  const handleStartFullSyllabus = async () => {
+    setErrorBanner(null);
+    setActionBusy(true);
+    try {
+      const selectedSubjObj = syllabusCascade.availableSubjects.find(
+        (s) => s.id === syllabusCascade.currentSubjectId
+      );
+      const res = await apiFetch('/api/admin/ai-workflow/full-syllabus/start', {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({
+          tnpscGroup: syllabusCascade.effectiveGroupId,
+          subjectSlug: syllabusCascade.currentSubjectId,
+          subjectName: selectedSubjObj?.name || syllabusCascade.currentSubjectId,
+          standardNumber: fullSyllabusStandard,
+          questionsPerLesson: fullSyllabusQuestionsPerLesson,
+        }),
+      });
+      const { data } = await parseApiResponse(res);
+      if (!res.ok) {
+        throw new Error(data?.message || `HTTP ${res.status}`);
+      }
+      if (data?.job) {
+        setFullSyllabusJob(data.job);
+        setRunManagementRefreshTick((t) => t + 1);
+        void fetchFullSyllabusJobs();
+      }
+    } catch (err: any) {
+      setErrorBanner(err?.message || 'Failed to start Full Syllabus Automation.');
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const runFullSyllabusAction = async (
+    action: 'pause' | 'resume' | 'stop' | 'retry' | 'retry-batch' | 'resume-lesson' | 'resume-all-pending' | 'sync',
+    body?: Record<string, unknown>
+  ) => {
+    if (!fullSyllabusJob) return;
+    setErrorBanner(null);
+    setActionBusy(true);
+    try {
+      const res = await apiFetch(
+        `/api/admin/ai-workflow/full-syllabus/jobs/${encodeURIComponent(fullSyllabusJob.jobId)}/${action}`,
+        {
+          method: 'POST',
+          headers: authHeaders,
+          body: body ? JSON.stringify(body) : undefined,
+        }
+      );
+      const { data } = await parseApiResponse(res);
+      if (!res.ok) {
+        throw new Error(data?.message || `HTTP ${res.status}`);
+      }
+      if (data?.job) {
+        setFullSyllabusJob(data.job);
+        void fetchFullSyllabusJobs();
+      }
+      if (action === 'sync') {
+        onQuestionsUpdated?.();
+      }
+    } catch (err: any) {
+      setErrorBanner(err?.message || `Failed to execute "${action}" on Full Syllabus Automation.`);
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handleSelectFullJob = async (jobId: string) => {
+    setErrorBanner(null);
+    try {
+      const res = await apiFetch(`/api/admin/ai-workflow/full-syllabus/jobs/${encodeURIComponent(jobId)}`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const { data } = await parseApiResponse(res);
+      if (res.ok && data?.job) {
+        setFullSyllabusJob(data.job);
+      }
+    } catch (err: any) {
+      setErrorBanner(err?.message || 'Failed to load automation job.');
     }
   };
 
@@ -890,10 +1204,12 @@ export const AiAgentWorkflowCanvas: React.FC<AiAgentWorkflowCanvasProps> = ({
           <span className={`aiwf-sse-pill ${sseState}`}>
             <span className="aiwf-sse-dot" />
             {sseState === 'connected'
-              ? 'Live SSE Connected'
+              ? 'LIVE CONNECTED'
               : sseState === 'reconnecting'
-              ? 'SSE Reconnecting...'
-              : 'SSE Standby'}
+              ? 'RECONNECTING'
+              : sseState === 'error'
+              ? 'CONNECTION ERROR'
+              : 'STANDBY'}
           </span>
           <span className={`aiwf-run-status-pill ${workflow?.status || 'idle'}`}>
             {workflow?.status === 'stopped'
@@ -919,6 +1235,64 @@ export const AiAgentWorkflowCanvas: React.FC<AiAgentWorkflowCanvasProps> = ({
           )}
         </div>
       </div>
+
+      {/* Run Management Toolbar: Recent Runs, STOP AUTOMATION, DELETE SELECTED RUN, DELETE ALL RUNS */}
+      <AutomationRunManagementBar
+        token={token}
+        selectedRunId={
+          automationMode === 'full_syllabus'
+            ? fullSyllabusJob?.jobId || workflow?.workflowId || null
+            : workflow?.workflowId || fullSyllabusJob?.jobId || null
+        }
+        refreshTrigger={runManagementRefreshTick}
+        onSelectRun={(run: UnifiedAutomationRunRecord) => {
+          if (run.runType === 'full_syllabus') {
+            setAutomationMode('full_syllabus');
+            void handleSelectFullJob(run.jobId);
+          } else {
+            setAutomationMode('single_lesson');
+            void handleSelectRecentWorkflow(run.jobId);
+          }
+        }}
+        onRunStopped={(stoppedId) => {
+          setRunManagementRefreshTick((t) => t + 1);
+          if (stoppedId === 'all' || stoppedId === workflow?.workflowId) {
+            void fetchActiveWorkflow();
+          }
+          if (stoppedId === 'all' || stoppedId === fullSyllabusJob?.jobId) {
+            if (fullSyllabusJob?.jobId) void handleSelectFullJob(fullSyllabusJob.jobId);
+            void fetchFullSyllabusJobs();
+          }
+        }}
+        onRunDeleted={(deletedId) => {
+          setRunManagementRefreshTick((t) => t + 1);
+          if (deletedId === 'all') {
+            setWorkflow(null);
+            setRecentWorkflows([]);
+            setFullSyllabusJob(null);
+            setRecentFullJobs([]);
+            setSelectedStageKey(null);
+            setSelectedPacket(null);
+            setGlobalLogs([]);
+          } else {
+            if (workflow?.workflowId === deletedId) {
+              setWorkflow(null);
+              setSelectedStageKey(null);
+              setSelectedPacket(null);
+            }
+            if (fullSyllabusJob?.jobId === deletedId) {
+              setFullSyllabusJob(null);
+            }
+            setRecentWorkflows((prev) => prev.filter((r) => r.workflowId !== deletedId));
+            setRecentFullJobs((prev) => prev.filter((j) => j.jobId !== deletedId));
+          }
+          onQuestionsUpdated?.();
+        }}
+        onNotify={(type, msg) => {
+          if (type === 'error') setErrorBanner(msg);
+          else setErrorBanner(null);
+        }}
+      />
 
       {/* Top Agent Dashboard Statistics (100% real backend counts) */}
       <div className="aiwf-stats-strip" aria-label="Live Agent Dashboard Statistics">
@@ -996,70 +1370,96 @@ export const AiAgentWorkflowCanvas: React.FC<AiAgentWorkflowCanvasProps> = ({
         </div>
       )}
 
-      {/* Mandatory Admin Review & Approval Gate */}
+      {/* Mandatory Stage 12–14 Admin Review, One-Click Approval & Automatic Publishing Panel */}
       <AnimatePresence>
-        {workflow?.status === 'awaiting_approval' && (
-          <motion.div
-            initial={prefersReducedMotion ? false : { opacity: 0, y: -8 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={prefersReducedMotion ? undefined : { opacity: 0, y: -8 }}
-            className="aiwf-approval-banner"
-            role="region"
-            aria-label="Admin Review and Approval Gate"
-          >
-            <div className="aiwf-approval-top">
-              <div>
-                <div className="aiwf-approval-title">
-                  <AlertTriangle size={19} />
-                  Admin Review &amp; Approval Required ({stagedCount} Staged MCQs in PostgreSQL)
-                </div>
-                <p style={{ margin: '0.25rem 0 0', fontSize: '0.82rem', color: '#e2e8f0' }}>
-                  Verified, deduplicated questions are safely stored with <code>status = &apos;staging&apos;</code>.
-                  Publishing Agent activates only after your explicit approval.
-                </p>
-              </div>
-              {onNavigateToStaging && (
-                <button type="button" className="aiwf-btn ghost" onClick={onNavigateToStaging}>
-                  Inspect Staging Questions
-                  <ArrowRight size={14} />
-                </button>
-              )}
-            </div>
-
-            <div className="aiwf-approval-controls">
-              <button
-                type="button"
-                className="aiwf-btn success"
-                disabled={actionBusy}
-                onClick={() => void runControlAction('approve')}
-              >
-                <Rocket size={15} />
-                Approve &amp; Launch Publishing Agent ({stagedCount} MCQs)
-              </button>
-              <input
-                type="text"
-                className="aiwf-reject-input"
-                value={rejectReason}
-                onChange={(e) => setRejectReason(e.target.value)}
-                placeholder="Optional rejection reason (keeps MCQs in staging for revision)..."
-              />
-              <button
-                type="button"
-                className="aiwf-btn danger"
-                disabled={actionBusy}
-                onClick={() =>
-                  void runControlAction('reject', {
+        {workflow &&
+          workflow.approvalSummary &&
+          (workflow.status === 'awaiting_approval' ||
+            workflow.status === 'publishing' ||
+            workflow.approvalSummary.publishingStatus === 'PUBLISH_FAILED' ||
+            (workflow.status === 'completed' && workflow.approvalSummary.successfullyPublished > 0)) && (
+            <motion.div
+              initial={prefersReducedMotion ? false : { opacity: 0, y: -8 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={prefersReducedMotion ? undefined : { opacity: 0, y: -8 }}
+            >
+              <Stage12ApprovalPanel
+                token={token}
+                workflowId={workflow.workflowId}
+                workflowStatus={workflow.status}
+                approvalSummary={workflow.approvalSummary}
+                actionBusy={actionBusy}
+                rejectReason={rejectReason}
+                onRejectReasonChange={setRejectReason}
+                onApproveAll={() => runControlAction('approve', { autoPublish: true })}
+                onPublishApproved={() => runControlAction('publish')}
+                onRejectBatch={() =>
+                  runControlAction('reject', {
                     reason: rejectReason.trim() || 'Rejected during Admin Review — returned for revision',
                   })
                 }
-              >
-                <XCircle size={15} />
-                Reject &amp; Return to Revision
-              </button>
-            </div>
-          </motion.div>
-        )}
+                onNavigateToStaging={onNavigateToStaging}
+              />
+            </motion.div>
+          )}
       </AnimatePresence>
+
+      {/* Full Syllabus Automation Progress Dashboard & Standard-Wise Expandable Tree */}
+      {automationMode === 'full_syllabus' && fullSyllabusJob && (
+        <FullSyllabusAutomationPanel
+          job={fullSyllabusJob}
+          recentJobs={recentFullJobs}
+          pipelineHealth={pipelineHealth}
+          showLogs={showFullLogs}
+          actionBusy={actionBusy}
+          onSelectJob={(id) => void handleSelectFullJob(id)}
+          onRetryLesson={(taskId) => void runFullSyllabusAction('retry', { taskId })}
+          onResumeLesson={(taskId) => void runFullSyllabusAction('resume-lesson', { taskId })}
+          onRetryBatch={(taskId, batchNumber) =>
+            void runFullSyllabusAction('retry-batch', { taskId, batchNumber })
+          }
+          onResumeAllPending={() => void runFullSyllabusAction('resume-all-pending')}
+          onTestGeminiConnection={() => {
+            setActionBusy(true);
+            setErrorBanner(null);
+            void apiFetch('/api/gemini/test', { method: 'POST', headers: authHeaders, body: JSON.stringify({}) })
+              .then(async (r) => {
+                const { data } = await parseApiResponse(r);
+                if (!r.ok || !data?.success) {
+                  setErrorBanner(data?.message || `Gemini connection test failed (HTTP ${r.status}).`);
+                } else {
+                  setErrorBanner(null);
+                }
+              })
+              .catch((e: any) => setErrorBanner(e?.message || 'Gemini connection test failed.'))
+              .finally(() => setActionBusy(false));
+          }}
+          onValidateModels={() => {
+            setActionBusy(true);
+            setErrorBanner(null);
+            void apiFetch('/api/gemini/models/validate', { method: 'POST', headers: authHeaders })
+              .then(async (r) => {
+                const { data } = await parseApiResponse(r);
+                if (!r.ok || !data?.success) {
+                  setErrorBanner(data?.message || `Model validation failed (HTTP ${r.status}).`);
+                } else if (data?.registry?.verifiedModels?.length === 0) {
+                  setErrorBanner(`Model validation completed: 0 healthy models (Auth: ${data.registry.authStatus}).`);
+                } else {
+                  setErrorBanner(null);
+                }
+              })
+              .catch((e: any) => setErrorBanner(e?.message || 'Model validation failed.'))
+              .finally(() => setActionBusy(false));
+          }}
+          onInspectLessonWorkflow={(wfId) => void handleSelectRecentWorkflow(wfId)}
+          onNavigateToStaging={onNavigateToStaging}
+          onNavigateToDrive={onNavigateToDrive}
+          onSyncDb={() => {
+            void runFullSyllabusAction('sync');
+            void fetchPipelineHealth();
+          }}
+        />
+      )}
 
       {/* ====================================================================
           REFERENCE 3-COLUMN FUTURISTIC ARCHITECTURE
@@ -1087,6 +1487,28 @@ export const AiAgentWorkflowCanvas: React.FC<AiAgentWorkflowCanvasProps> = ({
           />
 
           <div className="aiwf-left-form">
+            {/* Mode Selector: Single Lesson Generation vs Full Syllabus Automation */}
+            <div className="fsa-mode-switcher" role="tablist" aria-label="Automation Mode">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={automationMode === 'single_lesson'}
+                className={`fsa-mode-btn ${automationMode === 'single_lesson' ? 'active' : ''}`}
+                onClick={() => setAutomationMode('single_lesson')}
+              >
+                Single Lesson Generation
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={automationMode === 'full_syllabus'}
+                className={`fsa-mode-btn ${automationMode === 'full_syllabus' ? 'active' : ''}`}
+                onClick={() => setAutomationMode('full_syllabus')}
+              >
+                Full Syllabus Automation
+              </button>
+            </div>
+
             {/* 1. TNPSC Examination Group */}
             <div className="aiwf-field">
               <label htmlFor="aiwf-category">1. TNPSC Examination Group *</label>
@@ -1118,6 +1540,147 @@ export const AiAgentWorkflowCanvas: React.FC<AiAgentWorkflowCanvasProps> = ({
                 ))}
               </select>
             </div>
+
+            {automationMode === 'full_syllabus' ? (
+              <>
+                {/* 3. Standard Selection (6th – 12th Standard) */}
+                <div className="aiwf-field">
+                  <label htmlFor="fsa-standard-select">3. Standard Selection *</label>
+                  <select
+                    id="fsa-standard-select"
+                    value={fullSyllabusStandard}
+                    onChange={(e) => setFullSyllabusStandard(Number(e.target.value))}
+                  >
+                    {[6, 7, 8, 9, 10, 11, 12].map((stdNum) => (
+                      <option key={stdNum} value={stdNum}>
+                        {stdNum}th Standard
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                {/* 4. Questions Count Per Lesson (50 / 100 / 200) */}
+                <div className="aiwf-field">
+                  <label htmlFor="fsa-questions-per-lesson">4. Questions Count Per Lesson *</label>
+                  <select
+                    id="fsa-questions-per-lesson"
+                    value={fullSyllabusQuestionsPerLesson}
+                    onChange={(e) => setFullSyllabusQuestionsPerLesson(Number(e.target.value) as 50 | 100 | 200)}
+                  >
+                    <option value={50}>50 Questions per Lesson (2 batches × 25)</option>
+                    <option value={100}>100 Questions per Lesson (4 batches × 25)</option>
+                    <option value={200}>200 Questions per Lesson (8 batches × 25)</option>
+                  </select>
+                </div>
+
+                <div className="fsa-scope-preview-card">
+                  <div className="fsa-scope-preview-title">
+                    <Sparkles size={13} />
+                    Mapped {fullSyllabusStandard}th Standard Syllabus Scope
+                  </div>
+                  {fullSyllabusPreview.loading ? (
+                    <div className="fsa-scope-preview-meta">Reading {fullSyllabusStandard}th Standard syllabus mappings from PostgreSQL...</div>
+                  ) : (
+                    <div className="fsa-scope-preview-meta">
+                      <strong>{fullSyllabusPreview.totalUnits}</strong> Unit(s) ·{' '}
+                      <strong>{fullSyllabusPreview.totalLessons}</strong> Lesson(s) ·{' '}
+                      <strong>{fullSyllabusQuestionsPerLesson}</strong> MCQs/Lesson (
+                      {fullSyllabusPreview.batchesPerLesson} × 25) ·{' '}
+                      <strong>{fullSyllabusPreview.totalQuestionsTargeted}</strong> Total Targeted MCQs
+                    </div>
+                  )}
+                  <div className="fsa-scope-preview-note">
+                    Processes every available Unit &amp; Lesson in <strong>{fullSyllabusStandard}th Standard</strong>{' '}
+                    sequentially (batch-checkpointed). Next Standard will not auto-start. All MCQs enter PostgreSQL{' '}
+                    <code>staging</code> for Admin Review (zero auto-publishing).
+                  </div>
+                </div>
+
+                <div className="aiwf-controls-grid">
+                  <button
+                    type="button"
+                    className="aiwf-btn primary full"
+                    onClick={() => void handleStartFullSyllabus()}
+                    disabled={
+                      actionBusy ||
+                      fullSyllabusPreview.totalLessons === 0 ||
+                      (fullSyllabusJob?.status === 'running' &&
+                        fullSyllabusJob?.tnpscGroup === syllabusCascade.effectiveGroupId &&
+                        fullSyllabusJob?.subjectSlug === syllabusCascade.currentSubjectId &&
+                        fullSyllabusJob?.selectedStandard === fullSyllabusStandard)
+                    }
+                  >
+                    <Play size={15} />
+                    START {fullSyllabusStandard}TH STD AUTOMATION ({fullSyllabusQuestionsPerLesson} Q/LESSON)
+                  </button>
+                  <button
+                    type="button"
+                    className="aiwf-btn warning"
+                    onClick={() => void runFullSyllabusAction('pause')}
+                    disabled={actionBusy || fullSyllabusJob?.status !== 'running'}
+                  >
+                    <Pause size={14} />
+                    Pause Automation
+                  </button>
+                  <button
+                    type="button"
+                    className="aiwf-btn success"
+                    onClick={() => void runFullSyllabusAction('resume')}
+                    disabled={
+                      actionBusy ||
+                      !fullSyllabusJob ||
+                      !['paused', 'stopped'].includes(fullSyllabusJob.status)
+                    }
+                  >
+                    <Play size={14} />
+                    Resume Automation
+                  </button>
+                  <button
+                    type="button"
+                    className="aiwf-btn danger"
+                    onClick={() => void runFullSyllabusAction('stop')}
+                    disabled={
+                      actionBusy ||
+                      !fullSyllabusJob ||
+                      !['running', 'paused', 'queued'].includes(fullSyllabusJob.status)
+                    }
+                  >
+                    <Square size={13} />
+                    Stop Automation
+                  </button>
+                  <button
+                    type="button"
+                    className="aiwf-btn ghost"
+                    onClick={() => void runFullSyllabusAction('retry')}
+                    disabled={actionBusy || !fullSyllabusJob || fullSyllabusJob.failedLessons === 0}
+                  >
+                    <RotateCcw size={14} />
+                    Retry Failed Lesson
+                  </button>
+                  <button
+                    type="button"
+                    className="aiwf-btn ghost"
+                    onClick={() => setShowFullLogs((prev) => !prev)}
+                  >
+                    <Terminal size={14} />
+                    {showFullLogs ? 'Hide Live Logs' : 'View Live Logs'}
+                  </button>
+                  <button
+                    type="button"
+                    className="aiwf-btn ghost"
+                    onClick={() =>
+                      fullSyllabusJob
+                        ? void runFullSyllabusAction('sync')
+                        : void fetchFullSyllabusJobs()
+                    }
+                  >
+                    <RefreshCw size={14} />
+                    Sync Database
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
 
             {/* 3. Standard (6th to 12th) */}
             <div className="aiwf-field">
@@ -1304,6 +1867,8 @@ export const AiAgentWorkflowCanvas: React.FC<AiAgentWorkflowCanvasProps> = ({
                 Sync DB
               </button>
             </div>
+              </>
+            )}
           </div>
         </section>
 

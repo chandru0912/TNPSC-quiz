@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import { GoogleGenerativeAI } from '@google/generative-ai';
+import { geminiQueueService } from './ai/providers/gemini/geminiQueueService';
 import pool from '../db';
 import { AIProviderConfigService } from './ai/ai-provider-config.service';
 import { getGeminiApiKey, getGeminiModel, getGeminiFallbackModels, resolveGeminiModel } from './ai/providers/gemini/gemini.config';
@@ -733,7 +734,7 @@ async function callGeminiSingleBatchAttempt(
   settings: PypGeminiTextSettings,
   modelOverride?: string
 ): Promise<GeminiBatchResult> {
-  const apiKey = getGeminiApiKey();
+  const apiKey = (await AIProviderConfigService.getEffectiveApiKey('gemini')) || getGeminiApiKey();
   if (!apiKey) {
     const err: any = new Error('Google Gemini API key is not configured. Set GEMINI_API_KEY in backend environment.');
     err.statusCode = 401;
@@ -754,7 +755,8 @@ async function callGeminiSingleBatchAttempt(
   ].join('\n');
 
   try {
-    const execResult = await GeminiRetryService.executeWithRetryAndFallback(
+    const execResult = await geminiQueueService.enqueue(() =>
+      GeminiRetryService.executeWithRetryAndFallback(
       async (currentModel: string) => {
         const geminiModel = genAI.getGenerativeModel({
           model: currentModel,
@@ -816,10 +818,12 @@ async function callGeminiSingleBatchAttempt(
       {
         primaryModel,
         fallbackModels,
+        apiKey,
+        verifyFallbacks: true,
         maxRetries: 2,
-        retryDelaysMs: [1500, 3500],
+        retryDelaysMs: [2000, 5000],
       }
-    );
+    ));
 
     return {
       questions: execResult.data.questions,

@@ -28,6 +28,7 @@ import {
   Database,
   Layers,
   Sparkles,
+  Bot,
   Check,
   RefreshCcw,
   Users,
@@ -79,6 +80,7 @@ import { ExtractedPagesModal } from '../components/ExtractedPagesModal'
 import { BulkPdfUploadModal } from '../components/BulkPdfUploadModal'
 import { CloudAiGeneratorModal, type CloudAiMode } from '../components/CloudAiGeneratorModal'
 import { AiAgentWorkflowCanvas } from '../components/admin/AiAgentWorkflowCanvas'
+import { AiAutoPublishAgentModal } from '../components/admin/AiAutoPublishAgentModal'
 import { LessonMappingManagement } from '../components/admin/LessonMappingManagement'
 const AiAspirantOrbit = lazy(() => import('../components/admin/AiAspirantOrbit'))
 import { McqBackgroundMonitor } from '../components/McqBackgroundMonitor'
@@ -202,6 +204,7 @@ const Admin = () => {
   const mainContentRef = useRef<HTMLDivElement>(null)
   const { startStudentPreview } = useStudentAuth()
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false)
+  const [orbitFullScreen, setOrbitFullScreen] = useState(false)
   const [publishedMockTestsCount, setPublishedMockTestsCount] = useState(0)
 
   const rawPath = location.pathname.toLowerCase().replace(/\/+$/, '') || '/admin'
@@ -233,6 +236,13 @@ const Admin = () => {
   const isAiAgentWorkflow = rawPath === '/admin/ai-agent-workflow'
   const isAiAspirantOrbit = rawPath === '/admin/ai-aspirant-orbit'
   const isDashboardView = rawPath === '/admin/dashboard-view'
+
+  // Reset application-level Orbit fullscreen if navigating away from AI Assistant Orbit
+  useEffect(() => {
+    if (!isAiAspirantOrbit && orbitFullScreen) {
+      setOrbitFullScreen(false)
+    }
+  }, [isAiAspirantOrbit, orbitFullScreen])
 
   const resolvedSection: AdminSectionType =
     isStudyMaterialsManagement ? 'study-materials-management' :
@@ -348,6 +358,18 @@ const Admin = () => {
   const [selectedQuestionIds, setSelectedQuestionIds] = useState<Set<number>>(new Set())
   const [isBulkDeleting, setIsBulkDeleting] = useState(false)
   const [isBulkPublishModalOpen, setIsBulkPublishModalOpen] = useState(false)
+  const [deleteFilteredPreview, setDeleteFilteredPreview] = useState<{
+    mode: 'single_group' | 'all_groups'
+    groupKey: string
+    groupLabel: string
+    matchingCount: number
+    groupBreakdown: Record<string, number>
+    activeFilters: Record<string, string>
+    payload: Record<string, unknown>
+    endpoint: string
+  } | null>(null)
+  const [isPreviewingFilteredDelete, setIsPreviewingFilteredDelete] = useState(false)
+  const [confirmAllGroupsChecked, setConfirmAllGroupsChecked] = useState(false)
   const [isBulkPublishing, setIsBulkPublishing] = useState(false)
   const [isGeneratingExplanations, setIsGeneratingExplanations] = useState(false)
   const [isApplyingExplanations, setIsApplyingExplanations] = useState(false)
@@ -431,7 +453,7 @@ const Admin = () => {
     name: 'Google Gemini AI',
   })
   const [geminiInputKey, setGeminiInputKey] = useState('')
-  const [geminiInputModel, setGeminiInputModel] = useState('gemini-1.5-flash')
+  const [geminiInputModel, setGeminiInputModel] = useState('gemini-3.5-flash')
   const [showGeminiKey, setShowGeminiKey] = useState(false)
   const [isTestingGemini, setIsTestingGemini] = useState(false)
   const [isSavingGeminiKey, setIsSavingGeminiKey] = useState(false)
@@ -834,6 +856,7 @@ const Admin = () => {
   const qbLessonId = qbSelectedLessonObj?.id || ''
 
   // Modals state
+  const [isAutoPublishAgentOpen, setIsAutoPublishAgentOpen] = useState(false)
   const [isEditModalOpen, setIsEditModalOpen] = useState(false)
   const [editingQuestion, setEditingQuestion] = useState<Partial<QuestionItem> | null>(null)
   const [mcqModalMode, setMcqModalMode] = useState<'gemini_ai' | 'bulk_paste' | 'single'>('gemini_ai')
@@ -1815,13 +1838,13 @@ const Admin = () => {
         headers: authHeader,
         timeoutMs: 20000,
       })
-      const data = await res.json().catch(() => ({}))
+      const { data, rawText } = await parseApiResponse(res)
       const authUrl: string | undefined = data?.data?.authUrl
       if (res.ok && typeof authUrl === 'string' && authUrl.startsWith('https://accounts.google.com/')) {
         window.location.href = authUrl
       } else {
         setIsConnectingDrive(false)
-        const errMsg = data.message || 'Could not initiate Google authorization. Please check server credentials.'
+        const errMsg = classifyApiError(res, data, rawText, 'GET /api/drive/auth/url')
         setDriveConnectionError(errMsg)
         setActionMessage({
           type: 'error',
@@ -1830,7 +1853,7 @@ const Admin = () => {
       }
     } catch (err: any) {
       setIsConnectingDrive(false)
-      const errMsg = err.message || 'Connection failed'
+      const errMsg = err?.message || 'Backend unavailable while initiating Google Drive OAuth.'
       setDriveConnectionError(errMsg)
       setActionMessage({ type: 'error', text: errMsg })
     }
@@ -1938,8 +1961,8 @@ const Admin = () => {
       const res = await apiFetch('/api/ai/providers', {
         headers: token ? { Authorization: `Bearer ${token}` } : {},
       })
-      if (res.ok) {
-        const data = await res.json()
+      const { data } = await parseApiResponse(res)
+      if (res.ok && data) {
         const statuses = Array.isArray(data) ? data : (data?.providers || [])
         if (Array.isArray(statuses)) {
           const claudeInfo = statuses.find((s: any) => s.provider === 'claude')
@@ -1963,7 +1986,7 @@ const Admin = () => {
               ...prev,
               configured: Boolean(geminiInfo.configured),
               connected: Boolean(geminiInfo.connected),
-              model: geminiInfo.model || 'gemini-1.5-flash',
+              model: geminiInfo.model || 'gemini-3.5-flash',
               name: geminiInfo.name || 'Google Gemini AI',
               maskedKey: geminiInfo.maskedKey,
             }))
@@ -1994,21 +2017,29 @@ const Admin = () => {
         },
         body: JSON.stringify({ provider: targetProvider }),
       })
-      const data = await res.json()
-      if (!res.ok) throw new Error(data.message || 'Failed to switch provider')
+      const { data, rawText } = await parseApiResponse(res)
+      if (!res.ok) {
+        throw new Error(classifyApiError(res, data, rawText, 'POST /api/ai/providers/active'))
+      }
       setActiveAiProvider(targetProvider)
       setActionMessage({ type: 'success', text: `System Active AI Provider switched to ${targetProvider === 'claude' ? 'Anthropic Claude AI' : 'Google Gemini AI'}.` })
       fetchAiProvidersStatus()
     } catch (err: any) {
-      setActionMessage({ type: 'error', text: err.message || 'Failed to switch active provider' })
+      setActionMessage({ type: 'error', text: err?.message || 'Failed to switch active provider' })
     } finally {
       setIsSwitchingProvider(false)
     }
   }
 
-  // Save Gemini Configuration
+  // Save Gemini Configuration (safe JSON parsing + duplicate-submit guard — never throws Unexpected end of JSON input)
   const saveGeminiConfig = async () => {
-    if (!token) return
+    if (!token || isSavingGeminiKey) return
+    const trimmedKey = geminiInputKey.trim()
+    const trimmedModel = geminiInputModel.trim()
+    if (!trimmedKey && !trimmedModel) {
+      setActionMessage({ type: 'error', text: 'Enter a Gemini API key or select a verified Gemini model before saving.' })
+      return
+    }
     setIsSavingGeminiKey(true)
     setGeminiTestResult(null)
     try {
@@ -2019,29 +2050,36 @@ const Admin = () => {
           Authorization: `Bearer ${token}`,
         },
         body: JSON.stringify({
-          apiKey: geminiInputKey.trim() || undefined,
-          model: geminiInputModel.trim() || undefined,
+          apiKey: trimmedKey || undefined,
+          model: trimmedModel || undefined,
         }),
       })
-      const data = await res.json()
-      if (!res.ok) throw new Error(data.message || 'Failed to save Gemini configuration')
+      const { data, rawText } = await parseApiResponse(res)
+      if (!res.ok || !data?.success) {
+        const errMsg = classifyApiError(res, data, rawText, 'POST /api/gemini/config')
+        throw new Error(errMsg)
+      }
       setGeminiStatus((prev) => ({
         ...prev,
         configured: Boolean(data.configured),
-        model: data.model || geminiInputModel,
-        maskedKey: data.maskedKey,
+        model: data.model || trimmedModel || prev.model,
+        maskedKey: data.maskedKey || prev.maskedKey,
       }))
+      if (data.model) setGeminiInputModel(data.model)
       setGeminiInputKey('')
-      setActionMessage({ type: 'success', text: 'Google Gemini AI configuration saved securely on backend.' })
-      fetchAiProvidersStatus()
+      setActionMessage({
+        type: 'success',
+        text: data.message || `Gemini configuration saved successfully (Model: ${data.model || trimmedModel}).`,
+      })
+      await fetchAiProvidersStatus()
     } catch (err: any) {
-      setActionMessage({ type: 'error', text: err.message || 'Failed to save Gemini configuration' })
+      setActionMessage({ type: 'error', text: err?.message || 'Failed to save Gemini configuration' })
     } finally {
       setIsSavingGeminiKey(false)
     }
   }
 
-  // Test Gemini Connection
+  // Test Gemini Connection (safe JSON parsing + clear diagnostic categories)
   const testGeminiConnection = async () => {
     if (!token) return
     setIsTestingGemini(true)
@@ -2058,32 +2096,50 @@ const Admin = () => {
           model: geminiInputModel.trim() || undefined,
         }),
       })
-      const data = await res.json()
-      if (data.success && data.status === 'CONNECTED') {
+      const { data, rawText } = await parseApiResponse(res)
+      if (res.ok && data?.success && data?.status === 'CONNECTED') {
         setGeminiTestResult({
           tested: true,
           success: true,
-          message: 'GEMINI AI CONNECTED',
+          message: `Connection Successful (${data.model || geminiInputModel})`,
         })
-        setGeminiStatus((prev) => ({ ...prev, connected: true }))
-        setActionMessage({ type: 'success', text: 'GEMINI AI CONNECTED: Authentication verified with Google Generative AI API.' })
+        setGeminiStatus((prev) => ({ ...prev, connected: true, model: data.model || prev.model }))
+        setActionMessage({
+          type: 'success',
+          text: data.message || `Connection Successful: Verified with Google Gemini model ${data.model || geminiInputModel}.`,
+        })
       } else {
+        const errCode = String(data?.error?.code || data?.errorType || '').toLowerCase()
+        const categoryLabel =
+          errCode.includes('invalid_api_key') || errCode.includes('missing_api_key')
+            ? 'Invalid API Key'
+            : errCode.includes('quota')
+            ? 'Billing or Quota Issue'
+            : errCode.includes('model')
+            ? 'Unsupported Model'
+            : errCode.includes('network')
+            ? 'Network Error'
+            : res.status >= 500 || !rawText
+            ? 'Backend Error'
+            : 'Connection Failed'
+        const detailMsg = classifyApiError(res, data, rawText, 'POST /api/gemini/test')
         setGeminiTestResult({
           tested: true,
           success: false,
-          message: data.message || 'Gemini connection test failed',
+          message: `${categoryLabel}: ${detailMsg}`,
         })
         setGeminiStatus((prev) => ({ ...prev, connected: false }))
-        setActionMessage({ type: 'error', text: `Gemini test failed: ${data.message}` })
+        setActionMessage({ type: 'error', text: `Gemini ${categoryLabel}: ${detailMsg}` })
       }
     } catch (err: any) {
+      const msg = err?.message || 'Network error during Gemini test'
       setGeminiTestResult({
         tested: true,
         success: false,
-        message: err.message || 'Network error during Gemini test',
+        message: `Network Error: ${msg}`,
       })
       setGeminiStatus((prev) => ({ ...prev, connected: false }))
-      setActionMessage({ type: 'error', text: err.message || 'Connection test error' })
+      setActionMessage({ type: 'error', text: `Gemini Network Error: ${msg}` })
     } finally {
       setIsTestingGemini(false)
     }
@@ -3262,42 +3318,97 @@ const Admin = () => {
 
   const handleDeleteAllFiltered = async () => {
     if (!token) return
-    const count = filteredTotal
-    if (count === 0) {
-      showToast('error', 'No questions match current filters')
-      return
-    }
-    if (!window.confirm(`Delete ALL ${count} question(s) matching current filters (Group/Class/Subject/Unit/Lesson/Status/Difficulty)? This action cannot be undone and will permanently remove them.`)) return
-    if (!window.confirm(`Final confirmation: Permanently delete ${count} filtered question(s)?`)) return
-    setIsBulkDeleting(true)
+    setIsPreviewingFilteredDelete(true)
+    setConfirmAllGroupsChecked(false)
     try {
-      const endpoint = targetSystemFilter === 'study_materials'
+      const baseEndpoint = targetSystemFilter === 'study_materials'
         ? '/api/study-materials/questions'
         : '/api/questions'
-      const res = await apiFetch(endpoint, {
-        method: 'DELETE',
+      const filterPayload: Record<string, unknown> = {
+        category: groupFilter,
+        examGroup: groupFilter,
+        subject:
+          subjectFilter !== 'all'
+            ? qbSelectedSubjectObj?.name || subjectFilter
+            : undefined,
+        classId: standardFilter !== 'all' ? String(standardFilter) : undefined,
+        unitId: unitFilter !== 'all' ? String(unitFilter) : undefined,
+        lessonId:
+          lessonFilter !== 'all' && qbLessonId ? qbLessonId : undefined,
+        lessonTitle:
+          lessonFilter !== 'all' && lessonFilter.trim()
+            ? lessonFilter.trim()
+            : undefined,
+        status: statusFilter !== 'all' ? statusFilter : undefined,
+        difficulty: difficultyFilter !== 'all' ? difficultyFilter : undefined,
+        search: searchQuery.trim() ? searchQuery.trim() : undefined,
+        ...(groupFilter === 'all' ? { confirmAllGroups: true } : {}),
+      }
+
+      const res = await apiFetch(`${baseEndpoint}/delete-filtered/preview`, {
+        method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-        body: JSON.stringify({
-          deleteAll: true,
-          category: groupFilter !== 'all' ? groupFilter : undefined,
-          subject:
-            subjectFilter !== 'all'
-              ? qbSelectedSubjectObj?.name || subjectFilter
-              : undefined,
-          classId: standardFilter !== 'all' ? String(standardFilter) : undefined,
-          unitId: unitFilter !== 'all' ? String(unitFilter) : undefined,
-          lessonTitle:
-            lessonFilter !== 'all' && lessonFilter.trim()
-              ? lessonFilter.trim()
-              : undefined,
-          status: statusFilter !== 'all' ? statusFilter : undefined,
-          difficulty: difficultyFilter !== 'all' ? difficultyFilter : undefined,
-          search: searchQuery.trim() ? searchQuery.trim() : undefined,
-        }),
+        body: JSON.stringify(filterPayload),
       })
       const data = await res.json()
-      if (res.ok) {
-        showToast('success', data.message || `Deleted ${data.deletedCount || count} question(s)`)
+      if (!res.ok || data.status !== 'success') {
+        showToast('error', data.message || 'Unable to verify matching question count before deletion')
+        return
+      }
+      const backendCount = Number(data.matchingCount || 0)
+      if (backendCount === 0) {
+        showToast('error', `No ${data.groupLabel || 'matching'} questions found for the active filters`)
+        return
+      }
+
+      setDeleteFilteredPreview({
+        mode: data.mode === 'all_groups' ? 'all_groups' : 'single_group',
+        groupKey: String(data.groupKey || groupFilter),
+        groupLabel: String(data.groupLabel || groupFilter),
+        matchingCount: backendCount,
+        groupBreakdown: data.groupBreakdown || {},
+        activeFilters: data.activeFilters || {},
+        payload: filterPayload,
+        endpoint: baseEndpoint,
+      })
+    } catch {
+      showToast('error', 'Network error while verifying deletion count')
+    } finally {
+      setIsPreviewingFilteredDelete(false)
+    }
+  }
+
+  const executeConfirmedDeleteAllFiltered = async () => {
+    if (!token || !deleteFilteredPreview) return
+    if (deleteFilteredPreview.mode === 'all_groups' && !confirmAllGroupsChecked) {
+      showToast('error', 'Please confirm the explicit All TNPSC Groups checkbox before deleting.')
+      return
+    }
+    setIsBulkDeleting(true)
+    try {
+      const requestBody: Record<string, unknown> = {
+        ...deleteFilteredPreview.payload,
+        deleteAll: true,
+        ...(deleteFilteredPreview.mode === 'all_groups'
+          ? {
+              confirmAllGroups: true,
+              confirmationToken: 'DELETE_ALL_TNPSC_GROUPS',
+            }
+          : {}),
+      }
+      const res = await apiFetch(deleteFilteredPreview.endpoint, {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify(requestBody),
+      })
+      const data = await res.json()
+      if (res.ok && data.status === 'success') {
+        showToast(
+          'success',
+          data.message || `Deleted ${data.deletedCount ?? deleteFilteredPreview.matchingCount} question(s)`
+        )
+        setDeleteFilteredPreview(null)
+        setConfirmAllGroupsChecked(false)
         setSelectedQuestionIds(new Set())
         fetchQuestions()
       } else {
@@ -4079,7 +4190,7 @@ const Admin = () => {
   const totalPages = Math.max(1, Math.ceil(filteredTotal / pageSize))
 
   return (
-    <div className="admin-enterprise-page-layout">
+    <div className={`admin-enterprise-page-layout ${isAiAspirantOrbit && orbitFullScreen ? 'orbit-app-fullscreen' : ''}`}>
       {/* 1. Dark Navy Fixed Left Sidebar (Independently scrollable) */}
       <AdminSidebar
         adminUser={adminUser}
@@ -4309,7 +4420,7 @@ const Admin = () => {
         )}
 
         {/* 5. Header for Content Management & Integration Pages (Zero Horizontal Tabs) */}
-        {(isQuestions || isTextbooks || isNotes || isStudyMaterialsManagement || isMockTests || isMockTestGenerator || isPreviousYearPapers || isGdrive || isClaude || isAiAgentWorkflow || isAiAspirantOrbit) && (
+        {(isQuestions || isTextbooks || isNotes || isStudyMaterialsManagement || isMockTests || isMockTestGenerator || isPreviousYearPapers || isGdrive || isClaude || isAiAgentWorkflow) && (
           <div className="admin-header">
             <div className="admin-header-main">
               <div className="admin-badge-row">
@@ -5225,13 +5336,43 @@ const Admin = () => {
                 >
                   <span>🚀 Bulk Publish Selected ({selectedStagingIds.length})</span>
                 </button>
+                <button
+                  type="button"
+                  className="admin-btn"
+                  onClick={() => setIsAutoPublishAgentOpen(true)}
+                  style={{
+                    background: 'linear-gradient(135deg, rgba(99, 102, 241, 0.92), rgba(139, 92, 246, 0.92), rgba(6, 182, 212, 0.88))',
+                    color: '#fff',
+                    border: '1px solid rgba(165, 180, 252, 0.55)',
+                    boxShadow: '0 0 18px rgba(139, 92, 246, 0.38)',
+                    fontWeight: 700,
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '6px',
+                  }}
+                  title="Launch AI Auto Publish Agent for one-click syllabus-wise validation, deduplication, and publishing"
+                >
+                  <Bot size={15} />
+                  <span>AI AUTO PUBLISH AGENT</span>
+                </button>
                 <button className="admin-btn admin-btn-secondary" onClick={handleDeleteSelected} disabled={selectedQuestionIds.size === 0 || isBulkDeleting}>
                   <Trash2 size={14} />
                   <span>Delete Selected ({selectedQuestionIds.size})</span>
                 </button>
-                <button className="admin-btn" style={{ background: '#ef4444', color: '#fff' }} onClick={handleDeleteAllFiltered} disabled={filteredTotal === 0 || isBulkDeleting}>
+                <button
+                  className="admin-btn"
+                  style={{ background: '#ef4444', color: '#fff' }}
+                  onClick={handleDeleteAllFiltered}
+                  disabled={filteredTotal === 0 || isBulkDeleting || isPreviewingFilteredDelete}
+                >
                   <Trash2 size={14} />
-                  <span>{isBulkDeleting ? 'Deleting...' : `Delete All Filtered (${filteredTotal})`}</span>
+                  <span>
+                    {isPreviewingFilteredDelete
+                      ? 'Verifying Count...'
+                      : isBulkDeleting
+                        ? 'Deleting...'
+                        : `Delete All Filtered (${filteredTotal})`}
+                  </span>
                 </button>
               </div>
             </div>
@@ -7389,7 +7530,14 @@ const Admin = () => {
               </div>
             }
           >
-            <AiAspirantOrbit token={token} onNavigate={(path) => navigate(path)} />
+            <AiAspirantOrbit
+              token={token}
+              adminUser={adminUser}
+              isFullScreen={orbitFullScreen}
+              onToggleFullScreen={() => setOrbitFullScreen((prev) => !prev)}
+              onExitFullScreen={() => setOrbitFullScreen(false)}
+              onNavigate={(path) => navigate(path)}
+            />
           </Suspense>
         )}
 
@@ -7832,12 +7980,11 @@ const Admin = () => {
                         value={geminiInputModel}
                         onChange={(e) => setGeminiInputModel(e.target.value)}
                       >
-                        <option value="gemini-3.8-flash">gemini-3.8-flash (Recommended: Current Fast Stable)</option>
-                        <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite (Ultra-Fast, Low Latency)</option>
-                        <option value="gemini-2.5-flash">gemini-2.5-flash (Balanced Multimodal)</option>
-                        <option value="gemini-2.0-flash">gemini-2.0-flash (Next-Gen Flash)</option>
-                        <option value="gemini-1.5-flash">gemini-1.5-flash (Legacy)</option>
-                        <option value="gemini-1.5-pro">gemini-1.5-pro (High Reasoning & Deep Context)</option>
+                        <option value="gemini-3.5-flash">gemini-3.5-flash (Recommended: Current Fast Stable)</option>
+                        <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite (Ultra-Fast, Zero Thinking Overhead)</option>
+                        <option value="gemini-3.1-flash-lite">gemini-3.1-flash-lite (Compact Fast Fallback)</option>
+                        <option value="gemini-3.6-flash">gemini-3.6-flash (Next-Gen Flash)</option>
+                        <option value="gemini-3.8-flash">gemini-3.8-flash (High-Capacity Flash)</option>
                       </select>
                       <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginTop: '0.35rem', display: 'block' }}>
                         Google Gemini model used when Gemini AI is selected.
@@ -8977,6 +9124,27 @@ const Admin = () => {
 
       {/* Bulk Publish Confirmation Modal */}
       <AnimatePresence>
+        {isAutoPublishAgentOpen && token && (
+          <AiAutoPublishAgentModal
+            isOpen={isAutoPublishAgentOpen}
+            onClose={() => setIsAutoPublishAgentOpen(false)}
+            token={token}
+            initialTargetSystem={targetSystemFilter}
+            initialGroup={groupFilter}
+            initialSubject={subjectFilter}
+            initialStandard={standardFilter}
+            initialUnit={unitFilter}
+            initialLesson={lessonFilter}
+            initialDifficulty={difficultyFilter}
+            selectedQuestionIds={Array.from(selectedQuestionIds)}
+            visibleQuestionIds={questions.map((q) => q.id)}
+            onPublishComplete={() => {
+              fetchQuestions()
+              fetchAllMetrics()
+            }}
+          />
+        )}
+
         {isBulkPublishModalOpen && (
           <div className="admin-modal-backdrop">
             <motion.div
@@ -9034,6 +9202,158 @@ const Admin = () => {
                 >
                   {isBulkPublishing ? <RefreshCw size={16} className="spin-icon" /> : <CheckCircle size={16} />}
                   <span>{isBulkPublishing ? 'Publishing...' : 'Confirm & Publish'}</span>
+                </button>
+              </div>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
+
+      {/* Group-Wise Filtered Delete Confirmation Modal */}
+      <AnimatePresence>
+        {deleteFilteredPreview && (
+          <div className="admin-modal-backdrop">
+            <motion.div
+              className="admin-modal"
+              style={{ maxWidth: '540px' }}
+              initial={{ opacity: 0, scale: 0.95 }}
+              animate={{ opacity: 1, scale: 1 }}
+              exit={{ opacity: 0, scale: 0.95 }}
+            >
+              <div className="admin-modal-header">
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', color: '#ef4444' }}>
+                  <Trash2 size={20} />
+                  <h2 className="admin-modal-title">DELETE QUESTIONS</h2>
+                </div>
+                <button
+                  className="admin-modal-close"
+                  onClick={() => {
+                    if (!isBulkDeleting) {
+                      setDeleteFilteredPreview(null)
+                      setConfirmAllGroupsChecked(false)
+                    }
+                  }}
+                  disabled={isBulkDeleting}
+                >
+                  <X size={18} />
+                </button>
+              </div>
+
+              <div className="admin-modal-body" style={{ display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
+                <div
+                  style={{
+                    padding: '0.85rem 1rem',
+                    borderRadius: '10px',
+                    background: 'rgba(239, 68, 68, 0.08)',
+                    border: '1px solid rgba(239, 68, 68, 0.3)',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: '0.4rem',
+                  }}
+                >
+                  <div style={{ fontSize: '0.9rem', color: 'var(--text-primary)' }}>
+                    <strong>Selected Group:</strong> {deleteFilteredPreview.groupLabel}
+                  </div>
+                  <div style={{ fontSize: '0.9rem', color: 'var(--text-primary)' }}>
+                    <strong>Questions matching filters:</strong> {deleteFilteredPreview.matchingCount}
+                  </div>
+                  {Object.entries(deleteFilteredPreview.activeFilters)
+                    .filter(([k]) => k !== 'group')
+                    .map(([key, val]) => (
+                      <div key={key} style={{ fontSize: '0.82rem', color: 'var(--text-secondary)' }}>
+                        <strong style={{ textTransform: 'capitalize' }}>{key}:</strong> {val}
+                      </div>
+                    ))}
+                </div>
+
+                {deleteFilteredPreview.mode === 'single_group' ? (
+                  <>
+                    <p style={{ color: 'var(--text-secondary)', lineHeight: 1.6, margin: 0 }}>
+                      Are you sure you want to delete these{' '}
+                      <strong>{deleteFilteredPreview.matchingCount}</strong>{' '}
+                      <strong>{deleteFilteredPreview.groupLabel}</strong> question
+                      {deleteFilteredPreview.matchingCount === 1 ? '' : 's'}?
+                    </p>
+                    <p style={{ color: '#fbbf24', fontSize: '0.84rem', margin: 0 }}>
+                      Warning: Only questions belonging to <strong>{deleteFilteredPreview.groupLabel}</strong> will be
+                      deleted. Questions in all other TNPSC Groups will remain untouched.
+                    </p>
+                  </>
+                ) : (
+                  <>
+                    <p style={{ color: '#fca5a5', lineHeight: 1.6, margin: 0, fontWeight: 600 }}>
+                      Warning: This operation affects MULTIPLE TNPSC Groups ({deleteFilteredPreview.matchingCount} total
+                      matching questions):
+                    </p>
+                    <div
+                      style={{
+                        display: 'flex',
+                        gap: '0.75rem',
+                        flexWrap: 'wrap',
+                        fontSize: '0.84rem',
+                        color: 'var(--text-primary)',
+                      }}
+                    >
+                      <span>TNPSC Group 1: <strong>{deleteFilteredPreview.groupBreakdown.group1 || 0}</strong></span>
+                      <span>TNPSC Group 2A: <strong>{deleteFilteredPreview.groupBreakdown.group2a || 0}</strong></span>
+                      <span>TNPSC Group 4: <strong>{deleteFilteredPreview.groupBreakdown.group4 || 0}</strong></span>
+                      {(deleteFilteredPreview.groupBreakdown.other || 0) > 0 && (
+                        <span>Other: <strong>{deleteFilteredPreview.groupBreakdown.other}</strong></span>
+                      )}
+                    </div>
+                    <label
+                      style={{
+                        display: 'flex',
+                        alignItems: 'flex-start',
+                        gap: '0.5rem',
+                        fontSize: '0.84rem',
+                        color: 'var(--text-primary)',
+                        cursor: 'pointer',
+                        padding: '0.6rem 0.75rem',
+                        borderRadius: '8px',
+                        background: 'rgba(239, 68, 68, 0.12)',
+                        border: '1px solid rgba(239, 68, 68, 0.35)',
+                      }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={confirmAllGroupsChecked}
+                        onChange={(e) => setConfirmAllGroupsChecked(e.target.checked)}
+                        disabled={isBulkDeleting}
+                        style={{ marginTop: '0.2rem' }}
+                      />
+                      <span>
+                        I explicitly confirm that I want to permanently delete all{' '}
+                        <strong>{deleteFilteredPreview.matchingCount}</strong> matching questions across{' '}
+                        <strong>ALL TNPSC Groups</strong>.
+                      </span>
+                    </label>
+                  </>
+                )}
+              </div>
+
+              <div className="admin-modal-footer">
+                <button
+                  className="admin-btn admin-btn-secondary"
+                  onClick={() => {
+                    setDeleteFilteredPreview(null)
+                    setConfirmAllGroupsChecked(false)
+                  }}
+                  disabled={isBulkDeleting}
+                >
+                  Cancel
+                </button>
+                <button
+                  className="admin-btn"
+                  style={{ background: '#ef4444', color: '#fff' }}
+                  onClick={executeConfirmedDeleteAllFiltered}
+                  disabled={
+                    isBulkDeleting ||
+                    (deleteFilteredPreview.mode === 'all_groups' && !confirmAllGroupsChecked)
+                  }
+                >
+                  {isBulkDeleting ? <RefreshCw size={16} className="spin-icon" /> : <Trash2 size={16} />}
+                  <span>{isBulkDeleting ? 'Deleting...' : 'Confirm Delete'}</span>
                 </button>
               </div>
             </motion.div>

@@ -126,12 +126,24 @@ async function runTests() {
     console.log('PASS [4/8]: All 4 departments (Question Bank, Study Notes, Mock Tests, Previous Papers) executed real PostgreSQL tasks');
 
     // 5. Strict Publishing Guardrail (must reject empty/unapproved IDs)
+    const a5Orig = overviewRes.json.agents.find((a: any) => a.agentId === 'agent_a5_publishing');
+    const wasA5Paused = a5Orig?.status === 'PAUSED';
+    if (wasA5Paused) {
+      await httpJson(baseUrl, '/api/admin/orbit/agents/agent_a5_publishing/resume', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${adminToken}` },
+      });
+    }
     const pubRes = await httpJson(baseUrl, '/api/admin/orbit/tasks/dispatch', {
       method: 'POST',
       headers: { Authorization: `Bearer ${adminToken}` },
       body: { taskType: 'question_bank_publish', title: '[TEST] Unapproved Publish Guardrail', payload: { approvedQuestionIds: [] } },
     });
-    assert.equal(pubRes.status, 201);
+    assert.equal(
+      pubRes.status,
+      201,
+      `Expected 201 for question_bank_publish, got ${pubRes.status}: ${JSON.stringify(pubRes.json)}`
+    );
     const pubTaskId = pubRes.json?.task?.taskId as string;
     createdTaskIds.push(pubTaskId);
     let pubRow = { rows: [] as any[] };
@@ -142,6 +154,12 @@ async function runTests() {
     }
     assert.equal(pubRow.rows[0]?.status, 'FAILED');
     assert(String(pubRow.rows[0]?.error_message || '').toLowerCase().includes('approval'));
+    if (wasA5Paused) {
+      await httpJson(baseUrl, '/api/admin/orbit/agents/agent_a5_publishing/pause', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${adminToken}` },
+      });
+    }
     console.log('PASS [5/8]: Mandatory Admin approval guardrail blocked unapproved publish');
 
     // 6. Pause & Resume agent

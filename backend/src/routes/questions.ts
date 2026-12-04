@@ -15,6 +15,7 @@ import {
   generateTextbookGroundedExplanations,
   applyExplanationToDatabase,
 } from '../services/explanationGeneratorService';
+import { aiAutoPublishAgentService } from '../services/aiAutoPublishAgentService';
 import {
   MAX_TRANSLATION_IDS,
   normalizeQuestionIds,
@@ -27,6 +28,10 @@ import {
 } from '../services/mcqTranslationService';
 import { getCached, setCached, invalidateCachePrefix } from '../utils/cache';
 import { platformContentSyncMiddleware } from '../services/studentDashboardService';
+import {
+  previewSafeFilteredDelete,
+  executeSafeFilteredDelete,
+} from '../utils/questionFilteredDelete';
 import {
   createPasteImportSession,
   stageSessionQuestionsSequentially,
@@ -1184,19 +1189,7 @@ router.patch('/:id(\\d+)', requireAdminAuth, async (req: Request, res: Response)
 router.delete('/', requireAdminAuth, async (req: Request, res: Response) => {
   const client = await pool.connect();
   try {
-    const {
-      ids,
-      category,
-      subject,
-      classId,
-      unitId,
-      lessonTitle,
-      lesson,
-      status,
-      difficulty,
-      search,
-      deleteAll = false,
-    } = req.body || {};
+    const { ids, deleteAll = false } = req.body || {};
 
     if (Array.isArray(ids) && ids.length > 0) {
       const validIds = ids.filter((id: any) => !isNaN(Number(id))).map((id: any) => Number(id));
@@ -1213,81 +1206,58 @@ router.delete('/', requireAdminAuth, async (req: Request, res: Response) => {
     }
 
     if (deleteAll) {
-      const queryConditions: string[] = ["(target_system = 'main_practice' OR target_system IS NULL)"];
-      const values: any[] = [];
-      let paramIndex = 1;
-
-      if (category && typeof category === 'string' && category !== 'all') {
-        const cleanCat = category.trim().toLowerCase();
-        if (cleanCat === 'group2_2a' || cleanCat === 'group2' || cleanCat === 'group2a') {
-          queryConditions.push(`LOWER(category) IN ('group2', 'group2a', 'group2_2a')`);
-        } else if (cleanCat === 'group4_vao' || cleanCat === 'group4' || cleanCat === 'vao') {
-          queryConditions.push(`LOWER(category) IN ('group4', 'vao', 'group4_vao')`);
-        } else {
-          queryConditions.push(`LOWER(category) = $${paramIndex++}`);
-          values.push(cleanCat);
-        }
+      const outcome = await executeSafeFilteredDelete(client, 'main_practice', req.body || {});
+      if (!outcome.ok) {
+        return res.status(outcome.statusCode).json({
+          status: 'error',
+          message: outcome.message,
+        });
       }
-      paramIndex = applySubjectFilterCondition(subject, queryConditions, values, paramIndex);
-      if (classId && classId !== 'all' && !isNaN(Number(classId))) {
-        queryConditions.push(`class_id = $${paramIndex++}`);
-        values.push(Number(classId));
-      }
-      if (unitId && unitId !== 'all' && !isNaN(Number(unitId))) {
-        queryConditions.push(`unit_id = $${paramIndex++}`);
-        values.push(Number(unitId));
-      }
-      paramIndex = applyLessonFilterCondition(lessonTitle || lesson, queryConditions, values, paramIndex);
-
-      if (search && typeof search === 'string' && search.trim()) {
-        const trimmed = search.trim();
-        if (!isNaN(Number(trimmed))) {
-          queryConditions.push(
-            `(id = $${paramIndex} OR LOWER(question_text) LIKE $${paramIndex + 1} OR LOWER(lesson_title) LIKE $${paramIndex + 1})`
-          );
-          values.push(Number(trimmed));
-          values.push(`%${trimmed.toLowerCase()}%`);
-          paramIndex += 2;
-        } else {
-          queryConditions.push(
-            `(LOWER(question_text) LIKE $${paramIndex} OR LOWER(lesson_title) LIKE $${paramIndex} OR LOWER(subject) LIKE $${paramIndex} OR LOWER(topic) LIKE $${paramIndex})`
-          );
-          values.push(`%${trimmed.toLowerCase()}%`);
-          paramIndex++;
-        }
-      }
-      if (status && typeof status === 'string' && status !== 'all') {
-        queryConditions.push(`status = $${paramIndex++}`);
-        values.push(status);
-      }
-      if (difficulty && typeof difficulty === 'string' && difficulty !== 'all') {
-        queryConditions.push(`difficulty = $${paramIndex++}`);
-        values.push(difficulty);
-      }
-
-      const whereClause = queryConditions.length > 0 ? `WHERE ${queryConditions.join(' AND ')}` : '';
-      const countQuery = `SELECT COUNT(*) AS total FROM questions ${whereClause}`;
-      const countResult = await client.query(countQuery, values);
-      const totalToDelete = parseInt(countResult.rows[0].total, 10);
-
-      if (totalToDelete === 0) {
-        return res.status(200).json({ status: 'success', message: 'No questions found to delete', deletedCount: 0 });
-      }
-
-      const deleteQuery = `DELETE FROM questions ${whereClause} RETURNING id`;
-      const deleteResult = await client.query(deleteQuery, values);
       invalidateCachePrefix('metrics:questions:');
       return res.status(200).json({
         status: 'success',
-        message: `Deleted ${deleteResult.rowCount} question(s)`,
-        deletedCount: deleteResult.rowCount,
+        message: outcome.message,
+        deletedCount: outcome.deletedCount,
+        groupKey: outcome.groupKey,
+        groupLabel: outcome.groupLabel,
+        mode: outcome.mode,
       });
     }
 
-    return res.status(400).json({ status: 'error', message: 'Provide ids array or deleteAll with filters' });
+    return res.status(400).json({ status: 'error', message: 'Provide ids array or deleteAll with a valid TNPSC Group and filters' });
   } catch (error: any) {
     console.error('Error in bulk delete:', error);
     return res.status(500).json({ status: 'error', message: 'Failed to delete questions', error: error.message });
+  } finally {
+    client.release();
+  }
+});
+
+/**
+ * POST /api/questions/delete-filtered/preview (Protected Admin Endpoint)
+ * Returns the exact backend count and per-group breakdown for active filters before deletion.
+ */
+router.post('/delete-filtered/preview', requireAdminAuth, async (req: Request, res: Response) => {
+  const client = await pool.connect();
+  try {
+    const preview = await previewSafeFilteredDelete(client, 'main_practice', req.body || {});
+    if (!preview.ok) {
+      return res.status(preview.statusCode).json({
+        status: 'error',
+        message: preview.message,
+      });
+    }
+    return res.status(200).json({
+      status: 'success',
+      ...preview,
+    });
+  } catch (error: any) {
+    console.error('Error previewing filtered delete:', error);
+    return res.status(500).json({
+      status: 'error',
+      message: 'Failed to preview filtered deletion count',
+      error: error.message,
+    });
   } finally {
     client.release();
   }
@@ -2449,6 +2419,135 @@ router.patch('/paste-import/sessions/:sessionId/items/:sourceOrder', requireAdmi
     return res.status(200).json({ status: 'success', data: result });
   } catch (error: any) {
     return res.status(400).json({ status: 'error', message: error?.message || 'Failed to update question answer.' });
+  }
+});
+
+// ============================================================================
+// AI AUTO PUBLISH AGENT (Protected - Admin Only)
+// ============================================================================
+
+/**
+ * POST /api/questions/auto-publish/preview
+ * Runs Agents A1 -> A2 -> A3 -> A4 in dry-run mode to return exact matching,
+ * verified, already published, duplicate, invalid, and needs-review counts.
+ */
+router.post('/auto-publish/preview', requireAdminAuth, async (req: Request, res: Response) => {
+  try {
+    const b = req.body || {};
+    const preview = await aiAutoPublishAgentService.previewAutoPublish({
+      targetSystem: b.targetSystem === 'main_practice' ? 'main_practice' : 'study_materials',
+      tnpscGroup: String(b.tnpscGroup || ''),
+      subject: b.subject ? String(b.subject) : undefined,
+      standard: b.standard,
+      unitId: b.unitId,
+      lessonId: b.lessonId ? String(b.lessonId) : undefined,
+      lessonTitle: b.lessonTitle ? String(b.lessonTitle) : undefined,
+      language: b.language ? String(b.language) : 'all',
+      difficulty: b.difficulty ? String(b.difficulty) : 'all',
+      scope:
+        b.scope === 'selected_only' || b.scope === 'visible_only'
+          ? b.scope
+          : 'all_matching',
+      selectedIds: Array.isArray(b.selectedIds) ? b.selectedIds.map(Number) : undefined,
+      visibleIds: Array.isArray(b.visibleIds) ? b.visibleIds.map(Number) : undefined,
+    });
+    return res.status(200).json({ status: 'success', data: preview });
+  } catch (error: any) {
+    return res.status(400).json({
+      status: 'error',
+      message: error?.message || 'Failed to preview AI Auto Publish eligibility.',
+    });
+  }
+});
+
+/**
+ * POST /api/questions/auto-publish/execute
+ * Executes the full 5-Agent Auto Publish pipeline (A1 -> A2 -> A3 -> A4 -> A5)
+ * after Admin confirmation with strict syllabus enforcement and idempotency.
+ */
+router.post('/auto-publish/execute', requireAdminAuth, async (req: Request, res: Response) => {
+  try {
+    const b = req.body || {};
+    const adminUser = String((req as any).admin?.email || (req as any).admin?.username || (req as any).user?.email || 'admin');
+    const execution = await aiAutoPublishAgentService.executeAutoPublish(
+      {
+        targetSystem: b.targetSystem === 'main_practice' ? 'main_practice' : 'study_materials',
+        tnpscGroup: String(b.tnpscGroup || ''),
+        subject: b.subject ? String(b.subject) : undefined,
+        standard: b.standard,
+        unitId: b.unitId,
+        lessonId: b.lessonId ? String(b.lessonId) : undefined,
+        lessonTitle: b.lessonTitle ? String(b.lessonTitle) : undefined,
+        language: b.language ? String(b.language) : 'all',
+        difficulty: b.difficulty ? String(b.difficulty) : 'all',
+        scope:
+          b.scope === 'selected_only' || b.scope === 'visible_only'
+            ? b.scope
+            : 'all_matching',
+        selectedIds: Array.isArray(b.selectedIds) ? b.selectedIds.map(Number) : undefined,
+        visibleIds: Array.isArray(b.visibleIds) ? b.visibleIds.map(Number) : undefined,
+        idempotencyKey: b.idempotencyKey ? String(b.idempotencyKey).slice(0, 120) : undefined,
+      },
+      adminUser
+    );
+    return res.status(200).json({ status: 'success', data: execution });
+  } catch (error: any) {
+    return res.status(400).json({
+      status: 'error',
+      message: error?.message || 'AI Auto Publish execution failed.',
+    });
+  }
+});
+
+/**
+ * GET /api/questions/auto-publish/history
+ * Returns recent AI Auto Publish execution history & audit records.
+ */
+router.get('/auto-publish/history', requireAdminAuth, async (req: Request, res: Response) => {
+  try {
+    const limit = Number(req.query.limit || 20);
+    const history = await aiAutoPublishAgentService.listHistory(limit);
+    return res.status(200).json({ status: 'success', data: history });
+  } catch (error: any) {
+    return res.status(500).json({
+      status: 'error',
+      message: error?.message || 'Failed to load AI Auto Publish history.',
+    });
+  }
+});
+
+/**
+ * GET /api/questions/auto-publish/:executionId/published
+ * Returns the exact published questions for an AI Auto Publish execution.
+ */
+router.get('/auto-publish/:executionId/published', requireAdminAuth, async (req: Request, res: Response) => {
+  try {
+    const executionId = String(req.params.executionId || '').trim();
+    const questions = await aiAutoPublishAgentService.getPublishedQuestionsForExecution(executionId);
+    return res.status(200).json({ status: 'success', data: questions });
+  } catch (error: any) {
+    return res.status(400).json({
+      status: 'error',
+      message: error?.message || 'Failed to load published questions.',
+    });
+  }
+});
+
+/**
+ * POST /api/questions/auto-publish/:executionId/retry-failed
+ * Retries ONLY failed questions for an execution (never duplicates already published rows).
+ */
+router.post('/auto-publish/:executionId/retry-failed', requireAdminAuth, async (req: Request, res: Response) => {
+  try {
+    const executionId = String(req.params.executionId || '').trim();
+    const adminUser = String((req as any).admin?.email || (req as any).admin?.username || (req as any).user?.email || 'admin');
+    const updated = await aiAutoPublishAgentService.retryFailedQuestions(executionId, adminUser);
+    return res.status(200).json({ status: 'success', data: updated });
+  } catch (error: any) {
+    return res.status(400).json({
+      status: 'error',
+      message: error?.message || 'Failed to retry failed auto-publish questions.',
+    });
   }
 });
 

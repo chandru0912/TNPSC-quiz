@@ -13,8 +13,104 @@ import {
   WorkflowEventRecord,
   WorkflowStartConfig,
 } from '../services/aiWorkflowOrchestratorService';
+import {
+  fullSyllabusAutomationService,
+  ALLOWED_QUESTIONS_PER_LESSON,
+  AUTOMATION_BATCH_SIZE,
+} from '../services/fullSyllabusAutomationService';
+import { geminiQueueService } from '../services/ai/providers/gemini/geminiQueueService';
+import { getGeminiModel, getGeminiApiKey } from '../services/ai/providers/gemini/gemini.config';
+import { checkGoogleDrivePreflightHealth } from '../services/aiWorkflowTextbookResolver';
 
 const router = Router();
+
+/**
+ * GET /api/admin/ai-workflow/stream
+ * Persistent Admin-Only Live SSE Stream (connects immediately when Admin opens Live Workflow,
+ * even before any job is started). Streams live events for BOTH Single Lesson workflows
+ * and Sequential Full Syllabus Automation jobs, with periodic heartbeat events.
+ */
+router.get('/stream', requireAdminAuth, async (req: Request, res: Response) => {
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders?.();
+
+  // Immediately confirm live SSE connection
+  res.write(`event: connected\n`);
+  res.write(`data: ${JSON.stringify({ status: 'connected', ts: new Date().toISOString() })}\n\n`);
+
+  // Send current persisted snapshots so dashboard synchronizes on connect / reconnect
+  try {
+    const [activeWorkflow, activeFullSyllabusJob] = await Promise.all([
+      aiWorkflowOrchestratorService.getLatestWorkflow().catch(() => null),
+      fullSyllabusAutomationService.getLatestJob().catch(() => null),
+    ]);
+    if (!res.writableEnded) {
+      res.write(`event: snapshot\n`);
+      res.write(`data: ${JSON.stringify({ workflow: activeWorkflow, fullSyllabusJob: activeFullSyllabusJob })}\n\n`);
+    }
+  } catch (err) {
+    console.warn('[AI Workflow Global SSE Snapshot Warning]:', err);
+  }
+
+  const unsubWorkflow = aiWorkflowOrchestratorService.subscribeAll((evt: WorkflowEventRecord) => {
+    if (res.writableEnded) return;
+    res.write(`id: ${evt.eventId}\n`);
+    res.write(`event: ${evt.eventType}\n`);
+    res.write(`data: ${JSON.stringify(evt)}\n\n`);
+  });
+
+  const unsubFull = fullSyllabusAutomationService.subscribeAll((evt: Record<string, unknown>) => {
+    if (res.writableEnded) return;
+    res.write(`event: full_syllabus_update\n`);
+    res.write(`data: ${JSON.stringify(evt)}\n\n`);
+  });
+
+  const heartbeat = setInterval(() => {
+    if (!res.writableEnded) {
+      res.write(`event: heartbeat\n`);
+      res.write(`data: ${JSON.stringify({ ts: new Date().toISOString() })}\n\n`);
+    }
+  }, 15000);
+
+  req.on('close', () => {
+    clearInterval(heartbeat);
+    unsubWorkflow();
+    unsubFull();
+    if (!res.writableEnded) {
+      res.end();
+    }
+  });
+});
+
+/**
+ * GET /api/admin/ai-workflow/health
+ * Live Gemini Queue/Model Telemetry + Google Drive OAuth Preflight Health for the Admin Dashboard.
+ */
+router.get('/health', requireAdminAuth, async (_req: Request, res: Response) => {
+  try {
+    const [driveHealth] = await Promise.all([checkGoogleDrivePreflightHealth()]);
+    const geminiTelemetry = geminiQueueService.getTelemetry();
+    return res.status(200).json({
+      status: 'success',
+      gemini: {
+        configured: getGeminiApiKey().length > 5,
+        primaryModel: getGeminiModel(),
+        ...geminiTelemetry,
+      },
+      googleDrive: driveHealth,
+      checkedAt: new Date().toISOString(),
+    });
+  } catch (err: any) {
+    console.error('[AI Workflow /health Error]:', err);
+    return res.status(500).json({
+      status: 'error',
+      message: err?.message || 'Failed to check pipeline health.',
+    });
+  }
+});
 
 /**
  * GET /api/admin/ai-workflow/active
@@ -56,10 +152,10 @@ router.post('/start', requireAdminAuth, async (req: AuthenticatedRequest, res: R
   try {
     const body = req.body || {};
     const rawCount = body.questionCount === undefined ? 50 : Number(body.questionCount);
-    if (!Number.isFinite(rawCount) || !Number.isInteger(rawCount) || rawCount < 1 || rawCount > 100) {
+    if (!Number.isFinite(rawCount) || !Number.isInteger(rawCount) || rawCount < 1 || rawCount > 200) {
       return res.status(400).json({
         status: 'error',
-        message: 'questionCount must be an integer between 1 and 100. Maximum allowed is 100 MCQs per task.',
+        message: 'questionCount must be an integer between 1 and 200. Maximum allowed is 200 MCQs per task.',
       });
     }
 
@@ -112,6 +208,372 @@ router.post('/start', requireAdminAuth, async (req: AuthenticatedRequest, res: R
       status: 'error',
       message: err?.message || 'Failed to start AI workflow.',
     });
+  }
+});
+
+// ============================================================================
+// SEQUENTIAL FULL SYLLABUS AUTOMATION ROUTES (ADMIN-ONLY)
+// Must be declared BEFORE `/:workflowId` wildcard routes!
+// ============================================================================
+
+/**
+ * GET /api/admin/ai-workflow/full-syllabus/jobs
+ * Lists recent Full Syllabus Automation jobs and returns the latest job snapshot.
+ */
+router.get('/full-syllabus/jobs', requireAdminAuth, async (_req: Request, res: Response) => {
+  try {
+    const [activeJob, jobs] = await Promise.all([
+      fullSyllabusAutomationService.getLatestJob(),
+      fullSyllabusAutomationService.listJobs(20),
+    ]);
+    return res.status(200).json({
+      status: 'success',
+      activeJob,
+      jobs,
+    });
+  } catch (err: any) {
+    console.error('[Full Syllabus /jobs Error]:', err);
+    return res.status(500).json({ status: 'error', message: err?.message || 'Failed to load automation jobs.' });
+  }
+});
+
+/**
+ * GET /api/admin/ai-workflow/full-syllabus/preview
+ * Returns real mapped syllabus counts for a TNPSC Group + Subject (+ optional Standard 6..12).
+ */
+router.get('/full-syllabus/preview', requireAdminAuth, async (req: Request, res: Response) => {
+  try {
+    const tnpscGroup = String(req.query.group || req.query.tnpscGroup || 'group1').trim();
+    const subjectSlug = String(req.query.subject || req.query.subjectSlug || 'general-studies').trim();
+    const rawStd = req.query.standard ?? req.query.standardNumber;
+    let selectedStandard: number | undefined;
+    if (rawStd !== undefined && String(rawStd).trim() !== '' && String(rawStd).trim().toLowerCase() !== 'all') {
+      const parsedStd = Number(rawStd);
+      if (!Number.isInteger(parsedStd) || parsedStd < 6 || parsedStd > 12) {
+        return res.status(400).json({
+          status: 'error',
+          message: 'standard must be an integer between 6 and 12.',
+        });
+      }
+      selectedStandard = parsedStd;
+    }
+
+    const rawQ = req.query.questionsPerLesson;
+    const questionsPerLesson =
+      rawQ !== undefined && ALLOWED_QUESTIONS_PER_LESSON.includes(Number(rawQ) as 50 | 100 | 200)
+        ? Number(rawQ)
+        : 50;
+
+    const lessons = await fullSyllabusAutomationService.resolveSyllabusLessonsFromDb(
+      tnpscGroup,
+      subjectSlug,
+      selectedStandard
+    );
+    const stdSet = new Set<number>();
+    const unitSet = new Set<string>();
+    for (const l of lessons) {
+      stdSet.add(l.standardNumber);
+      unitSet.add(`${l.standardNumber}::${l.unitNumber}`);
+    }
+    const batchesPerLesson = Math.max(1, Math.ceil(questionsPerLesson / AUTOMATION_BATCH_SIZE));
+    return res.status(200).json({
+      status: 'success',
+      tnpscGroup,
+      subjectSlug,
+      selectedStandard: selectedStandard ?? null,
+      totalStandards: stdSet.size,
+      standards: Array.from(stdSet).sort((a, b) => a - b),
+      totalUnits: unitSet.size,
+      totalLessons: lessons.length,
+      questionsPerLesson,
+      batchesPerLesson,
+      totalQuestionsTargeted: lessons.length * questionsPerLesson,
+    });
+  } catch (err: any) {
+    console.error('[Full Syllabus /preview Error]:', err);
+    return res.status(500).json({ status: 'error', message: err?.message || 'Failed to preview syllabus scope.' });
+  }
+});
+
+/**
+ * POST /api/admin/ai-workflow/full-syllabus/start
+ * Starts Standard-wise Sequential Full Syllabus Automation with:
+ * 1. TNPSC Examination Group (`tnpscGroup`)
+ * 2. Subject Selection (`subjectSlug`)
+ * 3. Standard Selection (`standardNumber`: 6..12)
+ * 4. Questions Count Per Lesson (`questionsPerLesson`: 50 | 100 | 200)
+ */
+router.post('/full-syllabus/start', requireAdminAuth, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const body = req.body || {};
+    const tnpscGroup = String(body.tnpscGroup || body.group || body.examGroupId || '').trim();
+    const subjectSlug = String(body.subjectSlug || body.subjectId || body.subject || '').trim();
+    const subjectName = body.subjectName ? String(body.subjectName).trim() : undefined;
+
+    if (!tnpscGroup || !subjectSlug) {
+      return res.status(400).json({
+        status: 'error',
+        message: 'TNPSC Examination Group (tnpscGroup) and Subject (subjectSlug) are required.',
+      });
+    }
+
+    const rawStd = body.standardNumber ?? body.standard;
+    let standardNumber: number | null = null;
+    if (rawStd !== undefined && rawStd !== null && String(rawStd).trim() !== '') {
+      const parsedStd = Number(rawStd);
+      if (!Number.isInteger(parsedStd) || parsedStd < 6 || parsedStd > 12) {
+        return res.status(400).json({
+          status: 'error',
+          message: 'Standard selection must be between 6th Standard and 12th Standard (6–12).',
+        });
+      }
+      standardNumber = parsedStd;
+    }
+
+    const rawQ = body.questionsPerLesson ?? body.questionCount;
+    let questionsPerLesson: number | undefined;
+    if (rawQ !== undefined && rawQ !== null && String(rawQ).trim() !== '') {
+      const parsedQ = Number(rawQ);
+      if (!ALLOWED_QUESTIONS_PER_LESSON.includes(parsedQ as 50 | 100 | 200)) {
+        return res.status(400).json({
+          status: 'error',
+          message: 'Questions Count Per Lesson must be 50, 100, or 200.',
+        });
+      }
+      questionsPerLesson = parsedQ;
+    }
+
+    const adminName = req.adminUser?.name || req.adminUser?.username || 'admin';
+    const job = await fullSyllabusAutomationService.startAutomationJob(
+      {
+        tnpscGroup,
+        subjectSlug,
+        subjectName,
+        standardNumber,
+        questionsPerLesson,
+        strictStandardMode: standardNumber != null,
+        language: body.language === 'tamil' ? 'tamil' : body.language === 'english' ? 'english' : undefined,
+        difficulty: body.difficulty || undefined,
+        provider: body.provider || undefined,
+      },
+      adminName
+    );
+    return res.status(201).json({ status: 'success', job });
+  } catch (err: any) {
+    console.error('[Full Syllabus /start Error]:', err);
+    return res.status(400).json({ status: 'error', message: err?.message || 'Failed to start Full Syllabus Automation.' });
+  }
+});
+
+/**
+ * GET /api/admin/ai-workflow/full-syllabus/jobs/:jobId
+ */
+router.get('/full-syllabus/jobs/:jobId', requireAdminAuth, async (req: Request, res: Response) => {
+  try {
+    const job = await fullSyllabusAutomationService.getJobSnapshot(req.params.jobId);
+    if (!job) {
+      return res.status(404).json({ status: 'error', message: 'Automation job not found.' });
+    }
+    return res.status(200).json({ status: 'success', job });
+  } catch (err: any) {
+    return res.status(500).json({ status: 'error', message: err?.message || 'Failed to load automation job.' });
+  }
+});
+
+/**
+ * GET /api/admin/ai-workflow/full-syllabus/jobs/:jobId/stream
+ * Real-time SSE stream for Full Syllabus Automation job progress.
+ */
+router.get('/full-syllabus/jobs/:jobId/stream', requireAdminAuth, async (req: Request, res: Response) => {
+  const { jobId } = req.params;
+  const job = await fullSyllabusAutomationService.getJobSnapshot(jobId);
+  if (!job) {
+    return res.status(404).json({ status: 'error', message: 'Automation job not found.' });
+  }
+
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders?.();
+
+  res.write(`event: snapshot\n`);
+  res.write(`data: ${JSON.stringify({ job })}\n\n`);
+
+  const unsub = fullSyllabusAutomationService.subscribe(jobId, (evt) => {
+    if (res.writableEnded) return;
+    res.write(`event: ${String(evt.eventType || 'update')}\n`);
+    res.write(`data: ${JSON.stringify(evt)}\n\n`);
+  });
+
+  const heartbeat = setInterval(() => {
+    if (!res.writableEnded) {
+      res.write(`event: heartbeat\n`);
+      res.write(`data: ${JSON.stringify({ ts: new Date().toISOString() })}\n\n`);
+    }
+  }, 15000);
+
+  req.on('close', () => {
+    clearInterval(heartbeat);
+    unsub();
+    if (!res.writableEnded) res.end();
+  });
+});
+
+/**
+ * POST /api/admin/ai-workflow/full-syllabus/jobs/:jobId/pause
+ */
+router.post('/full-syllabus/jobs/:jobId/pause', requireAdminAuth, async (req: Request, res: Response) => {
+  try {
+    const job = await fullSyllabusAutomationService.pauseJob(req.params.jobId);
+    return res.status(200).json({ status: 'success', job });
+  } catch (err: any) {
+    return res.status(400).json({ status: 'error', message: err?.message || 'Failed to pause automation job.' });
+  }
+});
+
+/**
+ * POST /api/admin/ai-workflow/full-syllabus/jobs/:jobId/resume
+ */
+router.post('/full-syllabus/jobs/:jobId/resume', requireAdminAuth, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const adminName = req.adminUser?.name || req.adminUser?.username || 'admin';
+    const job = await fullSyllabusAutomationService.resumeJob(req.params.jobId, adminName);
+    return res.status(200).json({ status: 'success', job });
+  } catch (err: any) {
+    return res.status(400).json({ status: 'error', message: err?.message || 'Failed to resume automation job.' });
+  }
+});
+
+/**
+ * POST /api/admin/ai-workflow/full-syllabus/jobs/:jobId/stop
+ */
+router.post('/full-syllabus/jobs/:jobId/stop', requireAdminAuth, async (req: Request, res: Response) => {
+  try {
+    const job = await fullSyllabusAutomationService.stopJob(req.params.jobId);
+    return res.status(200).json({ status: 'success', job });
+  } catch (err: any) {
+    return res.status(400).json({ status: 'error', message: err?.message || 'Failed to stop automation job.' });
+  }
+});
+
+/**
+ * POST /api/admin/ai-workflow/full-syllabus/jobs/:jobId/retry
+ * Retries a specific failed lesson (`{ taskId }`) or all failed lessons in the job.
+ */
+router.post('/full-syllabus/jobs/:jobId/retry', requireAdminAuth, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const adminName = req.adminUser?.name || req.adminUser?.username || 'admin';
+    const taskId = req.body?.taskId ? String(req.body.taskId) : undefined;
+    const job = await fullSyllabusAutomationService.retryFailedLesson(req.params.jobId, taskId, adminName);
+    return res.status(200).json({ status: 'success', job });
+  } catch (err: any) {
+    return res.status(400).json({ status: 'error', message: err?.message || 'Failed to retry failed lesson.' });
+  }
+});
+
+/**
+ * POST /api/admin/ai-workflow/full-syllabus/jobs/:jobId/retry-batch
+ * Retries ONLY a specific failed batch (or failed batches in a lesson) without touching completed batches.
+ */
+router.post('/full-syllabus/jobs/:jobId/retry-batch', requireAdminAuth, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const adminName = req.adminUser?.name || req.adminUser?.username || 'admin';
+    const taskId = req.body?.taskId ? String(req.body.taskId).trim() : '';
+    const batchNumber =
+      req.body?.batchNumber !== undefined && req.body?.batchNumber !== null
+        ? Number(req.body.batchNumber)
+        : undefined;
+    if (!taskId) {
+      return res.status(400).json({ status: 'error', message: 'taskId is required to retry a failed batch.' });
+    }
+    const job = await fullSyllabusAutomationService.retryFailedBatch(
+      req.params.jobId,
+      taskId,
+      batchNumber,
+      adminName
+    );
+    return res.status(200).json({ status: 'success', job });
+  } catch (err: any) {
+    return res.status(400).json({ status: 'error', message: err?.message || 'Failed to retry failed batch.' });
+  }
+});
+
+/**
+ * POST /api/admin/ai-workflow/full-syllabus/jobs/:jobId/resume-lesson
+ * Resumes an interrupted, failed, or partially completed lesson from its last checkpoint
+ * without touching completed batches.
+ */
+router.post('/full-syllabus/jobs/:jobId/resume-lesson', requireAdminAuth, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const adminName = req.adminUser?.name || req.adminUser?.username || 'admin';
+    const taskId = req.body?.taskId ? String(req.body.taskId).trim() : '';
+    if (!taskId) {
+      return res.status(400).json({ status: 'error', message: 'taskId is required to resume a lesson.' });
+    }
+    const job = await fullSyllabusAutomationService.resumeLessonTask(
+      req.params.jobId,
+      taskId,
+      adminName
+    );
+    return res.status(200).json({ status: 'success', job });
+  } catch (err: any) {
+    return res.status(400).json({ status: 'error', message: err?.message || 'Failed to resume lesson.' });
+  }
+});
+
+/**
+ * POST /api/admin/ai-workflow/full-syllabus/jobs/:jobId/resume-all-pending
+ * Resumes all pending, failed, and partially completed lessons in the job without touching completed batches.
+ */
+router.post('/full-syllabus/jobs/:jobId/resume-all-pending', requireAdminAuth, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const adminName = req.adminUser?.name || req.adminUser?.username || 'admin';
+    const job = await fullSyllabusAutomationService.retryFailedLesson(
+      req.params.jobId,
+      undefined,
+      adminName
+    );
+    return res.status(200).json({ status: 'success', job });
+  } catch (err: any) {
+    // If no failed/partial lessons exist, simply resume pending lessons
+    try {
+      const adminName = req.adminUser?.name || req.adminUser?.username || 'admin';
+      const job = await fullSyllabusAutomationService.resumeJob(req.params.jobId, adminName);
+      return res.status(200).json({ status: 'success', job });
+    } catch (resumeErr: any) {
+      return res.status(400).json({
+        status: 'error',
+        message: resumeErr?.message || err?.message || 'Failed to resume pending lessons.',
+      });
+    }
+  }
+});
+
+/**
+ * POST /api/admin/ai-workflow/full-syllabus/jobs/:jobId/sync
+ * Syncs live PostgreSQL counts and task statuses for the job.
+ */
+router.post('/full-syllabus/jobs/:jobId/sync', requireAdminAuth, async (req: Request, res: Response) => {
+  try {
+    const job = await fullSyllabusAutomationService.syncDatabaseCounts(req.params.jobId);
+    return res.status(200).json({ status: 'success', job });
+  } catch (err: any) {
+    return res.status(400).json({ status: 'error', message: err?.message || 'Failed to sync database counts.' });
+  }
+});
+
+/**
+ * GET /api/admin/ai-workflow/approval/pending
+ * Lists workflow batches awaiting Admin approval or needing publishing retry (Admin-only).
+ */
+router.get('/approval/pending', requireAdminAuth, async (req: Request, res: Response) => {
+  try {
+    const limit = Number(req.query.limit || 20);
+    const batches = await aiWorkflowOrchestratorService.getPendingApprovalBatches(limit);
+    return res.status(200).json({ status: 'success', batches });
+  } catch (err: any) {
+    return res.status(500).json({ status: 'error', message: err?.message || 'Failed to load pending approval batches.' });
   }
 });
 
@@ -188,7 +650,8 @@ router.get('/:workflowId/stream', requireAdminAuth, async (req: Request, res: Re
   // Keep-alive heartbeat every 15s
   const heartbeat = setInterval(() => {
     if (!res.writableEnded) {
-      res.write(`: heartbeat ${Date.now()}\n\n`);
+      res.write(`event: heartbeat\n`);
+      res.write(`data: ${JSON.stringify({ ts: new Date().toISOString() })}\n\n`);
     }
   }, 15000);
 
@@ -250,16 +713,74 @@ router.post('/:workflowId/retry', requireAdminAuth, async (req: Request, res: Re
 });
 
 /**
+ * GET /api/admin/ai-workflow/:workflowId/batch-questions
+ * Retrieves all verified/staged questions for a batch with answers, explanations, and eligibility status.
+ */
+router.get('/:workflowId/batch-questions', requireAdminAuth, async (req: Request, res: Response) => {
+  try {
+    const data = await aiWorkflowOrchestratorService.getBatchQuestionsForReview(req.params.workflowId);
+    return res.status(200).json({ status: 'success', ...data });
+  } catch (err: any) {
+    const code = /not found/i.test(String(err?.message || '')) ? 404 : 400;
+    return res.status(code).json({ status: 'error', message: err?.message || 'Failed to load batch questions.' });
+  }
+});
+
+/**
+ * GET /api/admin/ai-workflow/:workflowId/publishing-logs
+ * Returns Stage 12–14 approval summary, publishing execution status, and detailed logs.
+ */
+router.get('/:workflowId/publishing-logs', requireAdminAuth, async (req: Request, res: Response) => {
+  try {
+    const data = await aiWorkflowOrchestratorService.getPublishingStatusAndLogs(req.params.workflowId);
+    return res.status(200).json({ ...data, workflowStatus: data.status, status: 'success' });
+  } catch (err: any) {
+    const code = /not found/i.test(String(err?.message || '')) ? 404 : 400;
+    return res.status(code).json({ status: 'error', message: err?.message || 'Failed to load publishing logs.' });
+  }
+});
+
+/**
  * POST /api/admin/ai-workflow/:workflowId/approve
- * Mandatory Admin Approval endpoint — triggers Publishing Agent -> Live Website.
+ * One-Click Admin Approval endpoint — validates & bulk-approves all eligible verified questions in the batch,
+ * then automatically triggers Stage 13 Publishing Agent -> Stage 14 Live Website.
  */
 router.post('/:workflowId/approve', requireAdminAuth, async (req: AuthenticatedRequest, res: Response) => {
   try {
     const adminName = req.adminUser?.name || req.adminUser?.username || 'admin';
-    const workflow = await aiWorkflowOrchestratorService.approveAndPublish(req.params.workflowId, adminName);
-    return res.status(200).json({ status: 'success', workflow });
+    const autoPublish = req.body?.autoPublish !== false;
+    const workflow = await aiWorkflowOrchestratorService.approveAndPublish(req.params.workflowId, adminName, {
+      autoPublish,
+    });
+    return res.status(200).json({
+      status: 'success',
+      workflow,
+      approvalSummary: workflow.approvalSummary,
+    });
   } catch (err: any) {
     return res.status(400).json({ status: 'error', message: err?.message || 'Failed to approve and publish workflow.' });
+  }
+});
+
+/**
+ * POST /api/admin/ai-workflow/:workflowId/publish
+ * Idempotent Stage 13 Publishing Agent trigger / retry for approved questions in a batch.
+ * Preserves already-published questions and never creates duplicates.
+ */
+router.post('/:workflowId/publish', requireAdminAuth, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const adminName = req.adminUser?.name || req.adminUser?.username || 'admin';
+    const workflow = await aiWorkflowOrchestratorService.approveAndPublish(req.params.workflowId, adminName, {
+      autoPublish: true,
+      retryPublishOnly: true,
+    });
+    return res.status(200).json({
+      status: 'success',
+      workflow,
+      approvalSummary: workflow.approvalSummary,
+    });
+  } catch (err: any) {
+    return res.status(400).json({ status: 'error', message: err?.message || 'Failed to publish approved questions.' });
   }
 });
 

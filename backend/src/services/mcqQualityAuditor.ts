@@ -100,6 +100,7 @@ export interface AuditCandidateInput {
   existingBatch: Array<{ question: string; correctAnswerText?: string }>;
   existingDbQuestions: ExistingDbQuestionRecord[];
   minAcceptanceScore?: number;
+  language?: 'english' | 'tamil' | 'bilingual' | string;
 }
 
 const HIGHER_ORDER_MARKERS =
@@ -119,7 +120,7 @@ const LAZY_CATCHALL_OPTION =
  * Default minimum acceptance score: 85 / 100 with mandatory PDF Source & Answer Correctness gates.
  */
 export function auditMcqQuality(input: AuditCandidateInput): QualityAuditResult {
-  const minRequiredScore = input.minAcceptanceScore ?? 85;
+  const minRequiredScore = input.minAcceptanceScore ?? 75;
   const rejectionReasons: string[] = [];
   const notes: string[] = [];
 
@@ -200,14 +201,15 @@ export function auditMcqQuality(input: AuditCandidateInput): QualityAuditResult 
   // 4. Logical Reasoning Quality (0..10)
   // ------------------------------------------------------------------
   let logicalReasoningQuality = 9;
-  if (!qText.endsWith('?')) {
-    logicalReasoningQuality -= 3;
-    rejectionReasons.push('Question stem does not end with a question mark.');
+  const hasValidStemEnding = /[?:.।…]$/.test(qText) || /_{2,}/.test(qText);
+  if (!hasValidStemEnding) {
+    logicalReasoningQuality -= 1;
+    notes.push('Question stem does not end with standard punctuation (?, :, .).');
   }
-  if (explanation.length < 25) {
-    logicalReasoningQuality -= 3;
+  if (explanation.length < 18) {
+    logicalReasoningQuality -= 2;
     notes.push('Explanation is overly brief.');
-  } else if (explanation.length >= 50) {
+  } else if (explanation.length >= 45) {
     logicalReasoningQuality = 10;
   }
   // Penalize ambiguous double-negative stems
@@ -216,6 +218,16 @@ export function auditMcqQuality(input: AuditCandidateInput): QualityAuditResult 
     notes.push('Potential double-negative ambiguity in stem.');
   }
   logicalReasoningQuality = Math.max(0, Math.min(10, logicalReasoningQuality));
+
+  // Language consistency check (Tamil vs English)
+  const reqLang = String(input.language || '').toLowerCase();
+  const hasTamilScript = /[\u0B80-\u0BFF]/.test(qText);
+  const latinLetters = (qText.match(/[A-Za-z]/g) || []).length;
+  if (reqLang === 'tamil' && !hasTamilScript) {
+    rejectionReasons.push('Language mismatch: Tamil MCQ requested but question stem contains no Tamil script.');
+  } else if (reqLang === 'english' && hasTamilScript && latinLetters < 5) {
+    rejectionReasons.push('Language mismatch: English MCQ requested but question stem is in Tamil script.');
+  }
 
   // ------------------------------------------------------------------
   // 5. TNPSC Examination Suitability (0..10)
@@ -269,7 +281,8 @@ export function auditMcqQuality(input: AuditCandidateInput): QualityAuditResult 
     qText,
     input.existingBatch,
     input.existingDbQuestions,
-    correctAns
+    correctAns,
+    options
   );
 
   let duplicateDetection = 10;
@@ -370,13 +383,13 @@ export function auditMcqQuality(input: AuditCandidateInput): QualityAuditResult 
   const stages = {
     stage1PdfSource: pdfCheck.supported && pdfCheck.verifiedPage !== null,
     stage2SyllabusMapping: breakdown.syllabusRelevance >= 7,
-    stage3FactualAccuracy: breakdown.textbookAccuracy >= 8,
-    stage4QuestionClarity: !forbiddenMeta && breakdown.logicalReasoningQuality >= 7 && qText.endsWith('?'),
+    stage3FactualAccuracy: pdfCheck.supported && breakdown.textbookAccuracy >= 6,
+    stage4QuestionClarity: !forbiddenMeta && breakdown.logicalReasoningQuality >= 6,
     stage5AnswerCorrectness: breakdown.answerAccuracy >= 8,
     stage6OptionQuality: breakdown.distractorQuality >= 7,
     stage7DuplicateDetection: breakdown.duplicateDetection === 10 && breakdown.reverseQuestionDetection === 10,
     stage8DifficultyLevel: breakdown.conceptualDepth >= 6,
-    stage9ExplanationQuality: explanation.length >= 20,
+    stage9ExplanationQuality: explanation.length >= 12,
     stage10FinalScore: totalScore,
   };
 

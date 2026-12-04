@@ -64,6 +64,7 @@ export interface AICompletionOptions {
   responseSchema?: any;
   timeoutMs?: number;
   retryCount?: number;
+  signal?: AbortSignal;
 }
 
 export interface IAIProvider {

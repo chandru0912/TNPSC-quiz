@@ -19,6 +19,7 @@ import {
 } from './utils/appVersion'
 import RequireStudentAuthRoute from './components/RequireStudentAuthRoute'
 import RequireAdminAuthRoute from './components/RequireAdminAuthRoute'
+import { AiOfficeBackdrop } from './components/AiOfficeBackdrop'
 import { startVisitorTracking, trackPageView } from './utils/visitorTracker'
 import './App.css'
 
@@ -221,14 +222,8 @@ function AppShell() {
         </defs>
       </svg>
 
-      {/* Ambient Glassmorphic Background Orbs & Mesh */}
-      <div className="ambient-glass-backdrop" aria-hidden="true">
-        <div className="ambient-orb orb-warm-lamp" />
-        <div className="ambient-orb orb-gold" />
-        <div className="ambient-orb orb-indigo" />
-        <div className="ambient-orb orb-cyan" />
-        <div className="ambient-grid-mesh" />
-      </div>
+      {/* Unified Futuristic AI Office Architectural Backdrop (route-aware campus/library/exam/admin) */}
+      <AiOfficeBackdrop />
 
       {!isPrivateOwnerRoute && <StudentPreviewBanner />}
       {shouldShowGlobalNavbar && <Navbar />}

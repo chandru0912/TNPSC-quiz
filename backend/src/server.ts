@@ -34,6 +34,8 @@ import studyManagementRouter from './routes/studyMaterialsManagementRoutes';
 import aiSyllabusImportRouter from './routes/aiSyllabusImportRoutes';
 import mcqGenerationJobsRouter from './routes/mcqGenerationJobs';
 import aiWorkflowRouter from './routes/aiWorkflowRoutes';
+import aiAutomationRunRouter from './routes/aiAutomationRunRoutes';
+import { fullSyllabusAutomationService } from './services/fullSyllabusAutomationService';
 import aiOrbitRouter from './routes/aiOrbitRoutes';
 import { adminMockTestsRouter, studentMockTestsRouter } from './routes/mockTestsRoutes';
 import subscriptionsRouter, { adminSubscriptionsRouter } from './routes/subscriptionsRoutes';
@@ -303,11 +305,25 @@ app.get('/api/ai', (_req, res) => {
 });
 
 // Ensure PostgreSQL schema tables exist before handling data routes
-const requireSchemaMiddleware = async (_req: Request, _res: Response, next: NextFunction) => {
+const requireSchemaMiddleware = async (_req: Request, res: Response, next: NextFunction) => {
   try {
     await ensureDatabaseSchema();
     next();
-  } catch (err) {
+  } catch (err: any) {
+    const msg = err?.message || 'Database connection unavailable.';
+    const code = String(err?.code || '').toUpperCase();
+    const isDbConnErr =
+      ['ECONNREFUSED', 'ETIMEDOUT', 'ENOTFOUND', 'ECONNRESET', '57P01', '57P02', '57P03', '08001', '08006'].includes(code) ||
+      /connection terminated|timeout|econnrefused|enotfound|database/i.test(msg);
+    if (isDbConnErr && !res.headersSent) {
+      return res.status(503).json({
+        success: false,
+        status: 'error',
+        errorCode: 'DATABASE_UNAVAILABLE',
+        message: 'Database connection unavailable. Please try again shortly.',
+        error: { code: 'DATABASE_UNAVAILABLE', details: msg },
+      });
+    }
     next(err);
   }
 };
@@ -368,7 +384,14 @@ app.use(
 );
 
 app.use(
-  ['/api/admin/orbit', '/admin/orbit', '/api/api/admin/orbit'],
+  ['/api/admin/automation', '/admin/automation', '/api/api/admin/automation'],
+  requireSchemaMiddleware,
+  invalidateMcqCache,
+  aiAutomationRunRouter
+);
+
+app.use(
+  ['/api/admin/orbit', '/admin/orbit', '/api/api/admin/orbit', '/api/admin/agents', '/admin/agents'],
   requireSchemaMiddleware,
   invalidateMcqCache,
   aiOrbitRouter
@@ -597,6 +620,9 @@ if (!process.env.VERCEL) {
     .then(() => {
       AISyllabusJobService.recoverOrphanedJobs().catch((err) => {
         console.warn('[Server Startup] Job recovery warning:', err?.message || err);
+      });
+      fullSyllabusAutomationService.recoverUnfinishedJobs().catch((err) => {
+        console.warn('[Server Startup] Full syllabus automation recovery warning:', err?.message || err);
       });
     })
     .catch((err) => {

@@ -1,0 +1,209 @@
+/* ============================================================================
+ * TNPSC STUDY HUB — FUTURISTIC AI OFFICE GLOBAL DESIGN SYSTEM
+ * Unified visual identity aligned with TNPSC Aspirant Orbit AI Operations Center
+ * Preserves 100% of existing layout structure, routes, and accessibility contrast
+ * ============================================================================ */
+
+:root {
+  /* Core AI Office Palette */
+  --ai-deep-navy: #050b18;
+  --ai-dark-blue: #0b1730;
+  --ai-glass-panel: rgba(15, 30, 55, 0.75);
+  --ai-glass-panel-strong: rgba(8, 17, 36, 0.86);
+  --ai-cyan: #00d9ff;
+  --ai-electric-blue: #3285ff;
+  --ai-purple: #865bff;
+  --ai-white: #f5f8ff;
+
+  /* Harmonized Overrides for Legacy Theme Tokens */
+  --navy-deep: #050b18;
+  --navy-primary: #0b1730;
+  --navy-secondary: #102040;
+  --navy-card: rgba(15, 30, 55, 0.75);
+  --text-primary: #f5f8ff;
+
+  --glass-bg: rgba(15, 30, 55, 0.72);
+  --glass-bg-elevated: rgba(18, 36, 68, 0.82);
+  --glass-bg-subtle: rgba(10, 22, 44, 0.65);
+  --glass-bg-input: rgba(6, 14, 30, 0.82);
+  --glass-border: rgba(0, 217, 255, 0.22);
+  --glass-border-hover: rgba(0, 217, 255, 0.48);
+  --glass-shadow:
+    0 18px 44px -10px rgba(2, 6, 20, 0.72),
+    0 0 0 1px rgba(0, 217, 255, 0.12),
+    inset 0 1px 0 rgba(245, 248, 255, 0.14);
+  --glass-shadow-hover:
+    0 24px 54px -10px rgba(2, 6, 20, 0.82),
+    0 0 24px rgba(0, 217, 255, 0.22),
+    inset 0 1px 0 rgba(245, 248, 255, 0.24);
+}
+
+body {
+  background-color: var(--ai-deep-navy);
+  background-image: radial-gradient(ellipse at top, #0b1730 0%, #050b18 60%, #030712 100%);
+  color: var(--ai-white);
+}
+
+/* ============================================================================
+ * REUSABLE AI OFFICE ARCHITECTURAL BACKDROP SYSTEM
+ * ============================================================================ */
+.ai-office-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  overflow: hidden;
+  background-color: var(--ai-deep-navy);
+  background-image: radial-gradient(ellipse at top, #0b1730 0%, #050b18 60%, #030712 100%);
+}
+
+/* Admin Agent Office background image — strictly scoped to Admin Agent Office variant */
+.ai-office-backdrop.variant-admin .ai-office-backdrop-img {
+  position: absolute;
+  inset: -2%;
+  width: 104%;
+  height: 104%;
+  object-fit: cover;
+  object-position: center 42%;
+  opacity: 0.24;
+  filter: blur(3px) saturate(1.05);
+  transform: scale(1.02);
+  transition: opacity 0.45s ease, filter 0.45s ease;
+}
+
+.ai-office-backdrop-overlay {
+  position: absolute;
+  inset: 0;
+  background:
+    radial-gradient(circle at 50% 18%, rgba(0, 217, 255, 0.13) 0%, transparent 52%),
+    radial-gradient(circle at 82% 76%, rgba(134, 91, 255, 0.14) 0%, transparent 48%),
+    linear-gradient(180deg, rgba(5, 11, 24, 0.72) 0%, rgba(5, 11, 24, 0.84) 55%, rgba(5, 11, 24, 0.94) 100%);
+}
+
+.ai-office-backdrop-grid {
+  position: absolute;
+  inset: 0;
+  background-image:
+    linear-gradient(rgba(0, 217, 255, 0.03) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(0, 217, 255, 0.03) 1px, transparent 1px);
+  background-size: 56px 56px;
+  mask-image: radial-gradient(ellipse at center, black 35%, transparent 82%);
+  -webkit-mask-image: radial-gradient(ellipse at center, black 35%, transparent 82%);
+}
+
+/* Variant: Exam Focus Mode (MCQ Practice, Mock Tests, Previous Year Papers) — ultra calm, zero distraction */
+.ai-office-backdrop.variant-exam .ai-office-backdrop-overlay {
+  background: linear-gradient(180deg, rgba(5, 11, 24, 0.88) 0%, rgba(5, 11, 24, 0.95) 100%);
+}
+
+.ai-office-backdrop.variant-exam .ai-office-ambient-glow {
+  display: none;
+}
+
+/* Variant: Admin AI Operations Center */
+.ai-office-backdrop.variant-admin .ai-office-backdrop-overlay {
+  background:
+    radial-gradient(circle at 22% 14%, rgba(50, 133, 255, 0.14) 0%, transparent 45%),
+    radial-gradient(circle at 80% 80%, rgba(0, 217, 255, 0.1) 0%, transparent 45%),
+    linear-gradient(180deg, rgba(5, 11, 24, 0.82) 0%, rgba(5, 11, 24, 0.93) 100%);
+}
+
+/* Subtle Architectural Ambient Glows */
+.ai-office-ambient-glow {
+  position: absolute;
+  border-radius: 50%;
+  filter: blur(95px);
+  opacity: 0.22;
+  will-change: transform;
+}
+
+.ai-office-ambient-glow.glow-cyan {
+  width: 520px;
+  height: 520px;
+  top: -160px;
+  left: 50%;
+  transform: translateX(-50%);
+  background: radial-gradient(circle, rgba(0, 217, 255, 0.55) 0%, transparent 70%);
+  animation: aiOfficePulse 14s ease-in-out infinite alternate;
+}
+
+.ai-office-ambient-glow.glow-purple {
+  width: 460px;
+  height: 460px;
+  bottom: -140px;
+  right: -80px;
+  background: radial-gradient(circle, rgba(134, 91, 255, 0.48) 0%, transparent 72%);
+  animation: aiOfficePulse 18s ease-in-out infinite alternate-reverse;
+}
+
+@keyframes aiOfficePulse {
+  0% { opacity: 0.16; transform: translateX(-50%) scale(0.95); }
+  100% { opacity: 0.28; transform: translateX(-50%) scale(1.08); }
+}
+
+/* ============================================================================
+ * UNIFIED GLASSMORPHISM POLISH ACROSS STUDENT, LIBRARY, EXAM & ADMIN SHELLS
+ * ============================================================================ */
+.glass,
+.glass-card,
+.dashboard-card,
+.student-dashboard-card,
+.study-material-card,
+.mock-test-card,
+.previous-paper-card,
+.admin-card {
+  background: var(--ai-glass-panel);
+  backdrop-filter: blur(18px) saturate(150%);
+  -webkit-backdrop-filter: blur(18px) saturate(150%);
+  border: 1px solid rgba(0, 217, 255, 0.2);
+  box-shadow: var(--glass-shadow);
+  transition: border-color 0.22s ease, box-shadow 0.22s ease, transform 0.22s ease;
+}
+
+.glass-card:hover,
+.study-material-card:hover,
+.mock-test-card:hover,
+.previous-paper-card:hover {
+  border-color: rgba(0, 217, 255, 0.45);
+  box-shadow: var(--glass-shadow-hover);
+}
+
+/* Admin Enterprise Shell Glass Integration */
+.admin-enterprise-page-layout {
+  background: transparent !important;
+}
+
+.admin-enterprise-main-viewport {
+  background: transparent !important;
+}
+
+.admin-enterprise-top-header {
+  background: rgba(5, 11, 24, 0.84) !important;
+  backdrop-filter: blur(16px) !important;
+  border-bottom: 1px solid rgba(0, 217, 255, 0.2) !important;
+}
+
+/* Reduced Motion Accessibility */
+@media (prefers-reduced-motion: reduce) {
+  .ai-office-ambient-glow {
+    animation: none !important;
+  }
+  .glass,
+  .glass-card,
+  .study-material-card,
+  .mock-test-card,
+  .previous-paper-card {
+    transition: none !important;
+  }
+}
+
+/* Mobile Optimization */
+@media (max-width: 768px) {
+  .ai-office-backdrop.variant-admin .ai-office-backdrop-img {
+    opacity: 0.2;
+    filter: blur(3px);
+  }
+  .ai-office-ambient-glow {
+    display: none;
+  }
+}

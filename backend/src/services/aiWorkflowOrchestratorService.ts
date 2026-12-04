@@ -41,6 +41,7 @@ import {
   computeNormalizedQuestionHash,
   isValidQuestionText,
   resolveCorrectAnswerIndex,
+  validateMcqCompletenessAndConsistency,
   ExistingDbQuestionRecord,
 } from './questionValidator';
 import { auditMcqQuality } from './mcqQualityAuditor';
@@ -48,6 +49,13 @@ import { AIProviderConfigService } from './ai/ai-provider-config.service';
 import { AIProviderName } from './ai/ai-provider.interface';
 import { invalidateCachePrefix } from '../utils/cache';
 import { cacheService } from './cacheService';
+import {
+  buildLessonKey,
+  classifyFailureCategory,
+  ensureQuestionIntegritySchema,
+  loadLessonQuestionFingerprints,
+  recordLessonQuestionFingerprints,
+} from './conceptCoverageAndFingerprintService';
 
 export type WorkflowStageKey =
   | 'admin_input'
@@ -164,6 +172,8 @@ export interface WorkflowStartConfig {
   textbookId?: number;
   customText?: string;
   targetSystem?: 'study_materials' | 'main_practice';
+  /** When true (used by 4x25 multi-batch automation), preserves valid unique partial subsets (e.g. 23/25) so recovery generates only the missing 2. */
+  allowPartialStaging?: boolean;
 }
 
 export interface WorkflowEventRecord {
@@ -175,8 +185,57 @@ export interface WorkflowEventRecord {
   payload: Record<string, unknown>;
 }
 
+export type PublishingExecutionStatus =
+  | 'WAITING_FOR_APPROVAL'
+  | 'APPROVED'
+  | 'PUBLISHING'
+  | 'PUBLISHED'
+  | 'PUBLISH_FAILED';
+
+export interface BatchApprovalSummary {
+  batchId: string;
+  workflowId: string;
+  requestedQuestions: number;
+  totalGenerated: number;
+  qualityVerified: number;
+  duplicateRejected: number;
+  rejectedQuestions: number;
+  pendingApproval: number;
+  alreadyApproved: number;
+  adminApproved: number;
+  successfullyPublished: number;
+  failedPublishing: number;
+  publishingStatus: PublishingExecutionStatus;
+  approvedBy: string | null;
+  approvedAt: string | null;
+  publishingStartedAt: string | null;
+  publishingCompletedAt: string | null;
+  failedQuestionIds: number[];
+  lastError: string | null;
+}
+
+export interface BatchQuestionReviewItem {
+  id: number;
+  question: string;
+  options: string[];
+  correctAnswer: number;
+  explanation: string;
+  category: string;
+  subject: string;
+  standard: number;
+  unitId: number;
+  lessonTitle: string;
+  topic: string | null;
+  difficulty: string;
+  language: string;
+  status: string;
+  eligibleForApproval: boolean;
+  ineligibleReasons: string[];
+}
+
 export interface WorkflowRunSnapshot {
   workflowId: string;
+  batchId?: string;
   adminUser: string;
   status: WorkflowRunStatus;
   currentStageKey: WorkflowStageKey;
@@ -187,6 +246,7 @@ export interface WorkflowRunSnapshot {
   packets: WorkflowDataPacket[];
   stagedQuestionIds: number[];
   publishedQuestionIds: number[];
+  approvalSummary?: BatchApprovalSummary;
   rejectionReason: string | null;
   lastEventId: number;
   startedAt: string;
@@ -209,6 +269,9 @@ export interface WorkflowExecutionHooks {
     config: WorkflowStartConfig;
     textbookContent: string;
     topics: string[];
+    requestedCount?: number;
+    attempt?: number;
+    existingQuestions?: ExistingDbQuestionRecord[];
   }) => Promise<GeneratedMcqItem[]>;
 }
 
@@ -244,6 +307,7 @@ const STAGE_NAME_MAP = new Map<WorkflowStageKey, string>(
 interface WorkflowRuntimeContext {
   paused: boolean;
   stopped: boolean;
+  abortController: AbortController;
   resumeWaiters: Array<() => void>;
   parsedTopics: string[];
   resolvedTextbook: ResolvedTextbookRecord | null;
@@ -257,6 +321,17 @@ interface WorkflowRuntimeContext {
   generatedMcqs: GeneratedMcqItem[];
   verifiedMcqs: GeneratedMcqItem[];
   deduplicatedMcqs: GeneratedMcqItem[];
+  generationStats?: {
+    requestedCount: number;
+    generatedCount: number;
+    validCount: number;
+    duplicateRejectedCount: number;
+    invalidRejectedCount: number;
+    additionalGeneratedCount: number;
+    finalUniqueCount: number;
+    stagedCount: number;
+    regenerationRounds: number;
+  };
   hooks?: WorkflowExecutionHooks;
 }
 
@@ -265,7 +340,40 @@ class AiWorkflowOrchestratorService {
   private readonly runtimes = new Map<string, WorkflowRuntimeContext>();
   private readonly persistQueues = new Map<string, Promise<unknown>>();
   private readonly seenIdempotencyKeys = new Map<string, Map<string, WorkflowEventRecord>>();
+  private readonly deletedWorkflowIds = new Set<string>();
   private schemaEnsured = false;
+
+  /**
+   * Marks a workflow ID as permanently deleted so stale background workers
+   * cannot recreate or overwrite its database records.
+   */
+  markWorkflowDeleted(workflowId: string): void {
+    this.deletedWorkflowIds.add(workflowId);
+    const rt = this.runtimes.get(workflowId);
+    if (rt) {
+      rt.stopped = true;
+      rt.abortController.abort();
+      this.runtimes.delete(workflowId);
+    }
+    this.seenIdempotencyKeys.delete(workflowId);
+  }
+
+  /**
+   * Stops all actively running in-memory workflows safely.
+   */
+  async stopAllActiveWorkflows(reason = 'Stopped by Admin Run Management'): Promise<string[]> {
+    const activeIds = Array.from(this.runtimes.keys());
+    const stopped: string[] = [];
+    for (const wfId of activeIds) {
+      try {
+        await this.stopWorkflow(wfId, reason);
+        stopped.push(wfId);
+      } catch {
+        // already terminal
+      }
+    }
+    return stopped;
+  }
 
   constructor() {
     this.bus.setMaxListeners(200);
@@ -320,6 +428,13 @@ class AiWorkflowOrchestratorService {
   /**
    * Subscribe to real-time workflow events for SSE streaming.
    */
+  subscribeAll(listener: (event: WorkflowEventRecord) => void): () => void {
+    this.bus.on('workflow:*', listener);
+    return () => {
+      this.bus.off('workflow:*', listener);
+    };
+  }
+
   subscribe(workflowId: string, listener: (event: WorkflowEventRecord) => void): () => void {
     const channel = `workflow:${workflowId}`;
     this.bus.on(channel, listener);
@@ -384,12 +499,111 @@ class AiWorkflowOrchestratorService {
       .slice(0, 600);
   }
 
+  private formatBatchId(workflowId: string, startedAtIso?: string): string {
+    const year = startedAtIso ? new Date(startedAtIso).getUTCFullYear() : new Date().getUTCFullYear();
+    const safeYear = Number.isFinite(year) ? year : new Date().getUTCFullYear();
+    const suffix = String(workflowId || '')
+      .replace(/^wf_/i, '')
+      .replace(/[^a-z0-9]/gi, '')
+      .slice(-6)
+      .toUpperCase() || '000001';
+    return `BATCH-${safeYear}-${suffix}`;
+  }
+
+  private deriveApprovalSummary(
+    workflowId: string,
+    status: WorkflowRunStatus,
+    config: WorkflowStartConfig,
+    stages: WorkflowStageState[],
+    stagedQuestionIds: number[],
+    publishedQuestionIds: number[],
+    startedAtIso: string
+  ): BatchApprovalSummary {
+    const genStage = stages.find((s) => s.key === 'gemini_mcq_generator');
+    const verStage = stages.find((s) => s.key === 'quality_verifier');
+    const dupStage = stages.find((s) => s.key === 'duplicate_detector');
+    const reviewStage = stages.find((s) => s.key === 'admin_review');
+    const pubStage = stages.find((s) => s.key === 'publishing_agent');
+
+    const reviewOut = (reviewStage?.outputSummary || {}) as Record<string, any>;
+    const pubOut = (pubStage?.outputSummary || {}) as Record<string, any>;
+
+    const stagedCount = stagedQuestionIds.length;
+    const publishedCount = publishedQuestionIds.length;
+    const totalGenerated = Number(genStage?.outputCount || stagedCount);
+    const qualityVerified = Number(verStage?.outputCount || stagedCount);
+    const dupIn = Number(dupStage?.inputCount || qualityVerified);
+    const dupOut = Number(dupStage?.outputCount || stagedCount);
+    const duplicateRejected = Math.max(0, dupIn - dupOut);
+    const invalidRejected = Math.max(0, totalGenerated - qualityVerified);
+    const rejectedQuestions = duplicateRejected + invalidRejected;
+
+    const failedQuestionIds: number[] = Array.isArray(pubOut.failedQuestionIds)
+      ? pubOut.failedQuestionIds.map(Number).filter(Number.isFinite)
+      : [];
+    const failedPublishing = Number(pubOut.failedPublishing ?? failedQuestionIds.length);
+
+    let publishingStatus: PublishingExecutionStatus = 'WAITING_FOR_APPROVAL';
+    if (pubOut.publishingStatus) {
+      publishingStatus = pubOut.publishingStatus as PublishingExecutionStatus;
+    } else if (status === 'publishing' || pubStage?.status === 'RUNNING') {
+      publishingStatus = 'PUBLISHING';
+    } else if (pubStage?.status === 'FAILED') {
+      publishingStatus = 'PUBLISH_FAILED';
+    } else if (status === 'completed' && publishedCount > 0) {
+      publishingStatus = 'PUBLISHED';
+    } else if (reviewStage?.status === 'COMPLETED') {
+      publishingStatus = 'APPROVED';
+    }
+
+    const adminApproved = Number(
+      reviewOut.approvedCount ?? (reviewStage?.status === 'COMPLETED' ? stagedCount : 0)
+    );
+    const pendingApproval =
+      status === 'awaiting_approval' ? Math.max(0, stagedCount - publishedCount) : 0;
+
+    return {
+      batchId: this.formatBatchId(workflowId, startedAtIso),
+      workflowId,
+      requestedQuestions: Number(config?.questionCount || stagedCount),
+      totalGenerated,
+      qualityVerified: Math.max(qualityVerified, stagedCount),
+      duplicateRejected,
+      rejectedQuestions,
+      pendingApproval,
+      alreadyApproved: adminApproved,
+      adminApproved,
+      successfullyPublished: publishedCount,
+      failedPublishing,
+      publishingStatus,
+      approvedBy: reviewOut.approvedBy ? String(reviewOut.approvedBy) : null,
+      approvedAt: reviewStage?.completedAt || null,
+      publishingStartedAt: pubStage?.startedAt || null,
+      publishingCompletedAt: pubStage?.completedAt || null,
+      failedQuestionIds,
+      lastError: pubStage?.errorMessage || null,
+    };
+  }
+
   private rowToSnapshot(row: any): WorkflowRunSnapshot {
     const stages: WorkflowStageState[] = Array.isArray(row.stages_state) ? row.stages_state : [];
     const packets: WorkflowDataPacket[] = Array.isArray(row.packets) ? row.packets : [];
     const status = row.status as WorkflowRunStatus;
+    const stagedIds: number[] = Array.isArray(row.staged_question_ids) ? row.staged_question_ids : [];
+    const publishedIds: number[] = Array.isArray(row.published_question_ids) ? row.published_question_ids : [];
+    const startedAtIso = new Date(row.started_at).toISOString();
+    const approvalSummary = this.deriveApprovalSummary(
+      row.workflow_id,
+      status,
+      row.config,
+      stages,
+      stagedIds,
+      publishedIds,
+      startedAtIso
+    );
     return {
       workflowId: row.workflow_id,
+      batchId: approvalSummary.batchId,
       adminUser: row.admin_user,
       status,
       currentStageKey: row.current_stage_key,
@@ -398,11 +612,12 @@ class AiWorkflowOrchestratorService {
       config: row.config,
       stages,
       packets,
-      stagedQuestionIds: Array.isArray(row.staged_question_ids) ? row.staged_question_ids : [],
-      publishedQuestionIds: Array.isArray(row.published_question_ids) ? row.published_question_ids : [],
+      stagedQuestionIds: stagedIds,
+      publishedQuestionIds: publishedIds,
+      approvalSummary,
       rejectionReason: row.rejection_reason || null,
       lastEventId: Number(row.last_event_id || 0),
-      startedAt: new Date(row.started_at).toISOString(),
+      startedAt: startedAtIso,
       updatedAt: new Date(row.updated_at).toISOString(),
       completedAt: row.completed_at ? new Date(row.completed_at).toISOString() : null,
     };
@@ -537,8 +752,32 @@ class AiWorkflowOrchestratorService {
     idempotencyKey?: string
   ): Promise<WorkflowEventRecord> {
     return this.enqueueWorkflowWrite(snapshot.workflowId, async () => {
+      // Race-condition guard: once stopped, never allow stale in-flight stage writes to overwrite status back to 'running'
+      const activeCtx = this.runtimes.get(snapshot.workflowId);
+      if (activeCtx?.stopped && eventType !== 'workflow.stopped') {
+        return {
+          eventId: snapshot.lastEventId,
+          workflowId: snapshot.workflowId,
+          eventType,
+          stageKey,
+          timestamp: new Date().toISOString(),
+          payload: extraPayload,
+        };
+      }
+
       // Idempotency guard: if the exact same logical event (same idempotencyKey) is redelivered,
       // log and return the original event without inserting a duplicate row.
+      if (this.deletedWorkflowIds.has(snapshot.workflowId)) {
+        return {
+          eventId: snapshot.lastEventId,
+          workflowId: snapshot.workflowId,
+          eventType,
+          stageKey,
+          timestamp: new Date().toISOString(),
+          payload: {},
+        };
+      }
+
       if (idempotencyKey) {
         let wfKeys = this.seenIdempotencyKeys.get(snapshot.workflowId);
         if (!wfKeys) {
@@ -643,11 +882,23 @@ class AiWorkflowOrchestratorService {
         payload: eventPayload,
       };
 
+      if (this.deletedWorkflowIds.has(snapshot.workflowId)) {
+        return {
+          eventId: snapshot.lastEventId,
+          workflowId: snapshot.workflowId,
+          eventType,
+          stageKey,
+          timestamp: new Date().toISOString(),
+          payload: {},
+        };
+      }
+
       if (idempotencyKey) {
         this.seenIdempotencyKeys.get(snapshot.workflowId)?.set(idempotencyKey, eventRecord);
       }
 
       this.bus.emit(`workflow:${snapshot.workflowId}`, eventRecord);
+      this.bus.emit('workflow:*', eventRecord);
       return eventRecord;
     });
   }
@@ -758,8 +1009,8 @@ class AiWorkflowOrchestratorService {
       throw new Error('lessonTitle is required to start the AI Agent Workflow.');
     }
     const rawCount = config.questionCount === undefined ? 50 : Number(config.questionCount);
-    if (!Number.isFinite(rawCount) || !Number.isInteger(rawCount) || rawCount < 1 || rawCount > 100) {
-      throw new Error('questionCount must be an integer between 1 and 100. Maximum allowed is 100 MCQs per task.');
+    if (!Number.isFinite(rawCount) || !Number.isInteger(rawCount) || rawCount < 1 || rawCount > 200) {
+      throw new Error('questionCount must be an integer between 1 and 200. Maximum allowed is 200 MCQs per task.');
     }
     const normalizedCategory = String(config.category || config.examGroupId || 'group1').trim().toLowerCase();
     const normalizedStandard = Math.min(Math.max(6, Number(config.standard ?? config.standardId ?? 6)), 12);
@@ -782,6 +1033,7 @@ class AiWorkflowOrchestratorService {
       textbookId: config.textbookId ? Number(config.textbookId) : undefined,
       customText: config.customText ? String(config.customText).trim() : undefined,
       targetSystem: config.targetSystem === 'main_practice' ? 'main_practice' : 'study_materials',
+      allowPartialStaging: Boolean(config.allowPartialStaging),
     };
 
     const workflowId = `wf_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
@@ -817,6 +1069,7 @@ class AiWorkflowOrchestratorService {
     this.runtimes.set(workflowId, {
       paused: false,
       stopped: false,
+      abortController: new AbortController(),
       resumeWaiters: [],
       parsedTopics: [],
       resolvedTextbook: null,
@@ -877,8 +1130,37 @@ class AiWorkflowOrchestratorService {
       if (!shouldContinue) return;
 
       try {
-        await this.executeStage(snapshot, stageKey);
+        const ctx = this.runtimes.get(snapshot.workflowId);
+        const signal = ctx?.abortController.signal;
+        if (signal?.aborted || ctx?.stopped) return;
+
+        // Race stage execution against AbortSignal so administrator cancellation interrupts immediately
+        await new Promise<void>((resolve, reject) => {
+          const onAbort = () => {
+            const abortErr = new Error('Workflow cancelled by administrator.');
+            abortErr.name = 'AbortError';
+            reject(abortErr);
+          };
+          if (signal) {
+            if (signal.aborted) return onAbort();
+            signal.addEventListener('abort', onAbort, { once: true });
+          }
+          this.executeStage(snapshot, stageKey)
+            .then(() => {
+              signal?.removeEventListener('abort', onAbort);
+              resolve();
+            })
+            .catch((e) => {
+              signal?.removeEventListener('abort', onAbort);
+              reject(e);
+            });
+        });
       } catch (err) {
+        const ctx = this.runtimes.get(snapshot.workflowId);
+        // Never overwrite a cancelled/stopped workflow with FAILED due to AbortError
+        if (ctx?.stopped || (err instanceof Error && err.name === 'AbortError')) {
+          return;
+        }
         const stage = this.getStage(snapshot, stageKey);
         const safeErr = this.sanitizeErrorMessage(err);
         stage.status = 'FAILED';
@@ -1380,12 +1662,16 @@ class AiWorkflowOrchestratorService {
         });
 
         let generated: GeneratedMcqItem[];
+        const stats = this.ensureGenerationStats(ctx, cfg.questionCount);
         if (ctx.hooks?.mcqGenerator) {
           generated = await ctx.hooks.mcqGenerator({
             config: cfg,
             textbookContent: ctx.textbookContent,
             topics: ctx.parsedTopics,
+            requestedCount: cfg.questionCount,
+            attempt: 1,
           });
+          stats.generatedCount += Array.isArray(generated) ? generated.length : 0;
         } else {
           const providerStatus = await AIProviderConfigService.getProviderStatus(providerName);
           if (!providerStatus.configured) {
@@ -1437,6 +1723,7 @@ class AiWorkflowOrchestratorService {
             undefined,
             {
               shouldCancel: () => Boolean(ctx.stopped),
+              signal: ctx.abortController.signal,
               initialAcceptedQuestions: ctx.generatedMcqs.length > 0 ? ctx.generatedMcqs : undefined,
               onBatchCheckpoint: (acceptedSoFar) => {
                 ctx.generatedMcqs = acceptedSoFar;
@@ -1478,6 +1765,9 @@ class AiWorkflowOrchestratorService {
 
           await this.flushWorkflowWrites(snapshot.workflowId);
           generated = genResult.questions || [];
+          stats.generatedCount += Number(genResult.totalAttemptedGenerated || generated.length);
+          stats.duplicateRejectedCount += Number(genResult.duplicateCount || 0);
+          stats.invalidRejectedCount += Number(genResult.invalidCount || 0);
           ctx.generatedMcqs = generated;
           await this.saveCheckpointMcqs(snapshot.workflowId, generated);
           stage.progress = 95;
@@ -1487,7 +1777,11 @@ class AiWorkflowOrchestratorService {
             provider: providerName,
             model: providerStatus.model,
             requestedCount: cfg.questionCount,
-            generatedCount: generated.length,
+            generatedCount: stats.generatedCount,
+            validCount: generated.length,
+            duplicateRejectedCount: stats.duplicateRejectedCount,
+            invalidRejectedCount: stats.invalidRejectedCount,
+            additionalGeneratedCount: stats.additionalGeneratedCount,
             apiRequestStatus: 'received',
             jsonValidationStatus: 'validated',
             persistenceStatus: 'persisted',
@@ -1503,224 +1797,626 @@ class AiWorkflowOrchestratorService {
 
         await this.persistAndEmit(snapshot, 'generator.completed', stageKey, {
           provider: providerName,
+          requestedCount: cfg.questionCount,
           generatedCount: generated.length,
+          totalAttemptedGenerated: stats.generatedCount,
         });
 
         await completeStage(
           generated.length,
-          `Generated ${generated.length} candidate MCQ(s)`,
+          `Generated ${generated.length} candidate MCQ(s) (target: ${cfg.questionCount})`,
           {
             provider: providerName,
-            generatedCount: generated.length,
             requestedCount: cfg.questionCount,
+            generatedCount: stats.generatedCount,
+            candidateCount: generated.length,
+            duplicateRejectedCount: stats.duplicateRejectedCount,
+            invalidRejectedCount: stats.invalidRejectedCount,
+            additionalGeneratedCount: stats.additionalGeneratedCount,
           },
           {
             destStageKey: 'quality_verifier',
             dataType: 'Generated MCQ Data',
             recordCount: generated.length,
-            summary: `${generated.length} generated MCQs ready for quality verification`,
+            summary: `${generated.length} generated MCQs ready for strict quality verification (target ${cfg.questionCount})`,
           }
         );
         break;
       }
 
       case 'quality_verifier': {
+        const stats = this.ensureGenerationStats(ctx, cfg.questionCount);
         const candidates = ctx.generatedMcqs;
         stage.inputCount = candidates.length;
-        stage.currentOperation = `Auditing ${candidates.length} MCQ(s) for TNPSC quality & accuracy`;
-        stage.inputSummary = { candidateCount: candidates.length };
-        this.pushStageLog(stage, 'info', `Starting deterministic quality audit on ${candidates.length} MCQ(s)...`);
+        stage.currentOperation = `Auditing ${candidates.length} MCQ(s) for TNPSC quality, completeness & answer consistency`;
+        stage.inputSummary = { candidateCount: candidates.length, requestedCount: cfg.questionCount };
+        this.pushStageLog(
+          stage,
+          'info',
+          `Starting strict quality & completeness validation on ${candidates.length} MCQ(s) (exact target: ${cfg.questionCount})...`
+        );
         await this.persistAndEmit(snapshot, 'agent.started', stageKey, {
           operation: stage.currentOperation,
         });
 
         const verified: GeneratedMcqItem[] = [];
-        let rejectedCount = 0;
+        const seenExplanationHashes = new Set<string>();
+        const rejectedQualityItems: Array<{ question: string; reasons: string[] }> = [];
+        let stageRejectedCount = 0;
 
         for (let idx = 0; idx < candidates.length; idx++) {
           const item = candidates[idx];
-          const options = Array.isArray(item.options) ? item.options.map((o) => String(o || '').trim()) : [];
-          const hasFourDistinctOptions =
-            options.length === 4 &&
-            options.every((o) => o.length > 0) &&
-            new Set(options.map((o) => o.toLowerCase())).size === 4;
-
-          const resolvedAns = resolveCorrectAnswerIndex(item.correctAnswer, options);
-          const validStem = isValidQuestionText(item.question || '');
-
-          const audit = auditMcqQuality({
-            question: item.question || '',
-            options,
-            correctAnswer: resolvedAns >= 0 ? resolvedAns : 0,
-            explanation: item.explanation || '',
-            difficulty: item.difficulty || 'Medium',
-            category: cfg.category,
-            subject: cfg.subject,
-            lessonTitle: cfg.lessonTitle,
-            passages: [{ pageNumber: ctx.textbookPages[0] || 1, content: ctx.textbookContent }],
-            existingBatch: verified,
-            existingDbQuestions: [],
-            minAcceptanceScore: 55,
-          });
-
-          if (validStem.valid && hasFourDistinctOptions && resolvedAns >= 0 && audit.totalScore >= 50) {
-            verified.push({
-              ...item,
-              options,
-              optionA: options[0],
-              optionB: options[1],
-              optionC: options[2],
-              optionD: options[3],
-              correctAnswer: resolvedAns,
-              correctAnswerText: options[resolvedAns],
-              qualityScore: audit.totalScore,
-              qualityBreakdown: audit.breakdown,
-              validationStatus: 'verified',
-            });
+          const check = this.validateSingleMcqForStage(item, cfg, ctx, verified);
+          const expHash = check.valid && check.normalized
+            ? computeNormalizedQuestionHash(check.normalized.explanation || '')
+            : '';
+          if (check.valid && check.normalized && expHash && !seenExplanationHashes.has(expHash)) {
+            seenExplanationHashes.add(expHash);
+            verified.push(check.normalized);
           } else {
-            rejectedCount += 1;
+            stageRejectedCount += 1;
+            stats.invalidRejectedCount += 1;
+            const reasons =
+              check.valid && expHash && seenExplanationHashes.has(expHash)
+                ? ['Reused/duplicate explanation detected across unrelated questions.']
+                : check.reasons;
+            const qPreview = String(item?.question || '').trim().slice(0, 110) || `(Candidate #${idx + 1})`;
+            rejectedQualityItems.push({ question: qPreview, reasons });
+            this.pushStageLog(
+              stage,
+              'warn',
+              `Rejected MCQ #${idx + 1}: "${qPreview}" — Reason: ${reasons.join('; ')}`
+            );
           }
 
           if ((idx + 1) % Math.max(1, Math.ceil(candidates.length / 4)) === 0) {
-            stage.progress = Math.min(95, Math.round(((idx + 1) / candidates.length) * 90));
-            stage.currentOperation = `Verified ${idx + 1}/${candidates.length} questions`;
+            stage.progress = Math.min(75, Math.round(((idx + 1) / Math.max(1, candidates.length)) * 75));
+            stage.currentOperation = `Validating: ${verified.length}/${cfg.questionCount} valid (${stageRejectedCount} rejected)`;
             await this.persistAndEmit(snapshot, 'agent.progress', stageKey, {
               progress: stage.progress,
               operation: stage.currentOperation,
+              phaseStatus: 'Validating',
+              requestedQuestions: cfg.questionCount,
+              generatedCandidates: stats.generatedCount,
+              validQuestions: verified.length,
+              rejectedQuestions: stageRejectedCount,
+              replacementQuestions: stats.additionalGeneratedCount,
+              remainingQuestions: Math.max(0, cfg.questionCount - verified.length),
+              retryCount: stats.regenerationRounds,
             });
           }
         }
 
-        if (verified.length === 0) {
-          throw new Error(
-            `Quality Verification rejected all ${candidates.length} generated MCQs. Review source content and retry.`
+        // Intelligent Question Top-Up loop with controlled surplus & configurable safety limits
+        const configuredMaxTopUpRounds = Number(process.env.MCQ_MAX_TOPUP_ROUNDS);
+        const MAX_QUALITY_REGEN_ROUNDS =
+          Number.isFinite(configuredMaxTopUpRounds) && configuredMaxTopUpRounds >= 1
+            ? Math.min(10, Math.floor(configuredMaxTopUpRounds))
+            : 5;
+        const configuredMaxMultiplier = Number(process.env.MCQ_MAX_CANDIDATE_MULTIPLIER);
+        const maxCandidateBudget = Math.max(
+          cfg.questionCount + 12,
+          Math.ceil(
+            cfg.questionCount *
+              (Number.isFinite(configuredMaxMultiplier) && configuredMaxMultiplier >= 1.5
+                ? Math.min(4, configuredMaxMultiplier)
+                : 2.5)
+          )
+        );
+        const topUpSurplusRatio = Math.max(
+          0.15,
+          Math.min(0.6, Number(process.env.MCQ_TOPUP_SURPLUS_RATIO) || 0.4)
+        );
+
+        let regenRound = 0;
+        let replacementAcceptedCount = 0;
+        while (verified.length < cfg.questionCount && regenRound < MAX_QUALITY_REGEN_ROUNDS) {
+          if (ctx.stopped) throw new Error('Workflow stopped by administrator.');
+          const remainingBudget = maxCandidateBudget - stats.generatedCount;
+          if (remainingBudget <= 0) {
+            this.pushStageLog(
+              stage,
+              'warn',
+              `Candidate safety limit reached (${stats.generatedCount}/${maxCandidateBudget}). Stopping top-up loop to prevent infinite generation.`
+            );
+            break;
+          }
+          regenRound += 1;
+          stats.regenerationRounds += 1;
+          const missing = cfg.questionCount - verified.length;
+          // Request controlled surplus so validation rejections in replacement batch do not stall completion
+          const controlledSurplus = Math.min(6, Math.max(2, Math.ceil(missing * topUpSurplusRatio)));
+          const requestCount = Math.max(1, Math.min(remainingBudget, missing + controlledSurplus));
+
+          stage.progress = Math.min(92, 75 + regenRound * 3);
+          stage.currentOperation = `Top-up Required: generating ${requestCount} replacement candidate(s) for ${missing} missing MCQ(s) (round ${regenRound}/${MAX_QUALITY_REGEN_ROUNDS})`;
+          this.pushStageLog(
+            stage,
+            'warn',
+            `Top-up Required (${verified.length}/${cfg.questionCount} valid, ${stageRejectedCount} rejected). Requesting ${requestCount} replacement candidates (needed ${missing} + surplus ${requestCount - missing}, round ${regenRound}/${MAX_QUALITY_REGEN_ROUNDS})...`
           );
+          await this.persistAndEmit(snapshot, 'agent.progress', stageKey, {
+            progress: stage.progress,
+            operation: stage.currentOperation,
+            phaseStatus: 'Top-up Required',
+            requestedQuestions: cfg.questionCount,
+            generatedCandidates: stats.generatedCount,
+            validQuestions: verified.length,
+            rejectedQuestions: stageRejectedCount,
+            replacementQuestions: stats.additionalGeneratedCount,
+            remainingQuestions: missing,
+            retryCount: stats.regenerationRounds,
+            missingCount: missing,
+            regenerationRound: regenRound,
+          });
+
+          const existingForPrompt: ExistingDbQuestionRecord[] = [
+            ...verified.map((q) => ({
+              question: q.question,
+              correctAnswerText: q.correctAnswerText,
+            })),
+            ...rejectedQualityItems.slice(-15).map((r) => ({
+              question: r.question,
+            })),
+          ];
+          const replacements = await this.generateShortfallMcqs(
+            snapshot,
+            ctx,
+            requestCount,
+            stats.regenerationRounds + 1,
+            existingForPrompt
+          );
+          stats.additionalGeneratedCount += replacements.length;
+          stats.generatedCount += replacements.length;
+
+          if (replacements.length === 0) {
+            this.pushStageLog(
+              stage,
+              'warn',
+              `Top-up round ${regenRound}/${MAX_QUALITY_REGEN_ROUNDS} returned 0 candidates; stopping top-up loop.`
+            );
+            break;
+          }
+
+          for (const rep of replacements) {
+            if (verified.length >= cfg.questionCount) break;
+            const check = this.validateSingleMcqForStage(rep, cfg, ctx, verified);
+            const repExpHash = check.valid && check.normalized
+              ? computeNormalizedQuestionHash(check.normalized.explanation || '')
+              : '';
+            if (check.valid && check.normalized && repExpHash && !seenExplanationHashes.has(repExpHash)) {
+              seenExplanationHashes.add(repExpHash);
+              verified.push(check.normalized);
+              replacementAcceptedCount += 1;
+            } else {
+              stageRejectedCount += 1;
+              stats.invalidRejectedCount += 1;
+              const repReasons =
+                check.valid && repExpHash && seenExplanationHashes.has(repExpHash)
+                  ? ['Reused/duplicate explanation detected across unrelated questions.']
+                  : check.reasons;
+              const repPreview = String(rep?.question || '').trim().slice(0, 110) || '(Replacement candidate)';
+              rejectedQualityItems.push({ question: repPreview, reasons: repReasons });
+              this.pushStageLog(
+                stage,
+                'warn',
+                `Rejected replacement MCQ (round ${regenRound}): "${repPreview}" — Reason: ${repReasons.join('; ')}`
+              );
+            }
+          }
         }
 
+        if (verified.length < cfg.questionCount) {
+          const topReasons = Array.from(
+            new Set(rejectedQualityItems.flatMap((r) => r.reasons))
+          ).slice(0, 4);
+          if (cfg.allowPartialStaging && verified.length > 0) {
+            this.pushStageLog(
+              stage,
+              'warn',
+              `Quality Verification preserving ${verified.length}/${cfg.questionCount} valid MCQ(s) after ${regenRound} top-up round(s) (${stats.invalidRejectedCount} rejected). Missing ${cfg.questionCount - verified.length} will be recovered in targeted follow-up pass.`
+            );
+          } else {
+            throw new Error(
+              `Exact question count enforcement failed in Quality Verification: requested ${cfg.questionCount}, obtained ${verified.length} valid MCQ(s) after ${regenRound} top-up round(s) (${stats.generatedCount} candidates generated, ${stats.invalidRejectedCount} invalid rejected, ${stats.additionalGeneratedCount} replacement candidates generated${topReasons.length > 0 ? `; top rejection reasons: ${topReasons.join(' | ')}` : ''}). Batch aborted without staging.`
+            );
+          }
+        }
+
+        // Preserve any extra valid candidates if present, or slice cleanly only after deduplication
         ctx.verifiedMcqs = verified;
+        stats.validCount = verified.length;
 
         await completeStage(
           verified.length,
-          `Verified ${verified.length}/${candidates.length} MCQs (${rejectedCount} filtered out)`,
+          `Verified ${verified.length} valid MCQ(s) for target ${cfg.questionCount} (${stageRejectedCount} rejected, ${replacementAcceptedCount} replaced across ${regenRound} top-up round(s))`,
           {
+            requestedCount: cfg.questionCount,
+            requestedQuestions: cfg.questionCount,
+            generatedCount: stats.generatedCount,
+            generatedCandidates: stats.generatedCount,
+            validCount: verified.length,
+            validQuestions: verified.length,
             verifiedCount: verified.length,
-            rejectedCount,
+            rejectedCount: stageRejectedCount,
+            rejectedQuestions: stageRejectedCount,
+            invalidRejectedCount: stats.invalidRejectedCount,
+            additionalGeneratedCount: stats.additionalGeneratedCount,
+            replacementQuestions: replacementAcceptedCount,
+            remainingQuestions: Math.max(0, cfg.questionCount - verified.length),
+            retryCount: stats.regenerationRounds,
+            topUpRounds: regenRound,
+            rejectionReasons: rejectedQualityItems.slice(-20),
             averageQualityScore: Math.round(
-              verified.reduce((acc, q) => acc + (q.qualityScore || 0), 0) / verified.length
+              verified.reduce((acc, q) => acc + (q.qualityScore || 0), 0) / Math.max(1, verified.length)
             ),
           },
           {
             destStageKey: 'duplicate_detector',
             dataType: 'Verified Questions',
             recordCount: verified.length,
-            summary: `${verified.length} quality-verified MCQs forwarded for deduplication`,
+            summary: `${verified.length} quality-verified MCQs forwarded for strict multi-level deduplication`,
           }
         );
         break;
       }
 
       case 'duplicate_detector': {
+        const stats = this.ensureGenerationStats(ctx, cfg.questionCount);
         const verified = ctx.verifiedMcqs;
         stage.inputCount = verified.length;
-        stage.currentOperation = 'Checking semantic, hash & reverse-question duplicates against PostgreSQL';
-        stage.inputSummary = { verifiedCount: verified.length };
+        stage.currentOperation = 'Checking exact, semantic, reverse & cross-language duplicates against PostgreSQL (staging + published)';
+        stage.inputSummary = { verifiedCount: verified.length, requestedCount: cfg.questionCount };
         this.pushStageLog(
           stage,
           'info',
-          `Loading existing questions for "${cfg.lessonTitle}" from PostgreSQL...`
+          `Loading existing staging & published questions for "${cfg.lessonTitle}" / "${cfg.subject}" Unit ${cfg.unitId} from PostgreSQL...`
         );
         await this.persistAndEmit(snapshot, 'agent.started', stageKey, {
           operation: stage.currentOperation,
         });
 
-        const existingRes = await pool.query(
-          `SELECT question_text, options, correct_answer
-           FROM questions
-           WHERE LOWER(TRIM(lesson_title)) = LOWER(TRIM($1))
-              OR (category = $2 AND LOWER(TRIM(subject)) = LOWER(TRIM($3)) AND unit_id = $4)
-           ORDER BY id DESC
-           LIMIT 500`,
-          [cfg.lessonTitle, cfg.category, cfg.subject, cfg.unitId]
-        );
-
-        const existingDbRecords: ExistingDbQuestionRecord[] = existingRes.rows.map((r: any) => {
-          const opts = typeof r.options === 'string' ? JSON.parse(r.options) : (r.options || []);
-          const ansIdx = Number(r.correct_answer);
-          return {
-            question: String(r.question_text || ''),
-            correctAnswerText: Array.isArray(opts) && opts[ansIdx] ? String(opts[ansIdx]) : undefined,
-          };
+        const existingDbRecords = await this.loadExistingDbQuestionsForDedup(cfg, ctx);
+        const lessonKey = buildLessonKey({
+          category: cfg.category,
+          subject: cfg.subject,
+          standard: cfg.standard,
+          unitId: cfg.unitId,
+          lessonId: cfg.lessonId,
+          lessonTitle: cfg.lessonTitle,
+          language: cfg.language,
         });
+        const lessonFingerprints = await loadLessonQuestionFingerprints(lessonKey);
 
-        stage.progress = 45;
+        // Also check global normalized_question_hash collisions across all staging/published rows
+        // (catches exact duplicates stored under a different unit, group, or lesson)
+        const candidateHashes = verified.map((q) => computeNormalizedQuestionHash(q.question));
+        const globalHashCollisions = new Set<string>();
+        if (candidateHashes.length > 0) {
+          const hashRes = await pool.query(
+            `SELECT normalized_question_hash
+             FROM questions
+             WHERE normalized_question_hash = ANY($1::text[])
+               AND status IN ('staging', 'published')`,
+            [candidateHashes]
+          );
+          for (const row of hashRes.rows) {
+            if (row.normalized_question_hash) {
+              globalHashCollisions.add(String(row.normalized_question_hash));
+            }
+          }
+        }
+
+        stage.progress = 35;
         stage.currentOperation = `Comparing against ${existingDbRecords.length} existing database questions`;
         await this.persistAndEmit(snapshot, 'agent.progress', stageKey, {
-          progress: 45,
+          progress: 35,
           operation: stage.currentOperation,
         });
 
         const uniqueBatch: GeneratedMcqItem[] = [];
-        let duplicatesRemoved = 0;
+        const seenHashes = new Set<string>([
+          ...existingDbRecords.map((r) => computeNormalizedQuestionHash(r.question)),
+          ...globalHashCollisions,
+          ...lessonFingerprints.hashes,
+        ]);
+        const rejectedDuplicateRecords: ExistingDbQuestionRecord[] = [];
+        let stageDuplicatesRemoved = 0;
+        let exactDuplicatesRejected = 0;
+        let semanticDuplicatesRejected = 0;
 
-        for (const q of verified) {
+        const tryAcceptUnique = (q: GeneratedMcqItem): boolean => {
+          const hash = computeNormalizedQuestionHash(q.question);
+          if (seenHashes.has(hash)) {
+            stageDuplicatesRemoved += 1;
+            exactDuplicatesRejected += 1;
+            stats.duplicateRejectedCount += 1;
+            rejectedDuplicateRecords.push({
+              question: q.question,
+              correctAnswerText: q.correctAnswerText,
+            });
+            this.pushStageLog(
+              stage,
+              'warn',
+              `Rejected duplicate MCQ (EXACT_HASH): "${String(q.question || '').slice(0, 100)}"`
+            );
+            return false;
+          }
           const dupCheck = checkQuestionDuplicate(
             q.question,
             uniqueBatch,
             existingDbRecords,
-            q.correctAnswerText
+            q.correctAnswerText,
+            q.options
           );
           if (dupCheck.isDuplicate) {
-            duplicatesRemoved += 1;
-            continue;
+            stageDuplicatesRemoved += 1;
+            if (dupCheck.reason === 'EXACT') exactDuplicatesRejected += 1;
+            else semanticDuplicatesRejected += 1;
+            stats.duplicateRejectedCount += 1;
+            rejectedDuplicateRecords.push({
+              question: q.question,
+              correctAnswerText: q.correctAnswerText,
+            });
+            this.pushStageLog(
+              stage,
+              'warn',
+              `Rejected duplicate MCQ (${dupCheck.reason || 'DUPLICATE'}): "${String(q.question || '').slice(0, 90)}" matched "${String(dupCheck.matchedQuestion || '').slice(0, 70)}"`
+            );
+            return false;
           }
+          seenHashes.add(hash);
           uniqueBatch.push({
             ...q,
-            normalizedQuestionHash: computeNormalizedQuestionHash(q.question),
+            normalizedQuestionHash: hash,
             conceptFingerprint: computeConceptFingerprint(q.question, q.correctAnswerText),
             duplicateCheckStatus: 'passed',
           });
+          return true;
+        };
+
+        for (const q of verified) {
+          if (uniqueBatch.length >= cfg.questionCount) break;
+          tryAcceptUnique(q);
         }
 
-        if (uniqueBatch.length === 0) {
-          throw new Error(
-            `All ${verified.length} verified MCQs matched existing questions in the database (100% duplicate).`
+        // Intelligent Top-Up loop for duplicates removed (controlled surplus + candidate budget cap)
+        const configuredMaxDedupRounds = Number(process.env.MCQ_MAX_TOPUP_ROUNDS);
+        const MAX_DEDUP_REGEN_ROUNDS =
+          Number.isFinite(configuredMaxDedupRounds) && configuredMaxDedupRounds >= 1
+            ? Math.min(10, Math.floor(configuredMaxDedupRounds))
+            : 5;
+        const configuredMaxDedupMultiplier = Number(process.env.MCQ_MAX_CANDIDATE_MULTIPLIER);
+        const maxDedupCandidateBudget = Math.max(
+          cfg.questionCount + 15,
+          Math.ceil(
+            cfg.questionCount *
+              (Number.isFinite(configuredMaxDedupMultiplier) && configuredMaxDedupMultiplier >= 1.5
+                ? Math.min(4, configuredMaxDedupMultiplier)
+                : 2.5)
+          )
+        );
+        const dedupSurplusRatio = Math.max(
+          0.15,
+          Math.min(0.6, Number(process.env.MCQ_TOPUP_SURPLUS_RATIO) || 0.4)
+        );
+        let dedupRegenRound = 0;
+        while (uniqueBatch.length < cfg.questionCount && dedupRegenRound < MAX_DEDUP_REGEN_ROUNDS) {
+          if (ctx.stopped) throw new Error('Workflow stopped by administrator.');
+          const remainingBudget = maxDedupCandidateBudget - stats.generatedCount;
+          if (remainingBudget <= 0) {
+            this.pushStageLog(
+              stage,
+              'warn',
+              `Candidate safety limit reached (${stats.generatedCount}/${maxDedupCandidateBudget}) during deduplication top-up.`
+            );
+            break;
+          }
+          dedupRegenRound += 1;
+          stats.regenerationRounds += 1;
+          const missing = cfg.questionCount - uniqueBatch.length;
+          const controlledSurplus = Math.min(6, Math.max(2, Math.ceil(missing * dedupSurplusRatio)));
+          const requestCount = Math.max(1, Math.min(remainingBudget, missing + controlledSurplus));
+          stage.progress = Math.min(92, 45 + dedupRegenRound * 9);
+          stage.currentOperation = `Top-up Required: regenerating ${requestCount} unique replacement candidate(s) for ${missing} missing MCQ(s) (round ${dedupRegenRound}/${MAX_DEDUP_REGEN_ROUNDS})`;
+          this.pushStageLog(
+            stage,
+            'warn',
+            `Duplicate removal left ${uniqueBatch.length}/${cfg.questionCount} unique MCQs (${stageDuplicatesRemoved} duplicates rejected). Requesting ${requestCount} replacement candidates (needed ${missing} + surplus ${requestCount - missing}, round ${dedupRegenRound}/${MAX_DEDUP_REGEN_ROUNDS})...`
           );
+          await this.persistAndEmit(snapshot, 'agent.progress', stageKey, {
+            progress: stage.progress,
+            operation: stage.currentOperation,
+            phaseStatus: 'Top-up Required',
+            requestedQuestions: cfg.questionCount,
+            generatedCandidates: stats.generatedCount,
+            validQuestions: uniqueBatch.length,
+            rejectedQuestions: stats.invalidRejectedCount + stageDuplicatesRemoved,
+            replacementQuestions: stats.additionalGeneratedCount,
+            remainingQuestions: missing,
+            retryCount: stats.regenerationRounds,
+            uniqueSoFar: uniqueBatch.length,
+            missingCount: missing,
+            regenerationRound: dedupRegenRound,
+          });
+
+          const existingForPrompt: ExistingDbQuestionRecord[] = [
+            ...existingDbRecords,
+            ...uniqueBatch.map((q) => ({ question: q.question, correctAnswerText: q.correctAnswerText })),
+            ...rejectedDuplicateRecords,
+          ];
+          const replacements = await this.generateShortfallMcqs(
+            snapshot,
+            ctx,
+            requestCount,
+            stats.regenerationRounds + 1,
+            existingForPrompt
+          );
+          stats.additionalGeneratedCount += replacements.length;
+          stats.generatedCount += replacements.length;
+
+          if (replacements.length === 0) {
+            break;
+          }
+
+          for (const rep of replacements) {
+            if (uniqueBatch.length >= cfg.questionCount) break;
+            const check = this.validateSingleMcqForStage(rep, cfg, ctx, uniqueBatch);
+            if (!check.valid || !check.normalized) {
+              stats.invalidRejectedCount += 1;
+              this.pushStageLog(
+                stage,
+                'warn',
+                `Rejected dedup replacement MCQ: "${String(rep?.question || '').slice(0, 100)}" — Reason: ${check.reasons.join('; ')}`
+              );
+              continue;
+            }
+            tryAcceptUnique(check.normalized);
+          }
         }
 
-        ctx.deduplicatedMcqs = uniqueBatch;
+        // Strict exact-count trim & partial-preservation gate
+        const finalUniqueBatch = uniqueBatch.slice(0, cfg.questionCount);
+        stats.finalUniqueCount = finalUniqueBatch.length;
+        stats.validCount = Math.max(stats.validCount, finalUniqueBatch.length);
+        const missingAfterDedup = Math.max(0, cfg.questionCount - finalUniqueBatch.length);
+
+        if (finalUniqueBatch.length !== cfg.questionCount) {
+          if (cfg.allowPartialStaging && finalUniqueBatch.length > 0) {
+            this.pushStageLog(
+              stage,
+              'warn',
+              `Preserving ${finalUniqueBatch.length}/${cfg.questionCount} verified unique MCQ(s) after ${dedupRegenRound} top-up round(s) (${exactDuplicatesRejected} exact dupes, ${semanticDuplicatesRejected} semantic dupes). Remaining ${missingAfterDedup} will be generated via targeted recovery without losing accepted questions.`
+            );
+          } else {
+            throw new Error(
+              `Exact question count enforcement failed after deduplication: requested ${cfg.questionCount}, obtained ${finalUniqueBatch.length} unique valid MCQ(s) after ${dedupRegenRound} regeneration round(s) (generated: ${stats.generatedCount}, exact duplicates: ${exactDuplicatesRejected}, semantic duplicates: ${semanticDuplicatesRejected}, invalid rejected: ${stats.invalidRejectedCount}, additional generated: ${stats.additionalGeneratedCount}). Batch failed safely with 0 questions staged.`
+            );
+          }
+        }
+
+        ctx.deduplicatedMcqs = finalUniqueBatch;
 
         await completeStage(
-          uniqueBatch.length,
-          `Retained ${uniqueBatch.length} unique MCQs (${duplicatesRemoved} duplicates removed)`,
+          finalUniqueBatch.length,
+          `Confirmed ${finalUniqueBatch.length}/${cfg.questionCount} unique MCQs (${exactDuplicatesRejected} exact dupes, ${semanticDuplicatesRejected} semantic dupes, ${stats.additionalGeneratedCount} regenerated)`,
           {
-            uniqueCount: uniqueBatch.length,
-            duplicatesRemoved,
+            requestedCount: cfg.questionCount,
+            generatedCount: stats.generatedCount,
+            validCount: stats.validCount,
+            duplicateRejectedCount: stats.duplicateRejectedCount,
+            exactDuplicatesRejected,
+            semanticDuplicatesRejected,
+            invalidRejectedCount: stats.invalidRejectedCount,
+            additionalGeneratedCount: stats.additionalGeneratedCount,
+            finalUniqueCount: finalUniqueBatch.length,
+            uniqueCount: finalUniqueBatch.length,
+            missingCount: missingAfterDedup,
+            partialPreserved: missingAfterDedup > 0,
+            duplicatesRemoved: stageDuplicatesRemoved,
             comparedAgainstDbCount: existingDbRecords.length,
           },
           {
             destStageKey: 'database_uploader',
             dataType: 'Deduplicated Questions',
-            recordCount: uniqueBatch.length,
-            summary: `${uniqueBatch.length} unique MCQs ready for staging insertion`,
+            recordCount: finalUniqueBatch.length,
+            summary: `Exactly ${finalUniqueBatch.length}/${cfg.questionCount} unique valid MCQs ready for staging insertion`,
           }
         );
         break;
       }
 
       case 'database_uploader': {
+        const stats = this.ensureGenerationStats(ctx, cfg.questionCount);
         const toInsert = ctx.deduplicatedMcqs;
         stage.inputCount = toInsert.length;
-        stage.currentOperation = `Inserting ${toInsert.length} MCQ(s) into PostgreSQL staging`;
-        stage.inputSummary = { uniqueCount: toInsert.length, targetStatus: 'staging' };
-        this.pushStageLog(stage, 'info', `Starting transactional insert of ${toInsert.length} staging MCQs...`);
+        stage.currentOperation = `Running pre-staging verification & inserting ${toInsert.length} MCQ(s) into PostgreSQL staging`;
+        stage.inputSummary = {
+          requestedCount: cfg.questionCount,
+          uniqueCount: toInsert.length,
+          targetStatus: 'staging',
+        };
+        this.pushStageLog(
+          stage,
+          'info',
+          `Running final pre-staging gate (exact count ${cfg.questionCount}, 0 duplicates, valid options/answers/metadata)...`
+        );
         await this.persistAndEmit(snapshot, 'agent.started', stageKey, {
           operation: stage.currentOperation,
         });
+
+        // PRE-STAGING FINAL VERIFICATION GATE (MANDATORY)
+        const expectedStageTarget = cfg.allowPartialStaging ? toInsert?.length ?? 0 : cfg.questionCount;
+        if (
+          !Array.isArray(toInsert) ||
+          toInsert.length === 0 ||
+          toInsert.length > cfg.questionCount ||
+          (!cfg.allowPartialStaging && toInsert.length !== cfg.questionCount)
+        ) {
+          throw new Error(
+            `Pre-staging exact count gate failed: requested ${cfg.questionCount} questions, received ${toInsert?.length ?? 0}. Aborting staging write (0 staged).`
+          );
+        }
+        await ensureQuestionIntegritySchema();
+
+        const preStageHashSet = new Set<string>();
+        const preStageHashes: string[] = [];
+        const preStageChecked: GeneratedMcqItem[] = [];
+        for (let i = 0; i < toInsert.length; i++) {
+          const q = toInsert[i];
+          const strictRes = validateMcqCompletenessAndConsistency({
+            question: q.question,
+            options: q.options,
+            correctAnswer: q.correctAnswer,
+            explanation: q.explanation,
+            language: cfg.language,
+          });
+          if (!strictRes.valid) {
+            throw new Error(
+              `Pre-staging quality gate failed at question #${i + 1}: ${strictRes.reasons.join('; ')}. Aborting staging write (0 staged).`
+            );
+          }
+          const qHash = q.normalizedQuestionHash || computeNormalizedQuestionHash(q.question);
+          if (preStageHashSet.has(qHash)) {
+            throw new Error(
+              `Pre-staging duplicate gate failed: intra-batch duplicate hash detected at question #${i + 1}. Aborting staging write (0 staged).`
+            );
+          }
+          const intraDup = checkQuestionDuplicate(q.question, preStageChecked, [], q.correctAnswerText, q.options);
+          if (intraDup.isDuplicate) {
+            throw new Error(
+              `Pre-staging duplicate gate failed (${intraDup.reason || 'DUPLICATE'}) at question #${i + 1}. Aborting staging write (0 staged).`
+            );
+          }
+          preStageHashSet.add(qHash);
+          preStageHashes.push(qHash);
+          preStageChecked.push(q);
+        }
 
         const insertedIds: number[] = [];
         const client = await pool.connect();
         try {
           await client.query('BEGIN');
+
+          // Serialize concurrent staging runs for the same lesson/unit without destructive DDL
+          const lockKey = `tnpsc_qb_stage:${String(cfg.subject || '').toLowerCase()}:${cfg.unitId}:${String(cfg.lessonTitle || '').toLowerCase()}`;
+          await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [lockKey]);
+
+          // Transactional DB uniqueness guard against concurrent runs
+          const collisionRes = await client.query(
+            `SELECT normalized_question_hash
+             FROM questions
+             WHERE normalized_question_hash = ANY($1::text[])
+               AND status IN ('staging', 'published')
+             LIMIT 1`,
+            [preStageHashes]
+          );
+          if (collisionRes.rows.length > 0) {
+            throw new Error(
+              `Transactional uniqueness guard blocked staging: duplicate normalized_question_hash already exists in PostgreSQL (staging/published). Rolled back cleanly with 0 staged.`
+            );
+          }
+
           for (let i = 0; i < toInsert.length; i++) {
             const q = toInsert[i];
             const difficultyNorm =
@@ -1789,6 +2485,37 @@ class AiWorkflowOrchestratorService {
             );
             insertedIds.push(Number(ins.rows[0].id));
           }
+
+          if (insertedIds.length !== expectedStageTarget) {
+            throw new Error(
+              `Transactional insert count mismatch: expected ${expectedStageTarget}, inserted ${insertedIds.length}. Rolling back.`
+            );
+          }
+
+          const fpLessonKey = buildLessonKey({
+            category: cfg.category,
+            subject: cfg.subject,
+            standard: cfg.standard,
+            unitId: cfg.unitId,
+            lessonId: cfg.lessonId,
+            lessonTitle: cfg.lessonTitle,
+            language: cfg.language,
+          });
+          await recordLessonQuestionFingerprints(
+            fpLessonKey,
+            cfg.lessonTitle,
+            cfg.language,
+            preStageChecked.map((q, idx) => ({
+              questionId: insertedIds[idx] ?? null,
+              question: q.question,
+              correctAnswerText: q.correctAnswerText,
+              topic: q.topic,
+              normalizedQuestionHash: q.normalizedQuestionHash,
+              conceptFingerprint: q.conceptFingerprint,
+            })),
+            client
+          );
+
           await client.query('COMMIT');
         } catch (err) {
           await client.query('ROLLBACK');
@@ -1797,56 +2524,97 @@ class AiWorkflowOrchestratorService {
           client.release();
         }
 
+        stats.stagedCount = insertedIds.length;
         snapshot.stagedQuestionIds = insertedIds;
         invalidateCachePrefix('metrics:questions:');
 
         await this.persistAndEmit(snapshot, 'staging.uploaded', stageKey, {
+          requestedCount: cfg.questionCount,
+          generatedCount: stats.generatedCount,
+          validCount: stats.validCount,
+          duplicateRejectedCount: stats.duplicateRejectedCount,
+          invalidRejectedCount: stats.invalidRejectedCount,
+          additionalGeneratedCount: stats.additionalGeneratedCount,
+          finalUniqueCount: stats.finalUniqueCount,
           stagedCount: insertedIds.length,
           stagedQuestionIds: insertedIds,
         });
 
         await completeStage(
           insertedIds.length,
-          `Committed ${insertedIds.length} MCQ record(s) with status='staging'`,
-          { stagedCount: insertedIds.length, stagedQuestionIds: insertedIds },
+          `Committed exactly ${insertedIds.length}/${cfg.questionCount} unique MCQ record(s) with status='staging'`,
+          {
+            requestedCount: cfg.questionCount,
+            generatedCount: stats.generatedCount,
+            validCount: stats.validCount,
+            duplicateRejectedCount: stats.duplicateRejectedCount,
+            invalidRejectedCount: stats.invalidRejectedCount,
+            additionalGeneratedCount: stats.additionalGeneratedCount,
+            finalUniqueCount: stats.finalUniqueCount,
+            stagedCount: insertedIds.length,
+            stagedQuestionIds: insertedIds,
+          },
           {
             destStageKey: 'postgresql_staging',
             dataType: 'Database Records',
             recordCount: insertedIds.length,
-            summary: `${insertedIds.length} records committed to PostgreSQL questions (staging)`,
+            summary: `Exactly ${insertedIds.length}/${cfg.questionCount} unique records committed to PostgreSQL questions (staging)`,
           }
         );
         break;
       }
 
       case 'postgresql_staging': {
+        const stats = this.ensureGenerationStats(ctx, cfg.questionCount);
         const ids = snapshot.stagedQuestionIds;
         stage.inputCount = ids.length;
         stage.currentOperation = 'Verifying committed staging records in PostgreSQL';
-        stage.inputSummary = { expectedStagedCount: ids.length };
-        this.pushStageLog(stage, 'info', `Verifying ${ids.length} committed staging row(s) in PostgreSQL...`);
+        stage.inputSummary = { expectedStagedCount: cfg.questionCount, submittedIdsCount: ids.length };
+        this.pushStageLog(
+          stage,
+          'info',
+          `Verifying exactly ${cfg.questionCount} committed staging row(s) in PostgreSQL...`
+        );
         await this.persistAndEmit(snapshot, 'agent.started', stageKey, {
           operation: stage.currentOperation,
         });
 
+        const expectedConfirmCount = cfg.allowPartialStaging
+          ? Math.max(1, ctx.deduplicatedMcqs.length)
+          : cfg.questionCount;
         const verifyRes = await pool.query(
           `SELECT COUNT(*)::int AS cnt FROM questions WHERE id = ANY($1::int[]) AND status = 'staging'`,
           [ids]
         );
         const confirmedCount = Number(verifyRes.rows[0]?.cnt || 0);
-        if (confirmedCount <= 0) {
-          throw new Error('PostgreSQL staging verification found 0 committed staging questions.');
+        if (confirmedCount !== expectedConfirmCount) {
+          throw new Error(
+            `PostgreSQL staging exact-count verification failed: expected ${expectedConfirmCount}, confirmed ${confirmedCount} staged row(s).`
+          );
         }
+
+        stats.stagedCount = confirmedCount;
 
         await completeStage(
           confirmedCount,
-          `Confirmed ${confirmedCount} staged MCQ(s) safely isolated from live website`,
-          { confirmedStagingCount: confirmedCount, questionIds: ids },
+          `Confirmed exactly ${confirmedCount}/${cfg.questionCount} staged MCQ(s) safely isolated from live website`,
+          {
+            requestedCount: cfg.questionCount,
+            generatedCount: stats.generatedCount,
+            validCount: stats.validCount,
+            duplicateRejectedCount: stats.duplicateRejectedCount,
+            invalidRejectedCount: stats.invalidRejectedCount,
+            additionalGeneratedCount: stats.additionalGeneratedCount,
+            finalUniqueCount: stats.finalUniqueCount,
+            stagedCount: confirmedCount,
+            confirmedStagingCount: confirmedCount,
+            questionIds: ids,
+          },
           {
             destStageKey: 'admin_review',
             dataType: 'Staging Review Batch',
             recordCount: confirmedCount,
-            summary: `${confirmedCount} staged MCQs queued for mandatory Admin Review & Approval`,
+            summary: `Exactly ${confirmedCount}/${cfg.questionCount} staged MCQs queued for mandatory Admin Review & Approval`,
           }
         );
         break;
@@ -1934,28 +2702,43 @@ class AiWorkflowOrchestratorService {
   }
 
   /**
-   * Stop a workflow permanently.
+   * Stop a workflow permanently (idempotent; propagates AbortSignal immediately).
    */
-  async stopWorkflow(workflowId: string): Promise<WorkflowRunSnapshot> {
+  async stopWorkflow(workflowId: string, reason = 'Stopped by administrator'): Promise<WorkflowRunSnapshot> {
     const snapshot = await this.getWorkflow(workflowId);
     if (!snapshot) throw new Error('Workflow not found.');
+    // Never turn an already completed workflow into stopped
+    if (snapshot.status === 'completed' || snapshot.status === 'stopped') {
+      return snapshot;
+    }
     const ctx = this.runtimes.get(workflowId);
     if (ctx) {
       ctx.stopped = true;
       ctx.paused = false;
+      try {
+        if (!ctx.abortController.signal.aborted) {
+          ctx.abortController.abort(new Error(reason));
+        }
+      } catch {
+        // ignore abort error
+      }
       const waiters = ctx.resumeWaiters.splice(0);
       waiters.forEach((fn) => fn());
     }
     const stage = this.getStage(snapshot, snapshot.currentStageKey);
     if (stage.status === 'RUNNING' || stage.status === 'PAUSED') {
       stage.status = 'IDLE';
-      stage.currentOperation = 'Stopped by administrator';
-      this.pushStageLog(stage, 'warn', 'Workflow stopped by administrator.');
+      stage.currentOperation = reason;
+      stage.completedAt = new Date().toISOString();
+      if (stage.startedAt) {
+        stage.durationMs = Math.max(1, Date.now() - new Date(stage.startedAt).getTime());
+      }
+      this.pushStageLog(stage, 'warn', reason);
     }
     snapshot.status = 'stopped';
     snapshot.completedAt = new Date().toISOString();
     await this.persistAndEmit(snapshot, 'workflow.stopped', snapshot.currentStageKey, {
-      reason: 'Stopped by administrator',
+      reason,
     });
     return snapshot;
   }
@@ -2061,7 +2844,11 @@ class AiWorkflowOrchestratorService {
       let restoredTextbookContent = snapshot.config.customText || '';
       const restoredPages: number[] = Array.isArray(readerOut?.pages) ? readerOut.pages : [];
       if (
-        failedStage.key === 'gemini_mcq_generator' &&
+        (failedStage.key === 'gemini_mcq_generator' ||
+          failedStage.key === 'quality_verifier' ||
+          failedStage.key === 'duplicate_detector' ||
+          failedStage.key === 'database_uploader' ||
+          failedStage.key === 'postgresql_staging') &&
         restoredTextbookContent.length < 40 &&
         reconstructedTextbook?.textbookId &&
         restoredPages.length > 0
@@ -2084,6 +2871,7 @@ class AiWorkflowOrchestratorService {
       ctx = {
         paused: false,
         stopped: false,
+        abortController: new AbortController(),
         resumeWaiters: [],
         parsedTopics: reconstructedSyllabus?.topics || [snapshot.config.lessonTitle],
         resolvedTextbook: reconstructedTextbook,
@@ -2095,8 +2883,16 @@ class AiWorkflowOrchestratorService {
         textbookContent: restoredTextbookContent,
         extractedChunkCount: Number(readerOut?.chunkCount || restoredPages.length || 0),
         generatedMcqs: checkpointMcqs,
-        verifiedMcqs: [],
-        deduplicatedMcqs: [],
+        verifiedMcqs:
+          failedStage.key === 'duplicate_detector' ||
+          failedStage.key === 'database_uploader' ||
+          failedStage.key === 'postgresql_staging'
+            ? checkpointMcqs
+            : [],
+        deduplicatedMcqs:
+          failedStage.key === 'database_uploader' || failedStage.key === 'postgresql_staging'
+            ? checkpointMcqs
+            : [],
         hooks,
       };
       this.runtimes.set(workflowId, ctx);
@@ -2109,7 +2905,10 @@ class AiWorkflowOrchestratorService {
         (failedStage.key === 'ai_syllabus_mapping' && Boolean(reconstructedTextbook)) ||
         (failedStage.key === 'lesson_mapping' && Boolean(reconstructedTextbook && reconstructedSyllabus)) ||
         (failedStage.key === 'textbook_reader' && Boolean(reconstructedTextbook && reconstructedSyllabus && reconstructedLesson)) ||
-        (failedStage.key === 'gemini_mcq_generator' && Boolean(reconstructedTextbook && reconstructedSyllabus && reconstructedLesson && ctx.textbookContent.length >= 40));
+        (failedStage.key === 'gemini_mcq_generator' && Boolean(reconstructedTextbook && reconstructedSyllabus && reconstructedLesson && ctx.textbookContent.length >= 40)) ||
+        (failedStage.key === 'quality_verifier' && checkpointMcqs.length > 0) ||
+        (failedStage.key === 'duplicate_detector' && checkpointMcqs.length > 0) ||
+        ((failedStage.key === 'database_uploader' || failedStage.key === 'postgresql_staging') && checkpointMcqs.length > 0);
 
       if (!canResumeDirectly) {
         startStageKey = 'admin_input';
@@ -2122,6 +2921,7 @@ class AiWorkflowOrchestratorService {
     } else {
       ctx.stopped = false;
       ctx.paused = false;
+      ctx.abortController = new AbortController();
       if (hooks) ctx.hooks = hooks;
     }
 
@@ -2140,137 +2940,478 @@ class AiWorkflowOrchestratorService {
   }
 
   /**
-   * Explicit Admin Approval Gate:
-   * Only this method can trigger Stage 10 (Publishing Agent) and Stage 11 (Live Website).
+   * Evaluates a single DB question row for Stage 12 approval & Stage 13 publishing eligibility.
+   * Rejects any question missing text, 4 non-empty options, valid correct answer (0..3),
+   * mandatory explanation, or already marked rejected.
    */
-  async approveAndPublish(workflowId: string, adminUser: string): Promise<WorkflowRunSnapshot> {
-    const snapshot = await this.getWorkflow(workflowId);
-    if (!snapshot) throw new Error('Workflow not found.');
-    if (snapshot.status !== 'awaiting_approval') {
-      throw new Error(`Workflow is not awaiting approval (current state: "${snapshot.status}").`);
+  private evaluateQuestionEligibility(row: any): {
+    eligible: boolean;
+    reasons: string[];
+    options: string[];
+    correctAnswer: number;
+    explanation: string;
+  } {
+    const reasons: string[] = [];
+    const status = String(row.status || '').toLowerCase();
+    const qText = String(row.question_text ?? row.question ?? '').trim();
+    const rawOpts = Array.isArray(row.options)
+      ? row.options
+      : typeof row.options === 'string'
+      ? (() => {
+          try {
+            const p = JSON.parse(row.options);
+            return Array.isArray(p) ? p : [];
+          } catch {
+            return [];
+          }
+        })()
+      : [];
+    const options = rawOpts.map((o: any) => String(o ?? '').trim());
+    const correctAnswer = Number(row.correct_answer);
+    const explanation = String(row.explanation || '').trim();
+
+    if (status === 'rejected') reasons.push('Question was already rejected.');
+    if (!qText || qText.length < 5) reasons.push('Question text is missing or too short.');
+    if (options.length !== 4 || options.some((o: string) => !o)) {
+      reasons.push('Question must have 4 non-empty options (A, B, C, D).');
     }
-    const stagedIds = snapshot.stagedQuestionIds;
-    if (!Array.isArray(stagedIds) || stagedIds.length === 0) {
-      throw new Error('No staged questions exist to publish.');
+    if (!Number.isInteger(correctAnswer) || correctAnswer < 0 || correctAnswer > 3) {
+      reasons.push('Valid correct answer index (0–3) is missing.');
+    }
+    if (!explanation || explanation.length < 5) {
+      reasons.push('Mandatory explanation is missing.');
     }
 
-    // Complete Stage 9: Admin Review & Approval
+    return {
+      eligible: reasons.length === 0,
+      reasons,
+      options,
+      correctAnswer: Number.isInteger(correctAnswer) ? correctAnswer : -1,
+      explanation,
+    };
+  }
+
+  /**
+   * Lists workflows currently awaiting Admin approval or with PUBLISH_FAILED status.
+   */
+  async getPendingApprovalBatches(limit = 20): Promise<BatchApprovalSummary[]> {
+    await this.ensureSchema();
+    const res = await pool.query(
+      `SELECT * FROM ai_workflow_runs
+       WHERE status IN ('awaiting_approval', 'publishing', 'failed')
+       ORDER BY updated_at DESC
+       LIMIT $1`,
+      [Math.min(50, Math.max(1, limit))]
+    );
+    const summaries: BatchApprovalSummary[] = [];
+    for (const row of res.rows) {
+      const snap = this.rowToSnapshot(row);
+      if (
+        snap.stagedQuestionIds.length > 0 &&
+        (snap.status === 'awaiting_approval' ||
+          snap.approvalSummary?.publishingStatus === 'PUBLISH_FAILED' ||
+          snap.approvalSummary?.publishingStatus === 'APPROVED')
+      ) {
+        if (snap.approvalSummary) summaries.push(snap.approvalSummary);
+      }
+    }
+    return summaries;
+  }
+
+  /**
+   * Retrieves all generated/staged questions for a specific workflow batch,
+   * with full answers, explanations, and per-question approval eligibility checks.
+   */
+  async getBatchQuestionsForReview(workflowId: string): Promise<{
+    batchId: string;
+    workflowId: string;
+    approvalSummary: BatchApprovalSummary;
+    questions: BatchQuestionReviewItem[];
+  }> {
+    const snapshot = await this.getWorkflow(workflowId);
+    if (!snapshot) throw new Error('Workflow batch not found.');
+    const ids = Array.from(
+      new Set([...(snapshot.stagedQuestionIds || []), ...(snapshot.publishedQuestionIds || [])])
+    ).filter((n) => Number.isInteger(Number(n)));
+
+    let questions: BatchQuestionReviewItem[] = [];
+    if (ids.length > 0) {
+      const res = await pool.query(
+        `SELECT id, question_text, options, correct_answer, explanation,
+                category, subject, standard_id, unit_id, lesson_title,
+                topic, difficulty, language, status
+         FROM questions
+         WHERE id = ANY($1::int[])
+         ORDER BY id ASC`,
+        [ids]
+      );
+      questions = res.rows.map((r: any) => {
+        const check = this.evaluateQuestionEligibility(r);
+        return {
+          id: Number(r.id),
+          question: String(r.question_text || ''),
+          options: check.options,
+          correctAnswer: check.correctAnswer,
+          explanation: check.explanation,
+          category: String(r.category || snapshot.config.category || ''),
+          subject: String(r.subject || snapshot.config.subject || ''),
+          standard: Number(r.standard_id || snapshot.config.standard || 6),
+          unitId: Number(r.unit_id || snapshot.config.unitId || 1),
+          lessonTitle: String(r.lesson_title || snapshot.config.lessonTitle || ''),
+          topic: r.topic ? String(r.topic) : null,
+          difficulty: String(r.difficulty || 'Moderate'),
+          language: String(r.language || snapshot.config.language || 'english'),
+          status: String(r.status || 'staging'),
+          eligibleForApproval: check.eligible,
+          ineligibleReasons: check.reasons,
+        };
+      });
+    }
+
+    const summary =
+      snapshot.approvalSummary ||
+      this.deriveApprovalSummary(
+        snapshot.workflowId,
+        snapshot.status,
+        snapshot.config,
+        snapshot.stages,
+        snapshot.stagedQuestionIds,
+        snapshot.publishedQuestionIds,
+        snapshot.startedAt
+      );
+
+    return {
+      batchId: summary.batchId,
+      workflowId: snapshot.workflowId,
+      approvalSummary: summary,
+      questions,
+    };
+  }
+
+  /**
+   * Returns live Stage 13 publishing status, batch summary, and execution logs.
+   */
+  async getPublishingStatusAndLogs(workflowId: string): Promise<{
+    batchId: string;
+    workflowId: string;
+    status: WorkflowRunStatus;
+    approvalSummary: BatchApprovalSummary;
+    reviewLogs: StageLogEntry[];
+    publishingLogs: StageLogEntry[];
+    liveWebsiteLogs: StageLogEntry[];
+  }> {
+    const snapshot = await this.getWorkflow(workflowId);
+    if (!snapshot) throw new Error('Workflow batch not found.');
     const reviewStage = this.getStage(snapshot, 'admin_review');
+    const pubStage = this.getStage(snapshot, 'publishing_agent');
+    const liveStage = this.getStage(snapshot, 'live_website');
+    const summary =
+      snapshot.approvalSummary ||
+      this.deriveApprovalSummary(
+        snapshot.workflowId,
+        snapshot.status,
+        snapshot.config,
+        snapshot.stages,
+        snapshot.stagedQuestionIds,
+        snapshot.publishedQuestionIds,
+        snapshot.startedAt
+      );
+    return {
+      batchId: summary.batchId,
+      workflowId: snapshot.workflowId,
+      status: snapshot.status,
+      approvalSummary: summary,
+      reviewLogs: reviewStage.logs || [],
+      publishingLogs: pubStage.logs || [],
+      liveWebsiteLogs: liveStage.logs || [],
+    };
+  }
+
+  /**
+   * Explicit Admin Approval & Idempotent Automatic Publishing Gate:
+   * - Validates every question in this batch (text, 4 options, answer, mandatory explanation, not rejected).
+   * - Only this Admin-authorized method can transition Stage 12 -> Stage 13 (Publishing Agent) -> Stage 14 (Live Website).
+   * - Idempotent: retries after partial/DB failures preserve already-published questions and NEVER duplicate records.
+   */
+  async approveAndPublish(
+    workflowId: string,
+    adminUser: string,
+    options?: {
+      autoPublish?: boolean;
+      retryPublishOnly?: boolean;
+      /** Test-only hook to simulate a mid-publishing failure safely without affecting production behavior */
+      simulatePublishFailure?: boolean;
+    }
+  ): Promise<WorkflowRunSnapshot> {
+    const snapshot = await this.getWorkflow(workflowId);
+    if (!snapshot) throw new Error('Workflow not found.');
+
+    const pubStageExisting = this.getStage(snapshot, 'publishing_agent');
+    const reviewStageExisting = this.getStage(snapshot, 'admin_review');
+    const isRetryAfterFailure =
+      pubStageExisting.status === 'FAILED' ||
+      (reviewStageExisting.status === 'COMPLETED' && snapshot.status !== 'completed');
+
+    if (snapshot.status === 'completed' && !options?.retryPublishOnly) {
+      // Idempotent guard: already completely published — return current snapshot without duplicating
+      return snapshot;
+    }
+
+    if (snapshot.status !== 'awaiting_approval' && !isRetryAfterFailure && !options?.retryPublishOnly) {
+      throw new Error(`Workflow is not awaiting approval (current state: "${snapshot.status}").`);
+    }
+
+    const batchId = snapshot.batchId || this.formatBatchId(snapshot.workflowId, snapshot.startedAt);
+    const stagedIds = Array.from(new Set((snapshot.stagedQuestionIds || []).map(Number))).filter(Number.isFinite);
+    if (stagedIds.length === 0) {
+      throw new Error('No staged questions exist in this batch to approve or publish.');
+    }
+
+    // Fetch exact questions belonging ONLY to this batch and strictly verify eligibility
+    const qRes = await pool.query(
+      `SELECT id, question_text, options, correct_answer, explanation, status
+       FROM questions
+       WHERE id = ANY($1::int[])
+       ORDER BY id ASC`,
+      [stagedIds]
+    );
+
+    const alreadyPublishedIds: number[] = [];
+    const eligibleToPublishIds: number[] = [];
+    const ineligibleIds: number[] = [];
+
+    for (const row of qRes.rows) {
+      const id = Number(row.id);
+      const st = String(row.status || '').toLowerCase();
+      if (st === 'published') {
+        alreadyPublishedIds.push(id);
+        continue;
+      }
+      const check = this.evaluateQuestionEligibility(row);
+      if (check.eligible && (st === 'staging' || st === 'approved')) {
+        eligibleToPublishIds.push(id);
+      } else {
+        ineligibleIds.push(id);
+      }
+    }
+
+    const totalEligibleApproved = alreadyPublishedIds.length + eligibleToPublishIds.length;
+    if (totalEligibleApproved === 0) {
+      throw new Error(
+        `No eligible verified questions with valid answers and explanations found in batch ${batchId} (${ineligibleIds.length} excluded).`
+      );
+    }
+
+    // Complete Stage 12: Admin Review & Approval (if not already approved)
+    const reviewStage = this.getStage(snapshot, 'admin_review');
+    const nowIso = new Date().toISOString();
     reviewStage.status = 'COMPLETED';
     reviewStage.progress = 100;
-    reviewStage.outputCount = stagedIds.length;
-    reviewStage.completedAt = new Date().toISOString();
+    reviewStage.outputCount = totalEligibleApproved;
+    reviewStage.completedAt = reviewStage.completedAt || nowIso;
     reviewStage.durationMs = reviewStage.startedAt
       ? Math.max(1, Date.now() - new Date(reviewStage.startedAt).getTime())
       : 1;
-    reviewStage.lastTask = `Approved by ${adminUser} (${stagedIds.length} MCQs)`;
+    reviewStage.lastTask = `Approved by ${adminUser} (${totalEligibleApproved} verified MCQs in ${batchId})`;
     reviewStage.currentOperation = reviewStage.lastTask;
-    reviewStage.outputSummary = { approvedBy: adminUser, approvedCount: stagedIds.length };
-    this.pushStageLog(reviewStage, 'success', `Admin ${adminUser} approved ${stagedIds.length} staged MCQ(s).`);
+    reviewStage.outputSummary = {
+      batchId,
+      approvedBy: adminUser,
+      approvedCount: totalEligibleApproved,
+      ineligibleExcludedCount: ineligibleIds.length,
+      publishingStatus: 'APPROVED' as PublishingExecutionStatus,
+    };
+    this.pushStageLog(
+      reviewStage,
+      'success',
+      `Admin ${adminUser} approved ${totalEligibleApproved} verified MCQ(s) in ${batchId}${
+        ineligibleIds.length > 0 ? ` (${ineligibleIds.length} ineligible excluded)` : ''
+      }.`
+    );
 
     this.upsertPacket(snapshot, {
       sourceStageKey: 'admin_review',
       destStageKey: 'publishing_agent',
       dataType: 'Approval Signal',
-      recordCount: stagedIds.length,
+      recordCount: totalEligibleApproved,
       status: 'delivered',
-      summary: `Approved by ${adminUser} — releasing ${stagedIds.length} MCQs to Publishing Agent`,
+      summary: `${batchId} approved by ${adminUser} — releasing ${totalEligibleApproved} verified MCQs to Publishing Agent`,
     });
 
     snapshot.status = 'publishing';
     snapshot.currentStageKey = 'publishing_agent';
+    snapshot.approvalSummary = this.deriveApprovalSummary(
+      snapshot.workflowId,
+      snapshot.status,
+      snapshot.config,
+      snapshot.stages,
+      snapshot.stagedQuestionIds,
+      snapshot.publishedQuestionIds,
+      snapshot.startedAt
+    );
     await this.persistAndEmit(snapshot, 'agent.completed', 'admin_review', {
+      batchId,
       approvedBy: adminUser,
-      approvedCount: stagedIds.length,
+      approvedCount: totalEligibleApproved,
+      publishingStatus: 'APPROVED',
     });
 
-    // Execute Stage 10: Publishing Agent (real PostgreSQL transaction matching PATCH /api/questions/publish)
+    if (options?.autoPublish === false) {
+      return snapshot;
+    }
+
+    // Execute Stage 13: Publishing Agent (Transaction-safe & idempotent bulk publish)
     const pubStage = this.getStage(snapshot, 'publishing_agent');
     const pubStartMs = Date.now();
     pubStage.status = 'RUNNING';
     pubStage.progress = 20;
-    pubStage.inputCount = stagedIds.length;
+    pubStage.inputCount = totalEligibleApproved;
+    pubStage.errorMessage = null;
     pubStage.startedAt = new Date(pubStartMs).toISOString();
-    pubStage.currentOperation = `Publishing ${stagedIds.length} approved MCQ(s) to live PostgreSQL catalog`;
-    pubStage.inputSummary = { questionIds: stagedIds };
-    this.pushStageLog(pubStage, 'info', `Publishing ${stagedIds.length} approved staging MCQ(s)...`);
+    pubStage.currentOperation = `Publishing ${eligibleToPublishIds.length} approved MCQ(s) from ${batchId} (${alreadyPublishedIds.length} already published)`;
+    pubStage.inputSummary = { batchId, questionIds: eligibleToPublishIds, alreadyPublishedIds };
+    pubStage.outputSummary = {
+      ...(pubStage.outputSummary || {}),
+      batchId,
+      publishingStatus: 'PUBLISHING' as PublishingExecutionStatus,
+      approvedCount: totalEligibleApproved,
+    };
+    this.pushStageLog(
+      pubStage,
+      'info',
+      `Stage 13 Publishing Agent started for ${batchId}: publishing ${eligibleToPublishIds.length} newly approved MCQ(s) (${alreadyPublishedIds.length} already published).`
+    );
     await this.persistAndEmit(snapshot, 'agent.started', 'publishing_agent', {
+      batchId,
       operation: pubStage.currentOperation,
+      publishingStatus: 'PUBLISHING',
     });
 
-    let publishedIds: number[] = [];
+    let newlyPublishedIds: number[] = [];
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
-      const updateRes = await client.query(
-        `UPDATE questions
-         SET status = 'published', updated_at = CURRENT_TIMESTAMP
-         WHERE id = ANY($1::int[]) AND status = 'staging'
-         RETURNING id`,
-        [stagedIds]
-      );
-      publishedIds = updateRes.rows.map((r: any) => Number(r.id));
+      if (options?.simulatePublishFailure) {
+        throw new Error('Simulated Stage 13 database publishing failure (preserves prior published rows).');
+      }
+      if (eligibleToPublishIds.length > 0) {
+        const updateRes = await client.query(
+          `UPDATE questions
+           SET status = 'published', updated_at = CURRENT_TIMESTAMP
+           WHERE id = ANY($1::int[]) AND status IN ('staging', 'approved')
+           RETURNING id`,
+          [eligibleToPublishIds]
+        );
+        newlyPublishedIds = updateRes.rows.map((r: any) => Number(r.id));
+      }
       await client.query('COMMIT');
     } catch (err) {
-      await client.query('ROLLBACK');
+      await client.query('ROLLBACK').catch(() => {});
       const safeErr = this.sanitizeErrorMessage(err);
+      const preservedPublished = Array.from(new Set([...(snapshot.publishedQuestionIds || []), ...alreadyPublishedIds]));
+      const failedIds = eligibleToPublishIds.filter((id) => !preservedPublished.includes(id));
+
+      snapshot.publishedQuestionIds = preservedPublished;
       pubStage.status = 'FAILED';
       pubStage.errorMessage = safeErr;
       pubStage.completedAt = new Date().toISOString();
       pubStage.durationMs = Math.max(1, Date.now() - pubStartMs);
-      this.pushStageLog(pubStage, 'error', safeErr);
+      pubStage.outputCount = preservedPublished.length;
+      pubStage.outputSummary = {
+        batchId,
+        publishingStatus: 'PUBLISH_FAILED' as PublishingExecutionStatus,
+        publishedCount: preservedPublished.length,
+        publishedQuestionIds: preservedPublished,
+        failedPublishing: failedIds.length,
+        failedQuestionIds: failedIds,
+      };
+      this.pushStageLog(
+        pubStage,
+        'error',
+        `Publishing failed for ${batchId}: ${safeErr}. Preserved ${preservedPublished.length} published MCQ(s); ${failedIds.length} remaining can be safely retried without duplicates.`
+      );
       snapshot.status = 'failed';
-      await this.persistAndEmit(snapshot, 'agent.failed', 'publishing_agent', { error: safeErr });
+      snapshot.approvalSummary = this.deriveApprovalSummary(
+        snapshot.workflowId,
+        snapshot.status,
+        snapshot.config,
+        snapshot.stages,
+        snapshot.stagedQuestionIds,
+        snapshot.publishedQuestionIds,
+        snapshot.startedAt
+      );
+      await this.persistAndEmit(snapshot, 'agent.failed', 'publishing_agent', {
+        batchId,
+        error: safeErr,
+        publishingStatus: 'PUBLISH_FAILED',
+        failedQuestionIds: failedIds,
+      });
       throw err;
     } finally {
       client.release();
     }
 
+    const allPublishedIds = Array.from(
+      new Set([...(snapshot.publishedQuestionIds || []), ...alreadyPublishedIds, ...newlyPublishedIds])
+    );
+
+    // Immediately invalidate all student-facing & admin question caches so published MCQs appear live
     invalidateCachePrefix('metrics:questions:');
     cacheService.invalidatePrefix('mcq:');
     cacheService.invalidatePrefix('metrics:questions:');
 
-    snapshot.publishedQuestionIds = publishedIds;
+    snapshot.publishedQuestionIds = allPublishedIds;
     pubStage.status = 'COMPLETED';
     pubStage.progress = 100;
-    pubStage.outputCount = publishedIds.length;
+    pubStage.outputCount = allPublishedIds.length;
     pubStage.completedAt = new Date().toISOString();
     pubStage.durationMs = Math.max(1, Date.now() - pubStartMs);
-    pubStage.lastTask = `Published ${publishedIds.length} MCQ(s) to live student catalog`;
+    pubStage.lastTask = `Published ${allPublishedIds.length} approved MCQ(s) from ${batchId} to live student catalog`;
     pubStage.currentOperation = pubStage.lastTask;
-    pubStage.outputSummary = { publishedCount: publishedIds.length, publishedQuestionIds: publishedIds };
+    pubStage.outputSummary = {
+      batchId,
+      publishingStatus: 'PUBLISHED' as PublishingExecutionStatus,
+      publishedCount: allPublishedIds.length,
+      newlyPublishedCount: newlyPublishedIds.length,
+      publishedQuestionIds: allPublishedIds,
+      failedPublishing: ineligibleIds.length,
+      failedQuestionIds: ineligibleIds,
+    };
     this.pushStageLog(pubStage, 'success', pubStage.lastTask);
 
     this.upsertPacket(snapshot, {
       sourceStageKey: 'publishing_agent',
       destStageKey: 'live_website',
       dataType: 'Published MCQs',
-      recordCount: publishedIds.length,
+      recordCount: allPublishedIds.length,
       status: 'delivered',
-      summary: `${publishedIds.length} MCQs live on TNPSC Aspirant Orbit`,
+      summary: `${allPublishedIds.length} MCQs (${batchId}) live on TNPSC Student Dashboard`,
     });
 
     await this.persistAndEmit(snapshot, 'agent.completed', 'publishing_agent', {
-      publishedCount: publishedIds.length,
-      publishedQuestionIds: publishedIds,
+      batchId,
+      publishingStatus: 'PUBLISHED',
+      publishedCount: allPublishedIds.length,
+      publishedQuestionIds: allPublishedIds,
     });
 
-    // Execute Stage 11: Live Website verification
+    // Execute Stage 14: Live Website verification
     const liveStage = this.getStage(snapshot, 'live_website');
     const liveStartMs = Date.now();
     snapshot.currentStageKey = 'live_website';
     liveStage.status = 'RUNNING';
     liveStage.progress = 50;
-    liveStage.inputCount = publishedIds.length;
+    liveStage.inputCount = allPublishedIds.length;
     liveStage.startedAt = new Date(liveStartMs).toISOString();
-    liveStage.currentOperation = 'Confirming live published visibility';
+    liveStage.currentOperation = 'Confirming live published visibility in Student Dashboard';
     await this.persistAndEmit(snapshot, 'agent.started', 'live_website', {
+      batchId,
       operation: liveStage.currentOperation,
     });
 
     const liveCheck = await pool.query(
       `SELECT COUNT(*)::int AS cnt FROM questions WHERE id = ANY($1::int[]) AND status = 'published'`,
-      [publishedIds]
+      [allPublishedIds]
     );
     const liveCount = Number(liveCheck.rows[0]?.cnt || 0);
 
@@ -2279,17 +3420,33 @@ class AiWorkflowOrchestratorService {
     liveStage.outputCount = liveCount;
     liveStage.completedAt = new Date().toISOString();
     liveStage.durationMs = Math.max(1, Date.now() - liveStartMs);
-    liveStage.lastTask = `${liveCount} MCQ(s) live on TNPSC Student Portal`;
+    liveStage.lastTask = `${liveCount} MCQ(s) (${batchId}) live on TNPSC Student Portal`;
     liveStage.currentOperation = liveStage.lastTask;
-    liveStage.outputSummary = { livePublishedCount: liveCount, publishedQuestionIds: publishedIds };
+    liveStage.outputSummary = {
+      batchId,
+      livePublishedCount: liveCount,
+      publishedQuestionIds: allPublishedIds,
+    };
     this.pushStageLog(liveStage, 'success', liveStage.lastTask);
 
     snapshot.status = 'completed';
     snapshot.completedAt = new Date().toISOString();
+    snapshot.approvalSummary = this.deriveApprovalSummary(
+      snapshot.workflowId,
+      snapshot.status,
+      snapshot.config,
+      snapshot.stages,
+      snapshot.stagedQuestionIds,
+      snapshot.publishedQuestionIds,
+      snapshot.startedAt
+    );
     await this.persistAndEmit(snapshot, 'publishing.completed', 'live_website', {
+      batchId,
+      publishingStatus: 'PUBLISHED',
       publishedCount: liveCount,
-      publishedQuestionIds: publishedIds,
+      publishedQuestionIds: allPublishedIds,
       approvedBy: adminUser,
+      approvalSummary: snapshot.approvalSummary,
     });
 
     return snapshot;
@@ -2353,6 +3510,205 @@ class AiWorkflowOrchestratorService {
     });
 
     return snapshot;
+  }
+
+  private ensureGenerationStats(ctx: WorkflowRuntimeContext, requestedCount: number) {
+    if (!ctx.generationStats) {
+      ctx.generationStats = {
+        requestedCount,
+        generatedCount: 0,
+        validCount: 0,
+        duplicateRejectedCount: 0,
+        invalidRejectedCount: 0,
+        additionalGeneratedCount: 0,
+        finalUniqueCount: 0,
+        stagedCount: 0,
+        regenerationRounds: 0,
+      };
+    } else {
+      ctx.generationStats.requestedCount = requestedCount;
+    }
+    return ctx.generationStats;
+  }
+
+  private async loadExistingDbQuestionsForDedup(
+    cfg: WorkflowStartConfig,
+    ctx: WorkflowRuntimeContext
+  ): Promise<ExistingDbQuestionRecord[]> {
+    const existingRes = await pool.query(
+      `SELECT question_text, options, correct_answer, option_a, option_b, option_c, option_d
+       FROM questions
+       WHERE status IN ('staging', 'published')
+         AND (
+           LOWER(TRIM(lesson_title)) = LOWER(TRIM($1))
+           OR (LOWER(TRIM(category)) = LOWER(TRIM($2)) AND LOWER(TRIM(subject)) = LOWER(TRIM($3)) AND unit_id = $4)
+           OR (LOWER(TRIM(subject)) = LOWER(TRIM($3)) AND unit_id = $4)
+           OR ($5::int IS NOT NULL AND textbook_id = $5)
+           OR ($6::text IS NOT NULL AND LOWER(TRIM(topic)) = LOWER(TRIM($6)))
+         )
+       ORDER BY id DESC
+       LIMIT 2000`,
+      [
+        cfg.lessonTitle,
+        cfg.category,
+        cfg.subject,
+        cfg.unitId,
+        ctx.textbookId ?? null,
+        cfg.topic ? String(cfg.topic).trim() : null,
+      ]
+    );
+
+    return existingRes.rows.map((r: any) => {
+      let opts: string[] = [];
+      if (Array.isArray(r.options)) {
+        opts = r.options.map((o: unknown) => String(o || ''));
+      } else if (typeof r.options === 'string') {
+        try {
+          const parsed = JSON.parse(r.options);
+          if (Array.isArray(parsed)) opts = parsed.map((o: unknown) => String(o || ''));
+        } catch {
+          opts = [];
+        }
+      }
+      if (opts.length < 4) {
+        opts = [r.option_a, r.option_b, r.option_c, r.option_d].map((o) => String(o || ''));
+      }
+      const ansIdx = Number(r.correct_answer);
+      return {
+        question: String(r.question_text || ''),
+        correctAnswerText: Number.isInteger(ansIdx) && opts[ansIdx] ? String(opts[ansIdx]) : undefined,
+      };
+    });
+  }
+
+  private validateSingleMcqForStage(
+    item: GeneratedMcqItem,
+    cfg: WorkflowStartConfig,
+    ctx: WorkflowRuntimeContext,
+    verifiedBatch: GeneratedMcqItem[]
+  ): { valid: boolean; normalized?: GeneratedMcqItem; reasons: string[] } {
+    const options = Array.isArray(item.options) ? item.options.map((o) => String(o || '').trim()) : [];
+    const resolvedAns = resolveCorrectAnswerIndex(item.correctAnswer, options);
+    const strictCheck = validateMcqCompletenessAndConsistency({
+      question: item.question,
+      options,
+      correctAnswer: resolvedAns,
+      explanation: item.explanation,
+      language: cfg.language,
+    });
+    if (!strictCheck.valid) {
+      return { valid: false, reasons: strictCheck.reasons };
+    }
+
+    const validStem = isValidQuestionText(item.question || '');
+    if (!validStem.valid) {
+      return { valid: false, reasons: [validStem.reason || 'Invalid question stem.'] };
+    }
+
+    const audit = auditMcqQuality({
+      question: validStem.normalizedQuestion,
+      options,
+      correctAnswer: resolvedAns,
+      explanation: String(item.explanation || '').trim(),
+      difficulty: item.difficulty || 'Medium',
+      category: cfg.category,
+      subject: cfg.subject,
+      lessonTitle: cfg.lessonTitle,
+      passages: [{ pageNumber: ctx.textbookPages[0] || 1, content: ctx.textbookContent }],
+      existingBatch: verifiedBatch.map((q) => ({
+        question: q.question,
+        options: q.options,
+        correctAnswer: q.correctAnswer,
+        correctAnswerText: q.correctAnswerText,
+      })),
+      existingDbQuestions: [],
+      minAcceptanceScore: 55,
+      language: cfg.language,
+    });
+
+    if (audit.totalScore < 50) {
+      return {
+        valid: false,
+        reasons: audit.rejectionReasons.length > 0 ? audit.rejectionReasons : [`Quality score too low (${audit.totalScore}/100).`],
+      };
+    }
+
+    return {
+      valid: true,
+      reasons: [],
+      normalized: {
+        ...item,
+        question: validStem.normalizedQuestion,
+        options,
+        optionA: options[0],
+        optionB: options[1],
+        optionC: options[2],
+        optionD: options[3],
+        correctAnswer: resolvedAns,
+        correctAnswerText: options[resolvedAns],
+        explanation: String(item.explanation || '').trim(),
+        qualityScore: audit.totalScore,
+        qualityBreakdown: audit.breakdown,
+        validationStatus: 'verified',
+      },
+    };
+  }
+
+  private async generateShortfallMcqs(
+    snapshot: WorkflowRunSnapshot,
+    ctx: WorkflowRuntimeContext,
+    missingCount: number,
+    roundNumber: number,
+    existingForDedup: ExistingDbQuestionRecord[]
+  ): Promise<GeneratedMcqItem[]> {
+    const cfg = snapshot.config;
+    const countToRequest = Math.max(1, missingCount);
+
+    if (ctx.hooks?.mcqGenerator) {
+      return await ctx.hooks.mcqGenerator({
+        config: { ...cfg, questionCount: countToRequest },
+        textbookContent: ctx.textbookContent,
+        topics: ctx.parsedTopics,
+        requestedCount: countToRequest,
+        attempt: roundNumber,
+        existingQuestions: existingForDedup,
+      });
+    }
+
+    const providerName: AIProviderName = cfg.provider || 'gemini';
+    const regenResult = await generateMcqs(
+      {
+        category: cfg.category,
+        standard: cfg.standard,
+        subject: cfg.subject,
+        unitId: cfg.unitId,
+        lessonTitle: cfg.lessonTitle,
+        lessonId: cfg.lessonId,
+        topic: cfg.topic || cfg.lessonTitle,
+        language: cfg.language,
+        difficulty: cfg.difficulty,
+        count: countToRequest,
+        textbookContent: ctx.textbookContent,
+        textbookId: ctx.textbookId ?? undefined,
+        textbookName: ctx.textbookName ?? undefined,
+        sourcePages: ctx.textbookPages,
+        selectedTopics: ctx.parsedTopics,
+        provider: providerName,
+        term: ctx.resolvedTextbook?.term ?? undefined,
+        volume: ctx.resolvedTextbook?.volume ?? undefined,
+        sourcePdf: ctx.textbookName ?? undefined,
+      },
+      undefined,
+      {
+        strictExactCount: false,
+        extraExistingQuestions: existingForDedup,
+        shouldCancel: () => ctx.stopped,
+        signal: ctx.abortController.signal,
+        maxTotalDurationMs: Math.min(240_000, Math.max(75_000, countToRequest * 12_000)),
+      }
+    );
+
+    return regenResult.questions || [];
   }
 }
 

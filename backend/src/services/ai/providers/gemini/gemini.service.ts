@@ -14,13 +14,21 @@ import {
 import {
   getGeminiApiKey,
   getGeminiModel,
+  isVerifiedGeminiModel,
   maskGeminiApiKey,
   resolveGeminiModel,
   persistGeminiEnv,
+  validateGeminiApiKeyFormat,
 } from './gemini.config';
 import { parseGeminiJsonResponse, classifyGeminiError } from './gemini.validator';
+import {
+  extractGeminiSdkResponse,
+  GeminiResponseMetadata,
+} from './geminiResponseHandler';
 import { GeminiRetryService } from './geminiRetryService';
+import { geminiQueueService } from './geminiQueueService';
 import { executeWithCircuitBreaker } from '../../../circuitBreakerService';
+import { decryptTokenValue } from '../../../driveOAuthService';
 import pool from '../../../../db';
 
 export class GeminiProviderService implements IAIProvider {
@@ -89,12 +97,39 @@ export class GeminiProviderService implements IAIProvider {
       };
     }
 
+    const keyCheck = validateGeminiApiKeyFormat(apiKey);
+    if (!keyCheck.valid) {
+      return {
+        success: false,
+        status: 'FAILED',
+        provider: 'Google Gemini',
+        model,
+        message: keyCheck.reason || 'Invalid Gemini API key format.',
+        errorType: 'invalid_api_key',
+        latencyMs: 0,
+      };
+    }
+
+    if (!isVerifiedGeminiModel(model)) {
+      return {
+        success: false,
+        status: 'FAILED',
+        provider: 'Google Gemini',
+        model,
+        message: `Unsupported Gemini model "${model}". Select a verified model (e.g., gemini-3.5-flash, gemini-3.5-flash-lite, gemini-2.5-flash, gemini-2.5-pro).`,
+        errorType: 'unsupported_model',
+        latencyMs: 0,
+      };
+    }
+
     try {
       const genAI = new GoogleGenerativeAI(apiKey);
       const geminiModel = genAI.getGenerativeModel({
         model,
         generationConfig: {
-          maxOutputTokens: 40,
+          // Gemini 3.5 thinking models consume hidden thoughtsTokenCount before visible text;
+          // 512 tokens guarantees the visible confirmation reply is never starved.
+          maxOutputTokens: 512,
           temperature: 0.1,
         },
       });
@@ -167,79 +202,191 @@ export class GeminiProviderService implements IAIProvider {
     return this.getStatus();
   }
 
-  async generateText(prompt: string, options?: AICompletionOptions): Promise<string> {
-    const apiKey = getGeminiApiKey();
+  private readonly modelLastRequestAt = new Map<string, number>();
+
+  private async paceModelRequest(modelName: string, signal?: AbortSignal): Promise<void> {
+    const configuredInterval = Number(process.env.GEMINI_MIN_REQUEST_INTERVAL_MS);
+    const minIntervalMs =
+      Number.isFinite(configuredInterval) && configuredInterval >= 0 ? configuredInterval : 250;
+    if (minIntervalMs <= 0) return;
+
+    const now = Date.now();
+    const last = this.modelLastRequestAt.get(modelName) || 0;
+    const waitMs = last + minIntervalMs - now;
+    if (waitMs > 0) {
+      await new Promise<void>((resolve, reject) => {
+        if (signal?.aborted) {
+          const abortErr = new Error('Gemini request cancelled by administrator.');
+          (abortErr as any).name = 'AbortError';
+          (abortErr as any).retryable = false;
+          return reject(abortErr);
+        }
+        const onAbort = () => {
+          clearTimeout(timer);
+          const abortErr = new Error('Gemini request cancelled by administrator.');
+          (abortErr as any).name = 'AbortError';
+          (abortErr as any).retryable = false;
+          reject(abortErr);
+        };
+        const timer = setTimeout(() => {
+          signal?.removeEventListener('abort', onAbort);
+          resolve();
+        }, waitMs);
+        if (typeof (timer as any).unref === 'function') (timer as any).unref();
+        signal?.addEventListener('abort', onAbort, { once: true });
+      });
+    }
+    this.modelLastRequestAt.set(modelName, Date.now());
+  }
+
+  async generateTextWithMetadata(
+    prompt: string,
+    options?: AICompletionOptions
+  ): Promise<{ text: string; metadata: GeminiResponseMetadata }> {
+    let apiKey = getGeminiApiKey();
+    let primaryModel = getGeminiModel();
+    try {
+      const dbRes = await pool.query('SELECT model, api_key FROM ai_provider_configs WHERE provider = $1', ['gemini']);
+      if (dbRes.rows[0]?.model) primaryModel = resolveGeminiModel(dbRes.rows[0].model);
+      if (dbRes.rows[0]?.api_key) {
+        const rawStored = String(dbRes.rows[0].api_key).trim();
+        let decrypted = rawStored;
+        if (rawStored.startsWith('enc:v1:')) {
+          const [iv, authTag, ciphertext] = rawStored.slice('enc:v1:'.length).split(':');
+          decrypted = iv && authTag && ciphertext ? decryptTokenValue(ciphertext, iv, authTag).trim() : '';
+        }
+        if (decrypted) {
+          apiKey = decrypted;
+          process.env.GEMINI_API_KEY = decrypted;
+        }
+      }
+    } catch {}
+
     if (!apiKey) {
       throw new Error('Google Gemini API key is missing. Set GEMINI_API_KEY in the environment or Admin Settings.');
     }
 
-    let primaryModel = getGeminiModel();
-    try {
-      const dbRes = await pool.query('SELECT model FROM ai_provider_configs WHERE provider = $1', ['gemini']);
-      if (dbRes.rows[0]?.model) primaryModel = resolveGeminiModel(dbRes.rows[0].model);
-    } catch {}
-
     const genAI = new GoogleGenerativeAI(apiKey);
 
-    const execResult = await executeWithCircuitBreaker(
-      { service: 'gemini_api', maxRetries: 0 },
+    // IMPORTANT: GeminiRetryService wraps executeWithCircuitBreaker per individual attempt,
+    // NEVER wrapping the entire multi-retry + backoff sequence inside one 40s-45s breaker timeout.
+    const execResult = await geminiQueueService.enqueue(
       () =>
-        GeminiRetryService.executeWithRetryAndFallback<string>(
+        GeminiRetryService.executeWithRetryAndFallback<{ text: string; metadata: GeminiResponseMetadata }>(
           async (currentModel: string) => {
-        const modelConfig: any = {
-          model: currentModel,
-          generationConfig: {
-            temperature: options?.temperature !== undefined ? options.temperature : 0.4,
-            maxOutputTokens: options?.maxTokens || 8192,
+            await this.paceModelRequest(currentModel, options?.signal);
+
+            return await executeWithCircuitBreaker(
+              { service: 'gemini_api', maxRetries: 0 },
+              async () => {
+                const isThinkingModel = /gemini-3\.[5-9]|gemini-4|gemini-2\.5-pro/i.test(currentModel);
+                const requestedMaxTokens = options?.maxTokens || 8192;
+                const effectiveMaxTokens =
+                  isThinkingModel && options?.responseFormat === 'json'
+                    ? Math.max(requestedMaxTokens, 16384)
+                    : requestedMaxTokens;
+
+                const modelConfig: any = {
+                  model: currentModel,
+                  generationConfig: {
+                    temperature: options?.temperature !== undefined ? options.temperature : 0.4,
+                    maxOutputTokens: effectiveMaxTokens,
+                  },
+                };
+
+                if (options?.systemPrompt) {
+                  modelConfig.systemInstruction = options.systemPrompt;
+                }
+
+                if (options?.responseFormat === 'json') {
+                  modelConfig.generationConfig.responseMimeType = 'application/json';
+                  if (options.responseSchema) {
+                    modelConfig.generationConfig.responseSchema = options.responseSchema;
+                  }
+                }
+
+                const geminiModel = genAI.getGenerativeModel(modelConfig);
+                const envTimeout = Number(process.env.GEMINI_REQUEST_TIMEOUT_MS);
+                const timeoutMs =
+                  options?.timeoutMs && options.timeoutMs > 0
+                    ? options.timeoutMs
+                    : Number.isFinite(envTimeout) && envTimeout >= 5000
+                      ? envTimeout
+                      : 35_000;
+
+                const reqAbortController = new AbortController();
+                const onCallerAbort = () => reqAbortController.abort(options?.signal?.reason || new Error('Cancelled'));
+                if (options?.signal) {
+                  if (options.signal.aborted) {
+                    const abortErr = new Error('Gemini request cancelled by administrator.');
+                    (abortErr as any).name = 'AbortError';
+                    (abortErr as any).retryable = false;
+                    throw abortErr;
+                  }
+                  options.signal.addEventListener('abort', onCallerAbort, { once: true });
+                }
+
+                let timedOut = false;
+                const timer = setTimeout(() => {
+                  timedOut = true;
+                  reqAbortController.abort(new Error(`Timeout after ${timeoutMs}ms`));
+                }, timeoutMs);
+                if (typeof (timer as any).unref === 'function') {
+                  (timer as any).unref();
+                }
+
+                const callStart = Date.now();
+                let result: any;
+                try {
+                  result = await geminiModel.generateContent(prompt, { signal: reqAbortController.signal } as any);
+                } catch (sdkErr: any) {
+                  if (timedOut) {
+                    const tErr = new Error(`Google Gemini API request timed out after ${timeoutMs}ms on model "${currentModel}"`);
+                    (tErr as any).statusCode = 504;
+                    (tErr as any).errorType = 'timeout';
+                    throw tErr;
+                  }
+                  if (options?.signal?.aborted) {
+                    const abortErr = new Error('Gemini request cancelled by administrator.');
+                    (abortErr as any).name = 'AbortError';
+                    (abortErr as any).retryable = false;
+                    throw abortErr;
+                  }
+                  throw sdkErr;
+                } finally {
+                  clearTimeout(timer);
+                  options?.signal?.removeEventListener('abort', onCallerAbort);
+                }
+
+                return extractGeminiSdkResponse(result, currentModel, Date.now() - callStart);
+              }
+            );
           },
-        };
-
-        if (options?.systemPrompt) {
-          modelConfig.systemInstruction = options.systemPrompt;
-        }
-
-        if (options?.responseFormat === 'json') {
-          modelConfig.generationConfig.responseMimeType = 'application/json';
-          if (options.responseSchema) {
-            modelConfig.generationConfig.responseSchema = options.responseSchema;
+          {
+            primaryModel,
+            apiKey,
+            verifyFallbacks: true,
+            signal: options?.signal,
           }
-        }
-
-        const geminiModel = genAI.getGenerativeModel(modelConfig);
-        const timeoutMs = 60000;
-
-        const timeoutPromise = new Promise<never>((_, reject) => {
-          const timer = setTimeout(() => {
-            const tErr = new Error(`Google Gemini API request timed out after ${timeoutMs}ms on model "${currentModel}"`);
-            (tErr as any).statusCode = 504;
-            (tErr as any).errorType = 'timeout';
-            reject(tErr);
-          }, timeoutMs);
-          if (typeof (timer as any).unref === 'function') {
-            (timer as any).unref();
-          }
-        });
-
-        const result = (await Promise.race([
-          geminiModel.generateContent(prompt),
-          timeoutPromise,
-        ])) as any;
-
-        const text = result.response.text().trim();
-
-        if (!text) {
-          throw new Error('Received empty content from Google Gemini API.');
-        }
-
-        return text;
-      },
-      {
-        primaryModel,
-      }
-    )
+        ),
+      options?.signal
     );
 
-    return execResult.data;
+    return {
+      text: execResult.data.text,
+      metadata: {
+        ...execResult.data.metadata,
+        modelName: execResult.modelUsed,
+        isFallback: execResult.isFallback,
+        attempts: execResult.attempts,
+        durationMs: execResult.durationMs,
+      },
+    };
+  }
+
+  async generateText(prompt: string, options?: AICompletionOptions): Promise<string> {
+    const { text } = await this.generateTextWithMetadata(prompt, options);
+    return text;
   }
 
   async generateJson<T>(prompt: string, options?: AICompletionOptions): Promise<T> {

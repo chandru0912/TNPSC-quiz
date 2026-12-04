@@ -248,7 +248,18 @@ export interface ClassifiedGeminiError {
 export function classifyGeminiError(error: any): ClassifiedGeminiError {
   const rawMessage = String(error?.message || '').trim();
   const errMsg = rawMessage.toLowerCase();
-  const status = error?.status || error?.statusCode || (errMsg.includes('503') ? 503 : errMsg.includes('429') ? 429 : errMsg.includes('504') ? 504 : 500);
+
+  // Extract explicit HTTP status WITHOUT defaulting unknown errors to 500
+  let explicitStatus: number | null = null;
+  const rawStatus = Number(error?.status ?? error?.statusCode ?? error?.response?.status);
+  if (Number.isInteger(rawStatus) && rawStatus >= 400 && rawStatus < 600) {
+    explicitStatus = rawStatus;
+  } else {
+    const codeMatch = errMsg.match(/\b(400|401|403|404|408|429|500|502|503|504)\b/);
+    if (codeMatch) {
+      explicitStatus = parseInt(codeMatch[1], 10);
+    }
+  }
 
   // 0. Internal Circuit Breaker Open (never mislabel as Gemini 503 overload)
   if (error?.code === 'SERVICE_CIRCUIT_OPEN' || error?.name === 'CircuitOpenError') {
@@ -261,35 +272,170 @@ export function classifyGeminiError(error: any): ClassifiedGeminiError {
     };
   }
 
-  // Extract Retry-After if available
+  // 0b. Typed GeminiResponseError or GeminiJsonParseError from response/JSON handler
+  if (error?.name === 'GeminiResponseError' || error?.name === 'GeminiJsonParseError') {
+    const isSafety = error?.category === 'safety_blocked' || error?.errorType === 'safety_blocked';
+    return {
+      message: rawMessage
+        ? `Invalid AI response: ${rawMessage}`
+        : 'Invalid AI response: Gemini returned empty or malformed output.',
+      statusCode: error?.statusCode || (isSafety ? 400 : 502),
+      errorType: 'invalid_response',
+      retryable: error?.name === 'GeminiJsonParseError' ? true : Boolean(error?.retryable) && !isSafety,
+    };
+  }
+
+  // Extract Retry-After header (seconds or HTTP-date) or message hint
   let retryAfterSeconds: number | undefined;
-  const retryHeader = error?.headers?.get?.('retry-after') || error?.response?.headers?.['retry-after'];
-  if (retryHeader) {
-    const parsed = parseInt(String(retryHeader), 10);
-    if (!isNaN(parsed) && parsed > 0) {
-      retryAfterSeconds = parsed;
+  const retryHeader =
+    error?.headers?.get?.('retry-after') ??
+    error?.headers?.['retry-after'] ??
+    error?.response?.headers?.get?.('retry-after') ??
+    error?.response?.headers?.['retry-after'] ??
+    error?.retryAfterSeconds;
+  if (retryHeader !== undefined && retryHeader !== null && String(retryHeader).trim() !== '') {
+    const numeric = Number(String(retryHeader).trim());
+    if (Number.isFinite(numeric) && numeric > 0) {
+      retryAfterSeconds = Math.min(60, Math.ceil(numeric));
+    } else {
+      const dateMs = Date.parse(String(retryHeader));
+      if (!Number.isNaN(dateMs)) {
+        const diffSec = Math.ceil((dateMs - Date.now()) / 1000);
+        if (diffSec > 0) retryAfterSeconds = Math.min(60, diffSec);
+      }
     }
   } else {
-    // Try regex match in error message e.g. "retry after 5s"
-    const match = errMsg.match(/retry.*?(?:after|in)\s+(\d+)\s*s/i);
+    const match = errMsg.match(/retry.*?(?:after|in)\s+(\d+(?:\.\d+)?)\s*s/i);
     if (match && match[1]) {
-      retryAfterSeconds = parseInt(match[1], 10);
+      retryAfterSeconds = Math.min(60, Math.ceil(Number(match[1])));
     }
   }
 
-  // 1. Temporary Service Unavailable / High Demand (503, 502, 500)
+  // =========================================================================
+  // PERMANENT / NON-RETRYABLE ERRORS FIRST (never shadowed by default 500)
+  // =========================================================================
+
+  // 1. Missing API Key
+  if (errMsg.includes('missing') && errMsg.includes('api key')) {
+    return {
+      message: 'API key missing. Configure GEMINI_API_KEY in Admin Panel → AI Private Hub.',
+      statusCode: 401,
+      errorType: 'missing_api_key',
+      retryable: false,
+    };
+  }
+
+  // 2. Invalid API Key / Authentication / Permission Denied (401, 403)
   if (
-    status === 503 ||
-    status === 502 ||
-    errMsg.includes('503') ||
-    errMsg.includes('high demand') ||
-    errMsg.includes('service unavailable') ||
-    errMsg.includes('overloaded') ||
-    errMsg.includes('temporarily unavailable') ||
-    errMsg.includes('backend error')
+    errMsg.includes('api_key_invalid') ||
+    errMsg.includes('invalid api key') ||
+    errMsg.includes('api key not valid') ||
+    errMsg.includes('permission_denied') ||
+    errMsg.includes('unregistered project') ||
+    explicitStatus === 401 ||
+    (explicitStatus === 403 && !errMsg.includes('billing')) ||
+    (explicitStatus === 400 && errMsg.includes('key'))
   ) {
     return {
-      message: 'Gemini service temporarily overloaded (503). This model is currently experiencing high demand.',
+      message: 'API key invalid or unauthorized. Verify GEMINI_API_KEY in Google AI Studio or Admin Panel → AI Private Hub.',
+      statusCode: explicitStatus === 403 ? 403 : 401,
+      errorType: 'invalid_api_key',
+      retryable: false,
+    };
+  }
+
+  // 3. Billing / Free Tier Disabled (403)
+  if (
+    errMsg.includes('free tier is not available') ||
+    errMsg.includes('set up billing') ||
+    (explicitStatus === 403 && errMsg.includes('billing'))
+  ) {
+    return {
+      message: 'API quota exceeded or billing not enabled for this Gemini project. Enable billing in Google AI Studio.',
+      statusCode: 403,
+      errorType: 'quota_exceeded',
+      retryable: false,
+    };
+  }
+
+  // 4. Model Not Found / Deprecated (404)
+  if (
+    explicitStatus === 404 ||
+    errMsg.includes('is not found') ||
+    errMsg.includes('model not found') ||
+    errMsg.includes('unsupported model') ||
+    errMsg.includes('no longer available')
+  ) {
+    return {
+      message: 'Selected Gemini model is unavailable or deprecated (HTTP 404). Switching to verified supported model.',
+      statusCode: 404,
+      errorType: 'model_not_found',
+      retryable: false,
+    };
+  }
+
+  // 5. Safety Filter Blocked
+  if (
+    errMsg.includes('safety') ||
+    errMsg.includes('prohibited_content') ||
+    errMsg.includes('candidate was blocked') ||
+    errMsg.includes('blocked by safety')
+  ) {
+    return {
+      message: 'Invalid AI response: Gemini blocked output due to safety filter. Review the source lesson text.',
+      statusCode: 400,
+      errorType: 'invalid_response',
+      retryable: false,
+    };
+  }
+
+  // 6. Malformed Request / Invalid Argument (400)
+  if (explicitStatus === 400 || errMsg.includes('invalid_argument') || errMsg.includes('bad request')) {
+    return {
+      message: `Invalid Gemini API request (HTTP 400): ${rawMessage || 'Malformed request payload.'}`,
+      statusCode: 400,
+      errorType: 'invalid_response',
+      retryable: false,
+    };
+  }
+
+  // =========================================================================
+  // TEMPORARY / RETRYABLE ERRORS (429, 500, 502, 503, 504, timeout, network)
+  // =========================================================================
+
+  // 7. Rate Limit & Quota Exhaustion (429)
+  if (
+    explicitStatus === 429 ||
+    errMsg.includes('resource_exhausted') ||
+    errMsg.includes('quota exceeded') ||
+    errMsg.includes('rate limit') ||
+    errMsg.includes('too many requests')
+  ) {
+    const isHardDailyQuota =
+      errMsg.includes('per day limit') ||
+      errMsg.includes('daily quota') ||
+      errMsg.includes('exceeded your current quota');
+    return {
+      message: isHardDailyQuota
+        ? 'API quota exceeded for the current Gemini model (HTTP 429).'
+        : 'API quota exceeded or rate limit reached (HTTP 429). Retrying with smart backoff.',
+      statusCode: 429,
+      errorType: isHardDailyQuota ? 'quota_exceeded' : 'rate_limit',
+      retryable: !isHardDailyQuota,
+      retryAfterSeconds,
+    };
+  }
+
+  // 8. Service Overloaded / Unavailable (503)
+  if (
+    explicitStatus === 503 ||
+    errMsg.includes('overloaded') ||
+    errMsg.includes('high demand') ||
+    errMsg.includes('service unavailable') ||
+    errMsg.includes('temporarily unavailable')
+  ) {
+    return {
+      message: 'Gemini API temporarily overloaded (HTTP 503). Retrying automatically with backoff.',
       statusCode: 503,
       errorType: 'service_unavailable',
       retryable: true,
@@ -297,15 +443,39 @@ export function classifyGeminiError(error: any): ClassifiedGeminiError {
     };
   }
 
-  // 2. Gateway Timeout / Processing Timeout (504)
+  // 9. Internal Server Error / Bad Gateway (500, 502)
   if (
-    status === 504 ||
-    errMsg.includes('504') ||
-    errMsg.includes('gateway timeout') ||
-    errMsg.includes('deadline exceeded')
+    explicitStatus === 500 ||
+    explicitStatus === 502 ||
+    errMsg.includes('internal server error') ||
+    errMsg.includes('internal error') ||
+    errMsg.includes('bad gateway') ||
+    errMsg.includes('backend error')
   ) {
     return {
-      message: 'Processing timeout (504). Google Gemini took too long to respond.',
+      message: `Gemini API temporary server error (HTTP ${explicitStatus || 500}). Retrying automatically.`,
+      statusCode: explicitStatus === 502 ? 502 : 500,
+      errorType: 'service_unavailable',
+      retryable: true,
+      retryAfterSeconds,
+    };
+  }
+
+  // 10. Gateway Timeout / Network / Socket Errors (504, 408)
+  if (
+    explicitStatus === 504 ||
+    explicitStatus === 408 ||
+    errMsg.includes('gateway timeout') ||
+    errMsg.includes('deadline exceeded') ||
+    errMsg.includes('timeout') ||
+    errMsg.includes('timed out') ||
+    errMsg.includes('econnreset') ||
+    errMsg.includes('etimedout') ||
+    errMsg.includes('fetch failed') ||
+    errMsg.includes('network')
+  ) {
+    return {
+      message: 'Gemini API request timed out or network connection interrupted (HTTP 504). Retrying automatically.',
       statusCode: 504,
       errorType: 'timeout',
       retryable: true,
@@ -313,119 +483,12 @@ export function classifyGeminiError(error: any): ClassifiedGeminiError {
     };
   }
 
-  // 3. Missing API Key
-  if (errMsg.includes('missing') && errMsg.includes('api key')) {
-    return {
-      message: 'Google Gemini API key is missing. Set GEMINI_API_KEY in the environment or Admin Panel.',
-      statusCode: 401,
-      errorType: 'missing_api_key',
-      retryable: false,
-    };
-  }
-
-  // 4. Invalid API Key / Auth (401, 403)
-  if (
-    errMsg.includes('api_key_invalid') ||
-    errMsg.includes('invalid api key') ||
-    errMsg.includes('api key not valid') ||
-    errMsg.includes('unregistered project') ||
-    status === 401 ||
-    (status === 400 && errMsg.includes('key'))
-  ) {
-    return {
-      message: 'Invalid Google Gemini API key. Please check your key in Google AI Studio (aistudio.google.com).',
-      statusCode: 401,
-      errorType: 'invalid_api_key',
-      retryable: false,
-    };
-  }
-
-  // 5. Quota Exceeded / Billing
-  if (
-    errMsg.includes('free tier is not available') ||
-    errMsg.includes('set up billing') ||
-    (status === 403 && errMsg.includes('billing'))
-  ) {
-    return {
-      message: 'The Gemini API free tier is not available for this project. Please enable billing in Google AI Studio or configure active quota.',
-      statusCode: 403,
-      errorType: 'quota_exceeded',
-      retryable: false,
-    };
-  }
-
-  if (
-    errMsg.includes('resource_exhausted') ||
-    errMsg.includes('quota exceeded') ||
-    (status === 429 && errMsg.includes('quota'))
-  ) {
-    return {
-      message: 'Google Gemini quota exceeded or billing limit reached for this API key tier.',
-      statusCode: 429,
-      errorType: 'quota_exceeded',
-      retryable: false,
-    };
-  }
-
-  // 6. Rate Limit (429)
-  if (status === 429 || errMsg.includes('rate limit') || errMsg.includes('too many requests')) {
-    return {
-      message: 'Google Gemini API rate limit reached (429). Please wait a moment before trying again.',
-      statusCode: 429,
-      errorType: 'rate_limit',
-      retryable: true,
-      retryAfterSeconds,
-    };
-  }
-
-  // 7. Model Not Found / Deprecated
-  if (
-    status === 404 ||
-    errMsg.includes('is not found') ||
-    errMsg.includes('model not found') ||
-    errMsg.includes('unsupported model') ||
-    errMsg.includes('no longer available') ||
-    errMsg.includes('is no longer available')
-  ) {
-    return {
-      message: 'The selected Gemini model was not found or has been deprecated. Please use a supported fallback model.',
-      statusCode: 404,
-      errorType: 'model_not_found',
-      retryable: false,
-    };
-  }
-
-  // 8. Safety Filter Blocked
-  if (errMsg.includes('safety') || errMsg.includes('blocked') || errMsg.includes('candidate was blocked')) {
-    return {
-      message: 'Gemini content was blocked by safety filters. Refine the source syllabus excerpt.',
-      statusCode: 400,
-      errorType: 'invalid_response',
-      retryable: false,
-    };
-  }
-
-  // 9. Network / Connection Errors
-  if (
-    errMsg.includes('timeout') ||
-    errMsg.includes('network') ||
-    errMsg.includes('econnreset') ||
-    errMsg.includes('fetch failed')
-  ) {
-    return {
-      message: 'Connection to Google Gemini API timed out or network error occurred.',
-      statusCode: 504,
-      errorType: 'network_error',
-      retryable: true,
-    };
-  }
-
-  // 10. Default / Unknown
+  // 11. Default / Unknown
   return {
-    message: error?.message || 'Unknown Google Gemini API error occurred.',
-    statusCode: status >= 400 && status < 600 ? status : 500,
+    message: rawMessage || 'Unknown Google Gemini API error occurred.',
+    statusCode: explicitStatus ?? 500,
     errorType: 'unknown_error',
-    retryable: status >= 500,
+    retryable: explicitStatus === null ? true : explicitStatus >= 500,
   };
 }
 

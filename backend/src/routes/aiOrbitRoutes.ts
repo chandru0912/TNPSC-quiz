@@ -132,6 +132,85 @@ router.post('/tasks/dispatch', async (req: AuthenticatedRequest, res: Response) 
 });
 
 /**
+ * POST /api/admin/orbit/pipelines/:workflowId/stop
+ * Also reachable via /api/admin/agents/pipeline/:workflowId/stop
+ * Stops an active pipeline (accepts workflowId, taskId, or "active").
+ */
+const handleStopPipeline = async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const workflowId = String(req.params.workflowId || 'active').trim();
+    const reason = req.body?.reason ? String(req.body.reason).trim() : undefined;
+    const adminUser = req.adminUser?.name || req.adminUser?.username || 'admin';
+    const result = await aiOrbitService.stopPipeline(workflowId, adminUser, reason);
+    return res.status(200).json({ ...result, pipelineStatus: result.status, status: 'success' });
+  } catch (err: any) {
+    return res.status(400).json({ status: 'error', message: err?.message || 'Failed to stop pipeline.' });
+  }
+};
+
+router.post('/pipelines/:workflowId/stop', handleStopPipeline);
+router.post('/pipeline/:workflowId/stop', handleStopPipeline);
+
+/**
+ * POST /api/admin/orbit/pipelines/:workflowId/retry-stage
+ * Retries ONLY the failed stage without re-running completed upstream agents.
+ */
+const handleRetryFailedStage = async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const workflowId = String(req.params.workflowId || 'latest').trim();
+    const adminUser = req.adminUser?.name || req.adminUser?.username || 'admin';
+    const task = await aiOrbitService.retryFailedStage(workflowId, adminUser);
+    return res.status(200).json({ status: 'success', task });
+  } catch (err: any) {
+    return res.status(400).json({ status: 'error', message: err?.message || 'Failed to retry stage.' });
+  }
+};
+
+router.post('/pipelines/:workflowId/retry-stage', handleRetryFailedStage);
+router.post('/pipeline/:workflowId/retry-stage', handleRetryFailedStage);
+
+/**
+ * POST /api/admin/orbit/pipelines/:workflowId/resume
+ * Resumes an interrupted, paused, or failed pipeline from the first incomplete stage using PostgreSQL state.
+ */
+const handleResumePipeline = async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const workflowId = String(req.params.workflowId || 'latest').trim();
+    const adminUser = req.adminUser?.name || req.adminUser?.username || 'admin';
+    const task = await aiOrbitService.resumePipeline(workflowId, adminUser);
+    return res.status(200).json({ status: 'success', task });
+  } catch (err: any) {
+    return res.status(400).json({ status: 'error', message: err?.message || 'Failed to resume pipeline.' });
+  }
+};
+
+router.post('/pipelines/:workflowId/resume', handleResumePipeline);
+router.post('/pipeline/:workflowId/resume', handleResumePipeline);
+
+/**
+ * POST /api/admin/orbit/agents/:agentId/stop
+ * Also reachable via /api/admin/agents/:agentId/stop
+ * Stops an individual agent and blocks dependent downstream agents in its pipeline.
+ */
+const handleStopAgent = async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const agentId = req.params.agentId as OrbitAgentId;
+    if (!VALID_AGENT_IDS.has(agentId)) {
+      return res.status(400).json({ status: 'error', message: 'Invalid agentId.' });
+    }
+    const reason = req.body?.reason ? String(req.body.reason).trim() : undefined;
+    const adminUser = req.adminUser?.name || req.adminUser?.username || 'admin';
+    const result = await aiOrbitService.stopAgent(agentId, adminUser, reason);
+    return res.status(200).json({ ...result, agentStatus: result.status, status: 'success' });
+  } catch (err: any) {
+    return res.status(400).json({ status: 'error', message: err?.message || 'Failed to stop agent.' });
+  }
+};
+
+router.post('/agents/:agentId/stop', handleStopAgent);
+router.post('/:agentId/stop', handleStopAgent);
+
+/**
  * POST /api/admin/orbit/agents/:agentId/pause
  */
 router.post('/agents/:agentId/pause', async (req: AuthenticatedRequest, res: Response) => {

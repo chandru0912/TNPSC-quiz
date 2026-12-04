@@ -161,7 +161,13 @@ function numericSignature(text: string): string {
   return numbers ? numbers.sort().join('|') : '';
 }
 
-export type DuplicateReason = 'EXACT' | 'SEMANTIC' | 'REVERSE_QUESTION' | 'SAME_FACT' | 'OPTION_REARRANGED';
+export type DuplicateReason =
+  | 'EXACT'
+  | 'SEMANTIC'
+  | 'REVERSE_QUESTION'
+  | 'SAME_FACT'
+  | 'OPTION_REARRANGED'
+  | 'CROSS_LANGUAGE_DUPLICATE';
 export type DuplicateDecision = 'UNIQUE' | 'POSSIBLE_DUPLICATE' | 'DUPLICATE';
 
 export interface DuplicateCheckResult {
@@ -170,6 +176,357 @@ export interface DuplicateCheckResult {
   similarityScore?: number;
   reason?: DuplicateReason;
   matchedQuestion?: string;
+}
+
+/**
+ * Lightweight bilingual Tamil <-> English canonical concept map for TNPSC cross-language
+ * duplicate detection. Maps common Tamil stems/phrases to canonical English concept tokens
+ * so translated duplicates of the same exam fact are caught without false positives.
+ */
+const TAMIL_TO_ENGLISH_CONCEPTS: Array<[string, string]> = [
+  // Multi-word Tamil phrases first (longest match)
+  ['குடியரசுத் தலைவர்', 'president'],
+  ['குடியரசு தலைவர்', 'president'],
+  ['பிரதம மந்திரி', 'prime_minister'],
+  ['முதலமைச்சர்', 'chief_minister'],
+  ['உச்ச நீதிமன்றம்', 'supreme_court'],
+  ['உச்சநீதிமன்றம்', 'supreme_court'],
+  ['உயர் நீதிமன்றம்', 'high_court'],
+  ['உயர்நீதிமன்றம்', 'high_court'],
+  ['அடிப்படை உரிமை', 'fundamental_right'],
+  ['அடிப்படை கடமை', 'fundamental_duty'],
+  ['அரசியலமைப்பு', 'constitution'],
+  ['பன்னாட்டு அலகு', 'si unit'],
+  ['எஸ்.ஐ', 'si'],
+  ['எஸ்ஐ', 'si'],
+  ['அறிவியல்', 'science'],
+  ['ஒளிச்சேர்க்கை', 'photosynthesis'],
+  ['புவியீர்ப்பு', 'gravity'],
+  ['விடுதலைப் போராட்டம்', 'freedom_movement'],
+  ['சுதந்திரப் போராட்டம்', 'freedom_movement'],
+  ['பசுமைப் புரட்சி', 'green_revolution'],
+  ['வெண்மைப் புரட்சி', 'white_revolution'],
+  ['ஐந்தாண்டுத் திட்டம்', 'five_year_plan'],
+  ['ஐந்தாண்டு திட்டம்', 'five_year_plan'],
+  ['இந்திய ரிசர்வ் வங்கி', 'rbi'],
+  ['ரிசர்வ் வங்கி', 'rbi'],
+  // Physics / Measurements / SI Units
+  ['நீள', 'length'],
+  ['மீட்டர்', 'metre'],
+  ['நிறை', 'mass'],
+  ['கிலோகிராம்', 'kilogram'],
+  ['காலத்தின்', 'time'],
+  ['காலம்', 'time'],
+  ['வினாடி', 'second'],
+  ['வெப்பநிலை', 'temperature'],
+  ['கெல்வின்', 'kelvin'],
+  ['மின்னோட்ட', 'current'],
+  ['ஆம்பியர்', 'ampere'],
+  ['விசை', 'force'],
+  ['நியூட்டன்', 'newton'],
+  ['அழுத்த', 'pressure'],
+  ['பாஸ்கல்', 'pascal'],
+  ['ஆற்றல்', 'energy'],
+  ['ஜூல்', 'joule'],
+  ['திறன்', 'power'],
+  ['வாட்', 'watt'],
+  ['வேகம்', 'speed'],
+  ['திசைவேகம்', 'velocity'],
+  ['முடுக்கம்', 'acceleration'],
+  ['அடர்த்தி', 'density'],
+  ['அலகு', 'unit'],
+  ['அளவீ', 'measurement'],
+  ['ஒளி', 'light'],
+  ['ஒலி', 'sound'],
+  ['காந்த', 'magnet'],
+  ['மின்சார', 'electricity'],
+  ['மின்தடை', 'resistance'],
+  ['ஓம்', 'ohm'],
+  ['வோல்ட்', 'volt'],
+  ['அதிர்வெண்', 'frequency'],
+  ['ஹெர்ட்ஸ்', 'hertz'],
+  // Chemistry & Biology
+  ['அமில', 'acid'],
+  ['கார', 'base'],
+  ['உப்பு', 'salt'],
+  ['அணு', 'atom'],
+  ['மூலக்கூறு', 'molecule'],
+  ['தனிம', 'element'],
+  ['சேர்ம', 'compound'],
+  ['ஆக்ஸிஜன்', 'oxygen'],
+  ['ஆக்சிஜன்', 'oxygen'],
+  ['ஹைட்ரஜன்', 'hydrogen'],
+  ['நைட்ரஜன்', 'nitrogen'],
+  ['கார்பன்', 'carbon'],
+  ['இரும்பு', 'iron'],
+  ['தங்கம்', 'gold'],
+  ['வெள்ளி', 'silver'],
+  ['செல்', 'cell'],
+  ['உட்கரு', 'nucleus'],
+  ['மைட்டோகாண்ட்ரியா', 'mitochondria'],
+  ['இரத்த', 'blood'],
+  ['இதய', 'heart'],
+  ['நுரையீரல்', 'lung'],
+  ['சிறுநீரகம்', 'kidney'],
+  ['மூளை', 'brain'],
+  ['வைட்டமின்', 'vitamin'],
+  ['புரத', 'protein'],
+  ['பாக்டீரியா', 'bacteria'],
+  ['வைரஸ்', 'virus'],
+  // Polity, History, Geography, Economics, Tamil
+  ['சரத்து', 'article'],
+  ['சட்டப்பிரிவு', 'article'],
+  ['பிரிவு', 'article'],
+  ['விதி', 'article'],
+  ['பாராளுமன்ற', 'parliament'],
+  ['நாடாளுமன்ற', 'parliament'],
+  ['மக்களவை', 'lok_sabha'],
+  ['மாநிலங்களவை', 'rajya_sabha'],
+  ['பிரதமர்', 'prime_minister'],
+  ['ஆளுநர்', 'governor'],
+  ['பஞ்சாயத்து', 'panchayat'],
+  ['திருத்த', 'amendment'],
+  ['சுதந்திர', 'independence'],
+  ['விடுதலை', 'independence'],
+  ['காந்தி', 'gandhi'],
+  ['அம்பேத்கர்', 'ambedkar'],
+  ['நேரு', 'nehru'],
+  ['படேல்', 'patel'],
+  ['பாரதியார்', 'bharathiyar'],
+  ['வள்ளுவர்', 'valluvar'],
+  ['திருக்குறள்', 'thirukkural'],
+  ['சங்க', 'sangam'],
+  ['சோழ', 'chola'],
+  ['சேர', 'chera'],
+  ['பாண்டிய', 'pandya'],
+  ['பல்லவ', 'pallava'],
+  ['முகலாய', 'mughal'],
+  ['மௌரிய', 'maurya'],
+  ['குப்த', 'gupta'],
+  ['காவிரி', 'kaveri'],
+  ['கங்கை', 'ganga'],
+  ['இமயமலை', 'himalaya'],
+  ['நதி', 'river'],
+  ['ஆறு', 'river'],
+  ['மலை', 'mountain'],
+  ['பூமி', 'earth'],
+  ['சூரியன்', 'sun'],
+  ['சந்திரன்', 'moon'],
+  ['பொருளாதார', 'economy'],
+  ['பணவீக்க', 'inflation'],
+  ['வங்கி', 'bank'],
+  ['வரி', 'tax'],
+  ['பட்ஜெட்', 'budget'],
+  ['மக்கள்தொகை', 'population'],
+  ['இந்தியா', 'india'],
+  ['இந்திய', 'india'],
+  ['தமிழ்நாடு', 'tamilnadu'],
+  ['தமிழக', 'tamilnadu'],
+  ['தலைநகர்', 'capital'],
+  ['சென்னை', 'chennai'],
+  ['டெல்லி', 'delhi'],
+];
+
+const ENGLISH_SYNONYM_MAP: Record<string, string> = {
+  meter: 'metre',
+  meters: 'metre',
+  metres: 'metre',
+  kilograms: 'kilogram',
+  seconds: 'second',
+  units: 'unit',
+  articles: 'article',
+  amendments: 'amendment',
+  rivers: 'river',
+  mountains: 'mountain',
+  cells: 'cell',
+  atoms: 'atom',
+  molecules: 'molecule',
+  elements: 'element',
+  compounds: 'compound',
+  acids: 'acid',
+  bases: 'base',
+  vitamins: 'vitamin',
+  constitution: 'constitution',
+  constitutional: 'constitution',
+  indian: 'india',
+  international: 'si',
+  system: 'si',
+};
+
+export function hasTamilScript(text: string): boolean {
+  return /[\u0B80-\u0BFF]/.test(String(text || ''));
+}
+
+export function hasLatinScript(text: string): boolean {
+  return /[A-Za-z]/.test(String(text || ''));
+}
+
+/**
+ * Projects Tamil or English exam text into a shared canonical English concept token set
+ * for cross-language duplicate detection.
+ */
+export function canonicalizeBilingualConceptTokens(text: string): Set<string> {
+  let working = String(text || '').toLowerCase();
+  const tokens = new Set<string>();
+
+  // Extract numbers/years/article numbers/SI powers verbatim
+  const nums = working.match(/\d+(?:\.\d+)?/g);
+  if (nums) {
+    for (const n of nums) tokens.add(n);
+  }
+
+  // Extract common 2-char exam acronyms (SI, pH, UN, MP, PM)
+  const acronyms = working.match(/\b(?:si|ph|un|pm|mp|cm|kg|km|ml|mg|hz|uv|ir|ac|dc)\b/gi);
+  if (acronyms) {
+    for (const a of acronyms) tokens.add(a.toLowerCase());
+  }
+
+  // Replace Tamil concept phrases/stems with canonical English tokens
+  if (hasTamilScript(working)) {
+    for (const [tamilStem, engConcept] of TAMIL_TO_ENGLISH_CONCEPTS) {
+      if (working.includes(tamilStem)) {
+        for (const part of engConcept.split(/\s+/)) {
+          if (part) tokens.add(part);
+        }
+        working = working.split(tamilStem).join(' ');
+      }
+    }
+  }
+
+  // Add normalized English/Latin stems
+  const latinWords = normalizeText(working).match(/[a-z]{2,}/g) || [];
+  for (const raw of latinWords) {
+    if (QUESTION_STOP_WORDS.has(raw)) continue;
+    const stemmed = stemToken(raw);
+    const mapped = ENGLISH_SYNONYM_MAP[raw] || ENGLISH_SYNONYM_MAP[stemmed] || stemmed;
+    if (mapped.length >= 2 && !QUESTION_STOP_WORDS.has(mapped)) {
+      tokens.add(mapped);
+    }
+  }
+
+  return tokens;
+}
+
+export interface StrictMcqValidationResult {
+  valid: boolean;
+  reasons: string[];
+}
+
+/**
+ * Strict MCQ structural, completeness, and answer-explanation consistency validator.
+ * Rejects incomplete questions, missing/duplicate/placeholder options, invalid correctAnswer,
+ * empty/corrupted explanations, forbidden meta-phrases, and answer-explanation mismatches.
+ */
+export function validateMcqCompletenessAndConsistency(item: {
+  question?: unknown;
+  options?: unknown;
+  correctAnswer?: unknown;
+  explanation?: unknown;
+  language?: string;
+}): StrictMcqValidationResult {
+  const reasons: string[] = [];
+
+  const rawQuestion = String(item?.question ?? '').trim();
+  const qCheck = isValidQuestionText(rawQuestion);
+  if (!qCheck.valid) {
+    reasons.push(qCheck.reason || 'Question text is invalid or incomplete.');
+  }
+  if (rawQuestion.length < 10) {
+    reasons.push('Question text is too short (< 10 characters).');
+  }
+  if (/\uFFFD|\[object Object\]|\b(?:undefined|null|NaN)\b/i.test(rawQuestion)) {
+    reasons.push('Question text contains corrupted or placeholder tokens.');
+  }
+  const metaPhrase = detectForbiddenMetaPhrase(rawQuestion);
+  if (metaPhrase) {
+    reasons.push(`Forbidden textbook/lesson meta-phrase: ${metaPhrase}`);
+  }
+
+  const rawOptions = Array.isArray(item?.options) ? item.options : [];
+  if (rawOptions.length !== 4) {
+    reasons.push(`Expected exactly 4 options, got ${rawOptions.length}.`);
+  }
+  const cleanedOptions = rawOptions.map(cleanOption);
+  if (cleanedOptions.some((o) => !o || o.length === 0)) {
+    reasons.push('One or more options are empty.');
+  }
+  const placeholderOptionPattern = /^(?:option\s*[a-d]|n\/a|tbd|todo|none|placeholder|undefined|null|\.+|-+)$/i;
+  if (cleanedOptions.some((o) => placeholderOptionPattern.test(o) || /\uFFFD|\[object Object\]/.test(o))) {
+    reasons.push('One or more options contain placeholder or corrupted text.');
+  }
+  const normOpts = cleanedOptions.map((o) => normalizeText(o)).filter(Boolean);
+  if (cleanedOptions.length === 4 && new Set(normOpts).size < 4) {
+    reasons.push('Options contain duplicate or identical choices.');
+  }
+
+  const resolvedIdx = resolveCorrectAnswerIndex(item?.correctAnswer, cleanedOptions);
+  if (resolvedIdx < 0 || resolvedIdx > 3 || !cleanedOptions[resolvedIdx]) {
+    reasons.push('Correct answer index is invalid or does not match any option.');
+  }
+
+  const explanation = String(item?.explanation ?? '').trim();
+  if (explanation.length < 20) {
+    reasons.push('Detailed explanation is missing or too short (< 20 characters).');
+  }
+  if (/\uFFFD|\[object Object\]|\b(?:undefined|null|TBD|TODO)\b/i.test(explanation)) {
+    reasons.push('Explanation contains corrupted or placeholder text.');
+  }
+  const genericExplanationPattern =
+    /^(?:no explanation provided\.?|option\s*\(?[a-d]\)?\s+is\s+(?:the\s+)?correct\.?|this\s+is\s+(?:the\s+)?correct\s+(?:answer|option)\.?|correct\s+answer\s*(?:is|:)\s*\(?[a-d]\)?\.?|as\s+per\s+(?:the\s+)?textbook\.?|refer\s+to\s+textbook\.?|சரியான\s+விடை\s*[அஆஇஈ]\.?)$/i;
+  if (genericExplanationPattern.test(explanation)) {
+    reasons.push('Explanation is generic/placeholder and lacks conceptual reasoning.');
+  }
+
+  // Tamil / English language consistency validation for BOTH question and explanation
+  const reqLang = String(item?.language || '').toLowerCase();
+  if (reqLang === 'tamil') {
+    if (rawQuestion.length >= 10 && !/[\u0B80-\u0BFF]/.test(rawQuestion)) {
+      reasons.push('Language mismatch: Tamil MCQ expected, but question contains no Tamil script.');
+    }
+    if (explanation.length >= 20 && !/[\u0B80-\u0BFF]/.test(explanation)) {
+      reasons.push('Language mismatch: Tamil explanation expected, but explanation contains no Tamil script.');
+    }
+  } else if (reqLang === 'english') {
+    if (/[\u0B80-\u0BFF]/.test(rawQuestion) && (rawQuestion.match(/[A-Za-z]/g) || []).length < 5) {
+      reasons.push('Language mismatch: English MCQ expected, but question is written in Tamil script.');
+    }
+    if (/[\u0B80-\u0BFF]/.test(explanation) && (explanation.match(/[A-Za-z]/g) || []).length < 10) {
+      reasons.push('Language mismatch: English explanation expected, but explanation is written in Tamil script.');
+    }
+  }
+
+  // Answer-explanation consistency check: if explanation explicitly cites an option letter
+  // (e.g., "Option B is correct", "Correct answer is (C)", "Answer: D", "விடை: ஆ"),
+  // ensure it matches resolvedIdx.
+  if (resolvedIdx >= 0 && resolvedIdx <= 3 && explanation.length >= 8) {
+    const engMatch = explanation.match(
+      /(?:correct\s+(?:answer|option)\s*(?:is|:)\s*\(?([A-D])\)?|option\s*\(?([A-D])\)?\s+is\s+(?:the\s+)?correct|answer\s*:\s*\(?([A-D])\)?(?:\b|$))/i
+    );
+    if (engMatch) {
+      const citedLetter = (engMatch[1] || engMatch[2] || engMatch[3] || '').toUpperCase();
+      const citedIdx = citedLetter.charCodeAt(0) - 65;
+      if (citedIdx >= 0 && citedIdx <= 3 && citedIdx !== resolvedIdx) {
+        reasons.push(
+          `Answer-explanation mismatch: correctAnswer is ${String.fromCharCode(65 + resolvedIdx)} but explanation cites option ${citedLetter}.`
+        );
+      }
+    }
+    const tamilLetterMap: Record<string, number> = { 'அ': 0, 'ஆ': 1, 'இ': 2, 'ஈ': 3 };
+    const tamilMatch = explanation.match(/(?:சரியான\s+விடை|விடை)\s*[:\-]?\s*\(?([அஆஇஈ])\)?(?:\s|$|\.)/);
+    if (tamilMatch && tamilMatch[1] in tamilLetterMap) {
+      const citedIdx = tamilLetterMap[tamilMatch[1]];
+      if (citedIdx !== resolvedIdx) {
+        reasons.push(
+          `Answer-explanation mismatch: correctAnswer index ${resolvedIdx} conflicts with Tamil explanation citing (${tamilMatch[1]}).`
+        );
+      }
+    }
+  }
+
+  return {
+    valid: reasons.length === 0,
+    reasons,
+  };
 }
 
 const FORBIDDEN_META_PHRASE_PATTERNS: Array<{ pattern: RegExp; label: string }> = [
@@ -285,7 +642,8 @@ export function checkQuestionDuplicate(
   candidateQuestion: string,
   existingBatch: Array<{ question: string; options?: string[]; correctAnswer?: number; correctAnswerText?: string }>,
   existingDbQuestions: Array<string | ExistingDbQuestionRecord> = [],
-  candidateCorrectAnswerText?: string
+  candidateCorrectAnswerText?: string,
+  candidateOptions?: string[]
 ): DuplicateCheckResult {
   const candidateText = normalizeText(candidateQuestion);
   if (!candidateText) return { isDuplicate: true, reason: 'EXACT' };
@@ -293,6 +651,19 @@ export function checkQuestionDuplicate(
   const candidateTokens = tokenSet(candidateQuestion);
   const candidateNumbers = numericSignature(candidateQuestion);
   const normCandidateAns = candidateCorrectAnswerText ? normalizeText(candidateCorrectAnswerText) : '';
+  const candidateConceptFp = normCandidateAns
+    ? computeConceptFingerprint(candidateQuestion, candidateCorrectAnswerText)
+    : '';
+  const candidateHasTamil = hasTamilScript(candidateQuestion);
+  const candidateHasLatin = hasLatinScript(candidateQuestion);
+  const candidateBilingualTokens = canonicalizeBilingualConceptTokens(candidateQuestion);
+  const candidateAnsBilingualTokens = candidateCorrectAnswerText
+    ? canonicalizeBilingualConceptTokens(candidateCorrectAnswerText)
+    : new Set<string>();
+  const candidateNormOptionsKey =
+    Array.isArray(candidateOptions) && candidateOptions.length === 4
+      ? candidateOptions.map((o) => normalizeText(o)).filter(Boolean).sort().join('|')
+      : '';
 
   const checkAgainst = (
     otherQuestion: string,
@@ -305,23 +676,23 @@ export function checkQuestionDuplicate(
       return { isDuplicate: true, decision: 'DUPLICATE', similarityScore: 1, reason: 'EXACT', matchedQuestion: otherQuestion };
     }
 
-    // Check reverse question inversion first (Requirement 5)
+    // Check reverse question inversion first
     if (isReverseQuestionPair(candidateQuestion, candidateCorrectAnswerText, otherQuestion, otherAnswerText)) {
       return { isDuplicate: true, decision: 'DUPLICATE', similarityScore: 0.92, reason: 'REVERSE_QUESTION', matchedQuestion: otherQuestion };
     }
 
     const otherTokens = tokenSet(otherQuestion);
     const tokSim = jaccard(candidateTokens, otherTokens);
-    if (tokSim >= 0.7) {
+    if (tokSim >= 0.62) {
       return { isDuplicate: true, decision: 'DUPLICATE', similarityScore: tokSim, reason: 'SEMANTIC', matchedQuestion: otherQuestion };
     }
 
     const diceSim = diceSimilarity(candidateText, otherText);
-    if (diceSim >= 0.82) {
+    if (diceSim >= 0.80) {
       return { isDuplicate: true, decision: 'DUPLICATE', similarityScore: diceSim, reason: 'SEMANTIC', matchedQuestion: otherQuestion };
     }
 
-    if (candidateNumbers && candidateNumbers === numericSignature(otherQuestion) && tokSim >= 0.42) {
+    if (candidateNumbers && candidateNumbers === numericSignature(otherQuestion) && tokSim >= 0.40) {
       return { isDuplicate: true, decision: 'DUPLICATE', similarityScore: tokSim, reason: 'SAME_FACT', matchedQuestion: otherQuestion };
     }
 
@@ -336,12 +707,70 @@ export function checkQuestionDuplicate(
       return { isDuplicate: true, decision: 'DUPLICATE', similarityScore: tokSim, reason: 'SAME_FACT', matchedQuestion: otherQuestion };
     }
 
-    // Check option-rearranged duplicate (same normalized option set + moderate stem overlap)
-    if (Array.isArray(otherOptions) && otherOptions.length === 4 && normCandidateAns && normOtherAns === normCandidateAns && tokSim >= 0.28) {
-      return { isDuplicate: true, decision: 'DUPLICATE', similarityScore: tokSim, reason: 'OPTION_REARRANGED', matchedQuestion: otherQuestion };
+    // Concept fingerprint equality (catches reordered stems with the same core concept+answer)
+    if (
+      candidateConceptFp &&
+      normOtherAns &&
+      tokSim >= 0.35 &&
+      computeConceptFingerprint(otherQuestion, otherAnswerText) === candidateConceptFp
+    ) {
+      return { isDuplicate: true, decision: 'DUPLICATE', similarityScore: Math.max(tokSim, 0.88), reason: 'SAME_FACT', matchedQuestion: otherQuestion };
     }
 
-    if (tokSim >= 0.54 || diceSim >= 0.72) {
+    // Check option-rearranged duplicate (same normalized 4-option set + moderate stem overlap)
+    if (Array.isArray(otherOptions) && otherOptions.length === 4) {
+      const otherNormOptionsKey = otherOptions.map((o) => normalizeText(o)).filter(Boolean).sort().join('|');
+      if (candidateNormOptionsKey && otherNormOptionsKey && candidateNormOptionsKey === otherNormOptionsKey && tokSim >= 0.25) {
+        return { isDuplicate: true, decision: 'DUPLICATE', similarityScore: Math.max(tokSim, 0.86), reason: 'OPTION_REARRANGED', matchedQuestion: otherQuestion };
+      }
+      if (normCandidateAns && normOtherAns === normCandidateAns && tokSim >= 0.28) {
+        return { isDuplicate: true, decision: 'DUPLICATE', similarityScore: tokSim, reason: 'OPTION_REARRANGED', matchedQuestion: otherQuestion };
+      }
+    }
+
+    // Cross-language (Tamil <-> English) duplicate detection via canonical bilingual concept tokens
+    const otherHasTamil = hasTamilScript(otherQuestion);
+    const otherHasLatin = hasLatinScript(otherQuestion);
+    const isCrossLanguagePair =
+      (candidateHasTamil && !candidateHasLatin && otherHasLatin && !otherHasTamil) ||
+      (candidateHasLatin && !candidateHasTamil && otherHasTamil && !otherHasLatin) ||
+      (candidateHasTamil !== otherHasTamil);
+
+    if (isCrossLanguagePair && candidateBilingualTokens.size >= 2) {
+      const otherBilingualTokens = canonicalizeBilingualConceptTokens(otherQuestion);
+      if (otherBilingualTokens.size >= 2) {
+        const crossQSim = jaccard(candidateBilingualTokens, otherBilingualTokens);
+        const otherAnsBilingual = otherAnswerText
+          ? canonicalizeBilingualConceptTokens(otherAnswerText)
+          : new Set<string>();
+        const crossAnsSim =
+          candidateAnsBilingualTokens.size > 0 && otherAnsBilingual.size > 0
+            ? jaccard(candidateAnsBilingualTokens, otherAnsBilingual)
+            : 0;
+        const sameNumbers = Boolean(candidateNumbers && candidateNumbers === numericSignature(otherQuestion));
+
+        // Combined concept fact set (Q + A)
+        const candCombined = new Set([...candidateBilingualTokens, ...candidateAnsBilingualTokens]);
+        const otherCombined = new Set([...otherBilingualTokens, ...otherAnsBilingual]);
+        const combinedSim = jaccard(candCombined, otherCombined);
+
+        if (
+          crossQSim >= 0.58 ||
+          (crossQSim >= 0.38 && (crossAnsSim >= 0.5 || sameNumbers)) ||
+          (combinedSim >= 0.60 && crossAnsSim >= 0.5)
+        ) {
+          return {
+            isDuplicate: true,
+            decision: 'DUPLICATE',
+            similarityScore: Math.max(crossQSim, combinedSim, 0.85),
+            reason: 'CROSS_LANGUAGE_DUPLICATE',
+            matchedQuestion: otherQuestion,
+          };
+        }
+      }
+    }
+
+    if (tokSim >= 0.52 || diceSim >= 0.72) {
       return { isDuplicate: false, decision: 'POSSIBLE_DUPLICATE', similarityScore: Math.max(tokSim, diceSim), matchedQuestion: otherQuestion };
     }
 

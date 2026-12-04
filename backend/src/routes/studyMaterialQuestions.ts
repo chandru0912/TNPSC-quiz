@@ -16,6 +16,10 @@ import {
 } from '../services/mcqTranslationService';
 import { getCached, setCached, invalidateCachePrefix } from '../utils/cache';
 import { platformContentSyncMiddleware } from '../services/studentDashboardService';
+import {
+  previewSafeFilteredDelete,
+  executeSafeFilteredDelete,
+} from '../utils/questionFilteredDelete';
 
 const router = Router();
 router.use(platformContentSyncMiddleware);
@@ -833,8 +837,38 @@ router.patch('/publish', requireAdminAuth, async (req: Request, res: Response) =
 });
 
 /**
- * DELETE /api/study-materials/questions (Batch / Filtered Deletion)
- * Deletes questions strictly belonging to target_system = 'study_materials'.
+ * POST /api/study-materials/questions/delete-filtered/preview (Protected Admin Endpoint)
+ * Returns the exact backend count and per-group breakdown for the active filters before deletion.
+ */
+router.post('/delete-filtered/preview', requireAdminAuth, async (req: Request, res: Response) => {
+  const client = await pool.connect();
+  try {
+    const preview = await previewSafeFilteredDelete(client, 'study_materials', req.body || {});
+    if (!preview.ok) {
+      return res.status(preview.statusCode).json({
+        status: 'error',
+        message: preview.message,
+      });
+    }
+    return res.status(200).json({
+      status: 'success',
+      ...preview,
+    });
+  } catch (error: any) {
+    console.error('Error previewing Study Materials filtered delete:', error);
+    return res.status(500).json({
+      status: 'error',
+      message: 'Failed to preview filtered deletion count',
+      error: error.message,
+    });
+  } finally {
+    client.release();
+  }
+});
+
+/**
+ * DELETE /api/study-materials/questions (Batch / Group-Isolated Filtered Deletion)
+ * Deletes questions strictly belonging to target_system = 'study_materials' AND the validated TNPSC Group + active filters.
  */
 router.delete('/', requireAdminAuth, async (req: Request, res: Response) => {
   const client = await pool.connect();
@@ -859,16 +893,25 @@ router.delete('/', requireAdminAuth, async (req: Request, res: Response) => {
     }
 
     if (deleteAll) {
-      const result = await client.query("DELETE FROM questions WHERE target_system = 'study_materials' RETURNING id");
+      const outcome = await executeSafeFilteredDelete(client, 'study_materials', req.body || {});
+      if (!outcome.ok) {
+        return res.status(outcome.statusCode).json({
+          status: 'error',
+          message: outcome.message,
+        });
+      }
       invalidateCachePrefix('metrics:questions:');
       return res.status(200).json({
         status: 'success',
-        message: `Deleted all ${result.rowCount} Study Materials question(s)`,
-        deletedCount: result.rowCount,
+        message: outcome.message,
+        deletedCount: outcome.deletedCount,
+        groupKey: outcome.groupKey,
+        groupLabel: outcome.groupLabel,
+        mode: outcome.mode,
       });
     }
 
-    return res.status(400).json({ status: 'error', message: 'Invalid deletion request. Provide ids array or deleteAll: true' });
+    return res.status(400).json({ status: 'error', message: 'Invalid deletion request. Provide ids array or deleteAll: true with a valid TNPSC Group.' });
   } catch (error: any) {
     return res.status(500).json({ status: 'error', message: 'Failed to delete Study Materials questions', error: error.message });
   } finally {

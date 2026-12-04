@@ -11,6 +11,7 @@
  */
 
 import pool from '../../db';
+import { encryptTokenValue, decryptTokenValue } from '../driveOAuthService';
 import {
   AIProviderName,
   AIProviderConfigInfo,
@@ -20,9 +21,11 @@ import { AIProviderFactory } from './ai-provider.factory';
 import {
   getGeminiApiKey,
   getGeminiModel,
+  isVerifiedGeminiModel,
   maskGeminiApiKey,
   persistGeminiEnv,
   resolveGeminiModel,
+  validateGeminiApiKeyFormat,
 } from './providers/gemini/gemini.config';
 import {
   getClaudeApiKey,
@@ -46,13 +49,104 @@ export interface ProviderConfigRecord {
   maxTokens: number;
   isActive: boolean;
   isConfigured: boolean;
+  configuredVia?: 'database' | 'env' | 'none';
   maskedKey: string;
   status: 'CONNECTED' | 'READY' | 'MODEL_NOT_AVAILABLE' | 'BILLING_REQUIRED' | 'OFFLINE';
   statusMessage?: string;
   lastTestedAt?: string;
 }
 
+const ENCRYPTED_KEY_PREFIX = 'enc:v1:';
+
+export function encryptProviderApiKey(plainKey: string): string {
+  const clean = plainKey.trim();
+  const { ciphertext, iv, authTag } = encryptTokenValue(clean);
+  return `${ENCRYPTED_KEY_PREFIX}${iv}:${authTag}:${ciphertext}`;
+}
+
+export function decryptProviderApiKey(storedValue?: string | null): string {
+  if (!storedValue || typeof storedValue !== 'string') return '';
+  const trimmed = storedValue.trim();
+  if (!trimmed) return '';
+  if (!trimmed.startsWith(ENCRYPTED_KEY_PREFIX)) {
+    return trimmed;
+  }
+  try {
+    const payload = trimmed.slice(ENCRYPTED_KEY_PREFIX.length);
+    const [iv, authTag, ciphertext] = payload.split(':');
+    if (!iv || !authTag || !ciphertext) return '';
+    return decryptTokenValue(ciphertext, iv, authTag).trim();
+  } catch (err: any) {
+    console.warn('[AIConfig] Stored provider API key could not be decrypted; falling back to env:', err?.message || err);
+    return '';
+  }
+}
+
+export function isDatabaseConnectionError(err: any): boolean {
+  if (!err) return false;
+  const code = String(err.code || '').toUpperCase();
+  const msg = String(err.message || '').toLowerCase();
+  if (
+    code === 'ECONNREFUSED' ||
+    code === 'ETIMEDOUT' ||
+    code === 'ENOTFOUND' ||
+    code === 'ECONNRESET' ||
+    code === 'EHOSTUNREACH' ||
+    code === '57P01' ||
+    code === '57P02' ||
+    code === '57P03' ||
+    code === '08000' ||
+    code === '08001' ||
+    code === '08003' ||
+    code === '08006' ||
+    code === '08P01'
+  ) {
+    return true;
+  }
+  return (
+    msg.includes('connection terminated') ||
+    msg.includes('timeout exceeded when trying to connect') ||
+    msg.includes('database health check timeout') ||
+    msg.includes('database connection unavailable') ||
+    msg.includes('connect econnrefused') ||
+    msg.includes('getaddrinfo enotfound') ||
+    msg.includes('cannot connect to database')
+  );
+}
+
 export class AIProviderConfigService {
+  /**
+   * Resolves the effective runtime API key for a provider:
+   * 1. Decrypted PostgreSQL ai_provider_configs.api_key (survives serverless cold starts & restarts)
+   * 2. Backend environment variable fallback (GEMINI_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY)
+   */
+  static async getEffectiveApiKey(provider: AIProviderName): Promise<string> {
+    const cleanProvider = provider === 'gemini' ? 'gemini' : provider === 'openai' ? 'openai' : 'claude';
+    const envKey =
+      cleanProvider === 'gemini'
+        ? getGeminiApiKey()
+        : cleanProvider === 'openai'
+        ? getOpenAiApiKey()
+        : getClaudeApiKey();
+
+    try {
+      const res = await pool.query(
+        'SELECT api_key FROM ai_provider_configs WHERE provider = $1 LIMIT 1',
+        [cleanProvider]
+      );
+      const decryptedDbKey = decryptProviderApiKey(res.rows[0]?.api_key);
+      if (decryptedDbKey) {
+        if (cleanProvider === 'gemini' && process.env.GEMINI_API_KEY !== decryptedDbKey) {
+          process.env.GEMINI_API_KEY = decryptedDbKey;
+        }
+        return decryptedDbKey;
+      }
+    } catch {
+      // Fallback safely to environment key when DB is temporarily unreachable
+    }
+    return envKey;
+  }
+
   /**
    * 1. getProviderConfig(provider)
    * Retrieves full configuration record from the database merged with environment credentials.
@@ -80,14 +174,20 @@ export class AIProviderConfigService {
       console.warn(`[AIConfig] Could not query ai_provider_configs for ${cleanProvider}:`, err);
     }
 
-    const effectiveKey = (dbRow?.api_key || envKey || '').trim();
+    const decryptedDbKey = decryptProviderApiKey(dbRow?.api_key);
+    const effectiveKey = (decryptedDbKey || envKey || '').trim();
     const isConfigured = effectiveKey.length > 5;
+    const configuredVia: 'database' | 'env' | 'none' = decryptedDbKey
+      ? 'database'
+      : envKey
+      ? 'env'
+      : 'none';
     const maskedKey = isGemini
       ? maskGeminiApiKey(effectiveKey)
       : isOpenAI
       ? maskOpenAiApiKey(effectiveKey)
       : maskClaudeApiKey(effectiveKey);
-    const model = dbRow?.model || envModel || (isGemini ? 'gemini-1.5-flash' : isOpenAI ? 'gpt-4o-mini' : 'claude-3-5-sonnet-20241022');
+    const model = dbRow?.model || envModel || (isGemini ? 'gemini-3.5-flash' : isOpenAI ? 'gpt-4o-mini' : 'claude-3-5-sonnet-20241022');
     const temperature = Number(dbRow?.temperature ?? 0.7);
     const maxTokens = Number(dbRow?.max_tokens ?? 4096);
     const isActive = Boolean(dbRow?.is_active);
@@ -103,6 +203,7 @@ export class AIProviderConfigService {
       maxTokens,
       isActive,
       isConfigured,
+      configuredVia,
       maskedKey,
       status,
       statusMessage,
@@ -128,7 +229,7 @@ export class AIProviderConfigService {
       configured: cfg.isConfigured,
       connected,
       model: cfg.model,
-      configuredVia: cfg.isConfigured ? 'env' : 'none',
+      configuredVia: cfg.configuredVia || (cfg.isConfigured ? 'env' : 'none'),
       maskedKey: cfg.maskedKey,
       isActive: cfg.isActive,
       temperature: cfg.temperature,
@@ -149,19 +250,13 @@ export class AIProviderConfigService {
     const cleanProvider = provider === 'gemini' ? 'gemini' : provider === 'openai' ? 'openai' : 'claude';
     const providerInstance = AIProviderFactory.getProvider(cleanProvider);
 
-    // If options override is not provided, fetch stored key from config
+    // If options override is not provided, fetch stored key from PostgreSQL (decrypted) or env
     let apiKey = options?.apiKey;
     let model = options?.model;
 
     if (!apiKey) {
       const cfg = await this.getProviderConfig(cleanProvider);
-      if (cleanProvider === 'gemini') {
-        apiKey = getGeminiApiKey();
-      } else if (cleanProvider === 'openai') {
-        apiKey = getOpenAiApiKey();
-      } else {
-        apiKey = getClaudeApiKey();
-      }
+      apiKey = await this.getEffectiveApiKey(cleanProvider);
       if (!model) model = cfg.model;
     }
 
@@ -239,47 +334,42 @@ export class AIProviderConfigService {
     const isGemini = cleanProvider === 'gemini';
     const isOpenAI = cleanProvider === 'openai';
 
-    // 1. Persist credentials to .env if provided
-    if (config.apiKey !== undefined && config.apiKey.trim()) {
-      if (isGemini) {
-        process.env.GEMINI_API_KEY = config.apiKey.trim();
-        persistGeminiEnv(config.apiKey.trim(), config.model);
-      } else if (isOpenAI) {
-        process.env.OPENAI_API_KEY = config.apiKey.trim();
-        persistOpenAiEnv(config.apiKey.trim(), config.model);
-      } else {
-        process.env.ANTHROPIC_API_KEY = config.apiKey.trim();
-        persistClaudeEnv(config.apiKey.trim(), config.model);
+    // 0. Strict Gemini validation BEFORE mutating runtime env or PostgreSQL (preserves existing config on error)
+    if (isGemini) {
+      if (config.apiKey !== undefined && config.apiKey.trim()) {
+        const keyCheck = validateGeminiApiKeyFormat(config.apiKey.trim());
+        if (!keyCheck.valid) {
+          throw new Error(keyCheck.reason || 'Invalid Google Gemini API key format.');
+        }
+      }
+      if (config.model !== undefined && config.model.trim()) {
+        const rawTrimmed = config.model.trim().replace(/^models\//i, '');
+        if (!isVerifiedGeminiModel(rawTrimmed)) {
+          throw new Error(
+            `Unsupported Gemini model "${rawTrimmed}". Please choose a verified model (gemini-3.5-flash, gemini-3.5-flash-lite, gemini-2.5-flash, gemini-2.5-flash-lite, gemini-2.5-pro, gemini-3.1-flash-lite, or gemini-flash-latest).`
+          );
+        }
       }
     }
 
-    if (config.model !== undefined && config.model.trim()) {
-      const cleanModel = isGemini ? resolveGeminiModel(config.model.trim()) : isOpenAI ? resolveOpenAIModel(config.model.trim()) : config.model.trim();
-      if (isGemini) {
-        process.env.GEMINI_MODEL = cleanModel;
-        persistGeminiEnv(undefined, cleanModel);
-      } else if (isOpenAI) {
-        process.env.OPENAI_MODEL = cleanModel;
-        persistOpenAiEnv(undefined, cleanModel);
-      } else {
-        process.env.CLAUDE_MODEL = cleanModel;
-        persistClaudeEnv(undefined, cleanModel);
-      }
-    }
+    // 1. Persist to PostgreSQL ai_provider_configs using a dedicated transaction client (prevents pool leaks)
+    const trimmedApiKey = config.apiKey !== undefined ? config.apiKey.trim() : '';
+    const encryptedApiKey = trimmedApiKey ? encryptProviderApiKey(trimmedApiKey) : null;
 
-    // 2. Persist to PostgreSQL ai_provider_configs
-    await pool.query('BEGIN');
+    const client = await pool.connect();
+    let targetModel: string;
     try {
+      await client.query('BEGIN');
       if (config.isActive) {
-        await pool.query('UPDATE ai_provider_configs SET is_active = false');
+        await client.query('UPDATE ai_provider_configs SET is_active = false');
       }
 
-      const existingRes = await pool.query(
+      const existingRes = await client.query(
         'SELECT * FROM ai_provider_configs WHERE provider = $1',
         [cleanProvider]
       );
 
-      const targetModel = config.model?.trim()
+      targetModel = config.model?.trim()
         ? (isGemini ? resolveGeminiModel(config.model.trim()) : isOpenAI ? resolveOpenAIModel(config.model.trim()) : config.model.trim())
         : (existingRes.rows[0]?.model || (isGemini ? getGeminiModel() : isOpenAI ? getOpenAiModel() : getClaudeModel()));
 
@@ -287,22 +377,103 @@ export class AIProviderConfigService {
       const targetTokens = config.maxTokens ?? Number(existingRes.rows[0]?.max_tokens ?? 4096);
       const targetActive = config.isActive !== undefined ? config.isActive : Boolean(existingRes.rows[0]?.is_active);
 
-      await pool.query(
-        `INSERT INTO ai_provider_configs (provider, model, temperature, max_tokens, is_active, updated_at)
-         VALUES ($1, $2, $3, $4, $5, CURRENT_TIMESTAMP)
+      await client.query(
+        `INSERT INTO ai_provider_configs (provider, model, temperature, max_tokens, is_active, api_key, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, CURRENT_TIMESTAMP)
          ON CONFLICT (provider) DO UPDATE SET
            model = EXCLUDED.model,
            temperature = EXCLUDED.temperature,
            max_tokens = EXCLUDED.max_tokens,
            is_active = EXCLUDED.is_active,
+           api_key = COALESCE(EXCLUDED.api_key, ai_provider_configs.api_key),
            updated_at = CURRENT_TIMESTAMP`,
-        [cleanProvider, targetModel, targetTemp, targetTokens, targetActive]
+        [cleanProvider, targetModel, targetTemp, targetTokens, targetActive, encryptedApiKey]
       );
 
-      await pool.query('COMMIT');
+      await client.query('COMMIT');
     } catch (err) {
-      await pool.query('ROLLBACK');
+      await client.query('ROLLBACK').catch(() => {});
       throw err;
+    } finally {
+      client.release();
+    }
+
+    // 2. Update runtime process.env immediately AFTER DB commit (never overwrite existing key with empty value).
+    // Defer optional local .env sync via setImmediate so filesystem writes never block or interrupt the HTTP response.
+    const shouldSyncLocalEnv = !process.env.VERCEL && process.env.NODE_ENV !== 'production';
+    if (trimmedApiKey) {
+      if (isGemini) {
+        process.env.GEMINI_API_KEY = trimmedApiKey;
+        process.env.GEMINI_MODEL = targetModel;
+        if (shouldSyncLocalEnv) {
+          setImmediate(() => {
+            try {
+              persistGeminiEnv(trimmedApiKey, targetModel);
+            } catch (e) {
+              console.warn('[AIConfig] Deferred local Gemini .env sync skipped:', e);
+            }
+          });
+        }
+      } else if (isOpenAI) {
+        process.env.OPENAI_API_KEY = trimmedApiKey;
+        process.env.OPENAI_MODEL = targetModel;
+        if (shouldSyncLocalEnv) {
+          setImmediate(() => {
+            try {
+              persistOpenAiEnv(trimmedApiKey, targetModel);
+            } catch (e) {
+              console.warn('[AIConfig] Deferred local OpenAI .env sync skipped:', e);
+            }
+          });
+        }
+      } else {
+        process.env.ANTHROPIC_API_KEY = trimmedApiKey;
+        process.env.CLAUDE_MODEL = targetModel;
+        if (shouldSyncLocalEnv) {
+          setImmediate(() => {
+            try {
+              persistClaudeEnv(trimmedApiKey, targetModel);
+            } catch (e) {
+              console.warn('[AIConfig] Deferred local Claude .env sync skipped:', e);
+            }
+          });
+        }
+      }
+    } else if (config.model !== undefined && config.model.trim()) {
+      if (isGemini) {
+        process.env.GEMINI_MODEL = targetModel;
+        if (shouldSyncLocalEnv) {
+          setImmediate(() => {
+            try {
+              persistGeminiEnv(undefined, targetModel);
+            } catch (e) {
+              console.warn('[AIConfig] Deferred local Gemini model .env sync skipped:', e);
+            }
+          });
+        }
+      } else if (isOpenAI) {
+        process.env.OPENAI_MODEL = targetModel;
+        if (shouldSyncLocalEnv) {
+          setImmediate(() => {
+            try {
+              persistOpenAiEnv(undefined, targetModel);
+            } catch (e) {
+              console.warn('[AIConfig] Deferred local OpenAI model .env sync skipped:', e);
+            }
+          });
+        }
+      } else {
+        process.env.CLAUDE_MODEL = targetModel;
+        if (shouldSyncLocalEnv) {
+          setImmediate(() => {
+            try {
+              persistClaudeEnv(undefined, targetModel);
+            } catch (e) {
+              console.warn('[AIConfig] Deferred local Claude model .env sync skipped:', e);
+            }
+          });
+        }
+      }
     }
 
     return this.getProviderConfig(cleanProvider);
