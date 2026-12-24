@@ -305,58 +305,6 @@ export async function runMigration() {
       CREATE INDEX IF NOT EXISTS idx_mcq_translations_fast_lookup
       ON mcq_question_translations (question_id, source_language, translation_language, translation_version, translation_status);
 
-      -- Persistent Tamil translation cache for Previous Year Paper questions
-      CREATE TABLE IF NOT EXISTS pyp_question_translations (
-        id SERIAL PRIMARY KEY,
-        pyp_question_id INT NOT NULL REFERENCES previous_year_paper_questions(id) ON DELETE CASCADE,
-        source_language VARCHAR(8) NOT NULL DEFAULT 'en',
-        translation_language VARCHAR(8) NOT NULL DEFAULT 'ta',
-        translated_question TEXT NOT NULL,
-        translated_option_a TEXT NOT NULL,
-        translated_option_b TEXT NOT NULL,
-        translated_option_c TEXT NOT NULL,
-        translated_option_d TEXT NOT NULL,
-        translated_explanation TEXT NOT NULL DEFAULT '',
-        source_content_hash VARCHAR(64) NOT NULL,
-        translation_status VARCHAR(20) NOT NULL DEFAULT 'approved',
-        provider VARCHAR(50),
-        model_name VARCHAR(120),
-        translation_version INT NOT NULL DEFAULT 1,
-        created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
-        updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
-        CONSTRAINT uq_pyp_translation_question_language UNIQUE (pyp_question_id, translation_language)
-      );
-
-      CREATE INDEX IF NOT EXISTS idx_pyp_translations_fast_lookup
-      ON pyp_question_translations (pyp_question_id, source_language, translation_language, translation_version, translation_status);
-
-      -- Persistent distributed admin token revocation store (JTI / SHA-256 hash only; never raw JWTs)
-      CREATE TABLE IF NOT EXISTS revoked_admin_tokens (
-        token_id VARCHAR(128) PRIMARY KEY,
-        admin_username VARCHAR(100),
-        revoked_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
-        expires_at TIMESTAMP WITH TIME ZONE NOT NULL
-      );
-
-      CREATE INDEX IF NOT EXISTS idx_revoked_admin_tokens_expires_at
-      ON revoked_admin_tokens (expires_at);
-
-      -- Targeted composite indexes for hot query paths (zero duplicates)
-      CREATE INDEX IF NOT EXISTS idx_mock_tests_published_cat_order
-      ON mock_tests (category, test_category, published_at DESC, id DESC)
-      WHERE status IN ('published', 'scheduled');
-
-      CREATE INDEX IF NOT EXISTS idx_mock_attempts_student_completed
-      ON mock_test_attempts (student_id, completed_at DESC);
-
-      CREATE INDEX IF NOT EXISTS idx_student_test_sessions_student_time
-      ON student_test_sessions (student_id, submitted_at DESC);
-
-      CREATE INDEX IF NOT EXISTS idx_mock_test_questions_order
-      ON mock_test_questions (mock_test_id, question_order ASC, id ASC);
-
-      CREATE INDEX IF NOT EXISTS idx_support_tickets_student_created
-      ON support_tickets (student_id, created_at DESC);
     `);
 
     // Backfill existing questions: set study_materials for textbook-grounded or lesson-mapped questions
@@ -1586,6 +1534,95 @@ export async function runMigration() {
         last_login_method, last_device, last_browser, last_os
       FROM agg
       ON CONFLICT (student_user_id) DO NOTHING;
+    `);
+
+
+    // Tables/indexes that depend on tables created later in this migration
+    // (previous_year_paper_questions, mock_tests, support_tickets, ...) run last,
+    // so the migration also succeeds on a fresh, empty database (CI ephemeral DB).
+    await client.query(`
+
+      -- Support tickets table (also ensured by supportTicketService; created here
+      -- so a fresh database has it before the index below is built)
+      CREATE SEQUENCE IF NOT EXISTS support_ticket_number_seq START 1;
+
+      CREATE TABLE IF NOT EXISTS support_tickets (
+        id SERIAL PRIMARY KEY,
+        ticket_number VARCHAR(40) UNIQUE NOT NULL,
+        student_id INT NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+        student_name_snapshot VARCHAR(150) NOT NULL,
+        student_email_snapshot VARCHAR(255) NOT NULL,
+        tnpsc_group_snapshot VARCHAR(50) NOT NULL DEFAULT 'group4',
+        category VARCHAR(100) NOT NULL,
+        subject VARCHAR(200) NOT NULL,
+        description TEXT NOT NULL,
+        priority VARCHAR(20) NOT NULL DEFAULT 'Medium'
+          CHECK (priority IN ('Low', 'Medium', 'High', 'Urgent')),
+        status VARCHAR(30) NOT NULL DEFAULT 'Open'
+          CHECK (status IN ('Open', 'In Progress', 'Waiting for Student', 'Resolved', 'Closed')),
+        assigned_admin_id INT REFERENCES admin_users(id) ON DELETE SET NULL,
+        assigned_admin_name VARCHAR(150),
+        unread_by_admin BOOLEAN NOT NULL DEFAULT TRUE,
+        unread_by_student BOOLEAN NOT NULL DEFAULT FALSE,
+        last_message_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        resolved_at TIMESTAMPTZ,
+        closed_at TIMESTAMPTZ
+      );
+
+      -- Persistent Tamil translation cache for Previous Year Paper questions
+      CREATE TABLE IF NOT EXISTS pyp_question_translations (
+        id SERIAL PRIMARY KEY,
+        pyp_question_id INT NOT NULL REFERENCES previous_year_paper_questions(id) ON DELETE CASCADE,
+        source_language VARCHAR(8) NOT NULL DEFAULT 'en',
+        translation_language VARCHAR(8) NOT NULL DEFAULT 'ta',
+        translated_question TEXT NOT NULL,
+        translated_option_a TEXT NOT NULL,
+        translated_option_b TEXT NOT NULL,
+        translated_option_c TEXT NOT NULL,
+        translated_option_d TEXT NOT NULL,
+        translated_explanation TEXT NOT NULL DEFAULT '',
+        source_content_hash VARCHAR(64) NOT NULL,
+        translation_status VARCHAR(20) NOT NULL DEFAULT 'approved',
+        provider VARCHAR(50),
+        model_name VARCHAR(120),
+        translation_version INT NOT NULL DEFAULT 1,
+        created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+        CONSTRAINT uq_pyp_translation_question_language UNIQUE (pyp_question_id, translation_language)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_pyp_translations_fast_lookup
+      ON pyp_question_translations (pyp_question_id, source_language, translation_language, translation_version, translation_status);
+
+      -- Persistent distributed admin token revocation store (JTI / SHA-256 hash only; never raw JWTs)
+      CREATE TABLE IF NOT EXISTS revoked_admin_tokens (
+        token_id VARCHAR(128) PRIMARY KEY,
+        admin_username VARCHAR(100),
+        revoked_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        expires_at TIMESTAMP WITH TIME ZONE NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_revoked_admin_tokens_expires_at
+      ON revoked_admin_tokens (expires_at);
+
+      -- Targeted composite indexes for hot query paths (zero duplicates)
+      CREATE INDEX IF NOT EXISTS idx_mock_tests_published_cat_order
+      ON mock_tests (category, test_category, published_at DESC, id DESC)
+      WHERE status IN ('published', 'scheduled');
+
+      CREATE INDEX IF NOT EXISTS idx_mock_attempts_student_completed
+      ON mock_test_attempts (student_id, completed_at DESC);
+
+      CREATE INDEX IF NOT EXISTS idx_student_test_sessions_student_time
+      ON student_test_sessions (student_id, submitted_at DESC);
+
+      CREATE INDEX IF NOT EXISTS idx_mock_test_questions_order
+      ON mock_test_questions (mock_test_id, question_order ASC, id ASC);
+
+      CREATE INDEX IF NOT EXISTS idx_support_tickets_student_created
+      ON support_tickets (student_id, created_at DESC);
     `);
 
     await client.query('COMMIT');

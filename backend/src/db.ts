@@ -121,6 +121,20 @@ function buildPoolConfig(): PoolConfig {
     };
   }
 
+  if (process.env.NODE_ENV === 'test') {
+    // CI unit tests import modules that load db.ts but never open a connection.
+    // Return a dummy local config instead of crashing at import time; production
+    // and development still fail fast below when no database is configured.
+    return {
+      host: '127.0.0.1',
+      port: 5432,
+      database: 'tnpsc_ci_test',
+      user: 'tnpsc_ci',
+      password: 'tnpsc_ci_ephemeral_password',
+      ...poolSettings,
+    };
+  }
+
   throw new Error(
     '[DB Config Error] Missing DATABASE_URL (or POSTGRES_URL / PGHOST+PGUSER+PGPASSWORD). ' +
       'Localhost fallback is disabled to prevent database drift. Configure your Neon PostgreSQL DATABASE_URL in backend/.env or Vercel Environment Variables.'
