@@ -29,7 +29,16 @@ export const dbEnvMode: DatabaseEnvMode = (() => {
   return process.env.NODE_ENV === 'production' ? 'production' : 'local';
 })();
 
-const rawConnectionString = (process.env.DATABASE_URL || process.env.POSTGRES_URL || '').trim();
+function cleanEnvValue(raw: string | undefined): string {
+  return (raw || '').trim().replace(/^["']+|["']+$/g, '').trim();
+}
+
+function parsePort(raw: string | undefined, fallback = 5432): number {
+  const port = Number.parseInt(cleanEnvValue(raw), 10);
+  return Number.isInteger(port) && port > 0 && port <= 65535 ? port : fallback;
+}
+
+const rawConnectionString = cleanEnvValue(process.env.DATABASE_URL || process.env.POSTGRES_URL);
 const hasExplicitPgVars = Boolean(process.env.PGHOST && process.env.PGUSER && process.env.PGPASSWORD);
 
 let parsedUrl: URL | null = null;
@@ -44,7 +53,7 @@ if (rawConnectionString) {
 }
 
 const resolvedHost = (parsedUrl?.hostname || process.env.PGHOST || '').trim();
-const resolvedPort = Number(parsedUrl?.port || process.env.PGPORT || 5432);
+const resolvedPort = parsePort(parsedUrl?.port || process.env.PGPORT);
 const resolvedDatabase = (
   parsedUrl?.pathname?.replace(/^\//, '') ||
   process.env.PGDATABASE ||
@@ -254,10 +263,12 @@ function buildPoolConfig(): PoolConfig {
 
   if (hasExplicitPgVars) {
     return {
-      host: process.env.PGHOST,
-      port: parseInt(process.env.PGPORT || '5432', 10),
-      database: process.env.PGDATABASE || (dbEnvMode === 'local' ? 'tnpsc_study_hub' : 'neondb'),
-      user: process.env.PGUSER,
+      host: cleanEnvValue(process.env.PGHOST),
+      // Invalid PGPORT values (quotes/placeholders in hosting env settings)
+      // previously produced NaN and broke every DB connection in production.
+      port: parsePort(process.env.PGPORT),
+      database: cleanEnvValue(process.env.PGDATABASE) || (dbEnvMode === 'local' ? 'tnpsc_study_hub' : 'neondb'),
+      user: cleanEnvValue(process.env.PGUSER),
       password: process.env.PGPASSWORD,
       ssl: sslConfig,
       ...poolSettings,
