@@ -253,9 +253,16 @@ const poolSettings = {
 };
 
 function buildPoolConfig(): PoolConfig {
-  if (rawConnectionString) {
+  if (rawConnectionString && parsedUrl) {
+    // Build explicit config from parsed components instead of handing the raw
+    // connection string to pg: a malformed port/query value in the hosting
+    // env (e.g. port=NaN) otherwise breaks every connection in production.
     return {
-      connectionString: normalizeConnectionStringForPg(rawConnectionString),
+      host: parsedUrl.hostname,
+      port: parsePort(parsedUrl.port || process.env.PGPORT),
+      database: decodeURIComponent(parsedUrl.pathname.replace(/^\//, '')) || resolvedDatabase,
+      user: decodeURIComponent(parsedUrl.username || ''),
+      password: decodeURIComponent(parsedUrl.password || ''),
       ssl: sslConfig,
       ...poolSettings,
     };
