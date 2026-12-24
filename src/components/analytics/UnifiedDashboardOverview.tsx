@@ -15,6 +15,7 @@ import {
   UserPlus,
 } from 'lucide-react';
 import { apiFetch } from '../../utils/api';
+import { createResilientSseConnection, computeBackoffWithJitter } from '../../utils/sseReconnect';
 import { AnimatedCountUp } from './AnimatedCountUp';
 import {
   TotalStudentsRing,
@@ -165,11 +166,11 @@ export const UnifiedDashboardOverview: React.FC<UnifiedDashboardOverviewProps> =
   const [selectedRange, setSelectedRange] = useState<RangeFilterType>('30d');
   const [connectionStatus, setConnectionStatus] = useState<'connecting' | 'live' | 'reconnecting' | 'polling'>('connecting');
   const [autoRefreshEnabled, setAutoRefreshEnabled] = useState<boolean>(true);
-  const sseRef = useRef<EventSource | null>(null);
-  const reconnectTimerRef = useRef<number | null>(null);
-  const reconnectAttemptsRef = useRef<number>(0);
   const inFlightControllerRef = useRef<AbortController | null>(null);
   const sseDebounceTimerRef = useRef<number | null>(null);
+  const outageBackoffRef = useRef<number>(0);
+  const nextAllowedPollAtRef = useRef<number>(0);
+  const authBlockedRef = useRef<boolean>(false);
 
   // Active hover states for charts
   const [hoveredTrendIdx, setHoveredTrendIdx] = useState<number | null>(null);
@@ -177,6 +178,15 @@ export const UnifiedDashboardOverview: React.FC<UnifiedDashboardOverviewProps> =
 
   const fetchDashboardData = useCallback(
     async (manual: boolean = false, range: RangeFilterType = selectedRange) => {
+      if (!manual && (authBlockedRef.current || Date.now() < nextAllowedPollAtRef.current)) {
+        return;
+      }
+      if (manual) {
+        outageBackoffRef.current = 0;
+        nextAllowedPollAtRef.current = 0;
+        authBlockedRef.current = false;
+      }
+
       // Cancel any prior in-flight overview request so Sync / Retry / range switches never overlap
       if (inFlightControllerRef.current) {
         inFlightControllerRef.current.abort();
@@ -185,7 +195,7 @@ export const UnifiedDashboardOverview: React.FC<UnifiedDashboardOverviewProps> =
       inFlightControllerRef.current = controller;
 
       if (manual) setIsRefreshing(true);
-      setError(null);
+      if (manual || !data) setError(null);
 
       try {
         const activeToken =
@@ -217,7 +227,7 @@ export const UnifiedDashboardOverview: React.FC<UnifiedDashboardOverviewProps> =
               break;
             }
             lastStatus = candidateRes.status;
-            // Only fall back to alias paths on 404; never amplify 500/503/401/403 across duplicate aliases
+            // Only fall back to alias paths on 404; never amplify 500/503/504/401/403 across duplicate aliases
             if (candidateRes.status !== 404) {
               res = candidateRes;
               break;
@@ -226,7 +236,10 @@ export const UnifiedDashboardOverview: React.FC<UnifiedDashboardOverviewProps> =
             if (fetchErr?.name === 'AbortError' || controller.signal.aborted) {
               return;
             }
-            // continue fallback candidate only on network failure
+            // Do not cascade timeouts or network outages across 4 duplicate alias endpoints
+            if (fetchErr?.name === 'TimeoutError' || fetchErr?.name === 'NetworkError') {
+              throw fetchErr;
+            }
           }
         }
 
@@ -237,6 +250,7 @@ export const UnifiedDashboardOverview: React.FC<UnifiedDashboardOverviewProps> =
         }
 
         if (res.status === 401 || res.status === 403) {
+          authBlockedRef.current = true;
           throw new Error('Admin session expired. Please re-login to view analytics telemetry.');
         }
 
@@ -248,6 +262,11 @@ export const UnifiedDashboardOverview: React.FC<UnifiedDashboardOverviewProps> =
           } catch {
             // ignore non-JSON error body
           }
+          if (res.status === 503 || res.status === 504 || res.status >= 500) {
+            outageBackoffRef.current = Math.min(5, outageBackoffRef.current + 1);
+            nextAllowedPollAtRef.current =
+              Date.now() + computeBackoffWithJitter(outageBackoffRef.current, 15000, 120000);
+          }
           throw new Error(`Failed to load analytics: HTTP ${res.status}${backendMsg}`);
         }
 
@@ -258,6 +277,9 @@ export const UnifiedDashboardOverview: React.FC<UnifiedDashboardOverviewProps> =
           throw new Error('Unexpected analytics response format from database.');
         }
 
+        outageBackoffRef.current = 0;
+        nextAllowedPollAtRef.current = 0;
+        setError(null);
         setData(payload);
         setLastSyncTime(
           new Date().toLocaleTimeString('en-IN', {
@@ -268,6 +290,11 @@ export const UnifiedDashboardOverview: React.FC<UnifiedDashboardOverviewProps> =
         );
       } catch (err: any) {
         if (err?.name === 'AbortError' || controller.signal.aborted) return;
+        if (err?.name === 'TimeoutError' || err?.name === 'NetworkError') {
+          outageBackoffRef.current = Math.min(5, outageBackoffRef.current + 1);
+          nextAllowedPollAtRef.current =
+            Date.now() + computeBackoffWithJitter(outageBackoffRef.current, 15000, 120000);
+        }
         console.error('[Unified Dashboard] Error:', err);
         setError(err.message || 'Unable to connect to analytics database.');
       } finally {
@@ -278,32 +305,21 @@ export const UnifiedDashboardOverview: React.FC<UnifiedDashboardOverviewProps> =
         }
       }
     },
-    [token, selectedRange]
+    [token, selectedRange, data]
   );
 
   useEffect(() => {
     void fetchDashboardData(false, selectedRange);
-  }, [fetchDashboardData, selectedRange]);
+  }, [token, selectedRange]);
 
-  // Real-Time Server-Sent Events (SSE) synchronization with automatic reconnect & polling fallback
+  // Real-Time Server-Sent Events (SSE) synchronization with bounded exponential backoff & jitter
   useEffect(() => {
-    const cleanupSse = () => {
-      if (sseDebounceTimerRef.current !== null) {
-        window.clearTimeout(sseDebounceTimerRef.current);
-        sseDebounceTimerRef.current = null;
-      }
-      if (reconnectTimerRef.current !== null) {
-        window.clearTimeout(reconnectTimerRef.current);
-        reconnectTimerRef.current = null;
-      }
-      if (sseRef.current) {
-        sseRef.current.close();
-        sseRef.current = null;
-      }
-    };
+    if (sseDebounceTimerRef.current !== null) {
+      window.clearTimeout(sseDebounceTimerRef.current);
+      sseDebounceTimerRef.current = null;
+    }
 
     if (!autoRefreshEnabled) {
-      cleanupSse();
       setConnectionStatus('polling');
       return;
     }
@@ -315,27 +331,16 @@ export const UnifiedDashboardOverview: React.FC<UnifiedDashboardOverviewProps> =
       localStorage.getItem('token') ||
       '';
 
-    if (!activeToken || typeof EventSource === 'undefined') {
-      setConnectionStatus('polling');
-      const fallbackInterval = window.setInterval(() => {
-        void fetchDashboardData(false, selectedRange);
-      }, 30000);
-      return () => {
-        window.clearInterval(fallbackInterval);
-      };
-    }
-
-    let cancelled = false;
     let fallbackPollId: number | null = null;
-
     const startFallbackPolling = () => {
       if (fallbackPollId !== null) return;
       setConnectionStatus('polling');
       fallbackPollId = window.setInterval(() => {
+        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+        if (authBlockedRef.current || Date.now() < nextAllowedPollAtRef.current) return;
         void fetchDashboardData(false, selectedRange);
       }, 30000);
     };
-
     const stopFallbackPolling = () => {
       if (fallbackPollId !== null) {
         window.clearInterval(fallbackPollId);
@@ -343,65 +348,50 @@ export const UnifiedDashboardOverview: React.FC<UnifiedDashboardOverviewProps> =
       }
     };
 
-    const connectSse = () => {
-      if (cancelled) return;
-      cleanupSse();
-      setConnectionStatus(reconnectAttemptsRef.current > 0 ? 'reconnecting' : 'connecting');
+    if (!activeToken || typeof EventSource === 'undefined') {
+      startFallbackPolling();
+      return () => stopFallbackPolling();
+    }
 
-      const streamUrl = `/api/analytics/stream?range=${encodeURIComponent(selectedRange)}&token=${encodeURIComponent(activeToken)}`;
-      const es = new EventSource(streamUrl);
-      sseRef.current = es;
-
-      es.addEventListener('connected', () => {
-        if (cancelled) return;
-        reconnectAttemptsRef.current = 0;
-        stopFallbackPolling();
-        setConnectionStatus('live');
-      });
-
-      es.addEventListener('metrics_updated', () => {
-        if (cancelled) return;
-        if (sseDebounceTimerRef.current !== null) {
-          window.clearTimeout(sseDebounceTimerRef.current);
+    const sseManager = createResilientSseConnection({
+      url: `/api/analytics/stream?range=${encodeURIComponent(selectedRange)}&token=${encodeURIComponent(activeToken)}`,
+      maxReconnectAttempts: 4,
+      baseDelayMs: 3000,
+      maxDelayMs: 45000,
+      shouldReconnect: () => !authBlockedRef.current && Date.now() >= nextAllowedPollAtRef.current,
+      onStatusChange: (status) => {
+        if (status === 'connected') {
+          stopFallbackPolling();
+          setConnectionStatus('live');
+        } else {
+          setConnectionStatus(status);
         }
-        sseDebounceTimerRef.current = window.setTimeout(() => {
-          sseDebounceTimerRef.current = null;
-          if (!cancelled) {
-            void fetchDashboardData(false, selectedRange);
+      },
+      onMaxRetriesExceeded: () => {
+        startFallbackPolling();
+      },
+      events: {
+        metrics_updated: () => {
+          if (sseDebounceTimerRef.current !== null) {
+            window.clearTimeout(sseDebounceTimerRef.current);
           }
-        }, 1500);
-      });
-
-      es.onerror = () => {
-        if (cancelled) return;
-        es.close();
-        sseRef.current = null;
-        reconnectAttemptsRef.current += 1;
-
-        if (reconnectAttemptsRef.current >= 4) {
-          // After 4 failed reconnects, switch gracefully to controlled 30s polling fallback
-          startFallbackPolling();
-          reconnectTimerRef.current = window.setTimeout(() => {
-            reconnectAttemptsRef.current = 1;
-            connectSse();
-          }, 45000);
-          return;
-        }
-
-        setConnectionStatus('reconnecting');
-        const delayMs = Math.min(15000, 2000 * Math.pow(2, reconnectAttemptsRef.current - 1));
-        reconnectTimerRef.current = window.setTimeout(connectSse, delayMs);
-      };
-    };
-
-    connectSse();
+          sseDebounceTimerRef.current = window.setTimeout(() => {
+            sseDebounceTimerRef.current = null;
+            void fetchDashboardData(false, selectedRange);
+          }, 1500);
+        },
+      },
+    });
 
     return () => {
-      cancelled = true;
       stopFallbackPolling();
-      cleanupSse();
+      if (sseDebounceTimerRef.current !== null) {
+        window.clearTimeout(sseDebounceTimerRef.current);
+        sseDebounceTimerRef.current = null;
+      }
+      sseManager.close();
     };
-  }, [token, selectedRange, autoRefreshEnabled, fetchDashboardData]);
+  }, [token, selectedRange, autoRefreshEnabled]);
 
   const handleRangeChange = (newRange: RangeFilterType) => {
     if (newRange === selectedRange) return;

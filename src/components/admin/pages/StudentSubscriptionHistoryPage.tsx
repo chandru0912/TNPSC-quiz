@@ -21,6 +21,7 @@ import {
   Hash,
 } from 'lucide-react';
 import { apiFetch } from '../../../utils/api';
+import { createResilientSseConnection } from '../../../utils/sseReconnect';
 import './StudentLoginHistoryPage.css';
 
 interface StudentSubscriptionHistoryPageProps {
@@ -327,19 +328,16 @@ export const StudentSubscriptionHistoryPage: React.FC<StudentSubscriptionHistory
       return;
     }
 
-    let es: EventSource | null = null;
-    let reconnectTimer: number | null = null;
-    let closed = false;
-
-    const connect = () => {
-      if (closed) return;
-      try {
-        const streamUrl = `/api/analytics/stream?token=${encodeURIComponent(activeToken)}&range=30d`;
-        es = new EventSource(streamUrl);
-        es.addEventListener('connected', () => {
-          setSseStatus('connected');
-        });
-        es.addEventListener('metrics_updated', (ev: MessageEvent) => {
+    const sseManager = createResilientSseConnection({
+      url: `/api/analytics/stream?token=${encodeURIComponent(activeToken)}&range=30d`,
+      maxReconnectAttempts: 4,
+      baseDelayMs: 3000,
+      maxDelayMs: 45000,
+      onStatusChange: (status) => {
+        setSseStatus(status === 'connected' ? 'connected' : status === 'reconnecting' ? 'reconnecting' : 'polling');
+      },
+      events: {
+        metrics_updated: (ev: MessageEvent) => {
           try {
             const payload = JSON.parse(ev.data || '{}');
             const topics: string[] = Array.isArray(payload.topics) ? payload.topics : [];
@@ -353,23 +351,12 @@ export const StudentSubscriptionHistoryPage: React.FC<StudentSubscriptionHistory
           } catch {
             void loadSubscriptionHistory(true);
           }
-        });
-        es.onerror = () => {
-          es?.close();
-          if (closed) return;
-          setSseStatus('reconnecting');
-          reconnectTimer = window.setTimeout(connect, 5000);
-        };
-      } catch {
-        setSseStatus('polling');
-      }
-    };
+        },
+      },
+    });
 
-    connect();
     return () => {
-      closed = true;
-      es?.close();
-      if (reconnectTimer) window.clearTimeout(reconnectTimer);
+      sseManager.close();
     };
   }, [getActiveToken, loadSubscriptionHistory]);
 

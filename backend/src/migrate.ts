@@ -1,4 +1,4 @@
-import pool from './db';
+import pool, { isDatabaseConnectivityError } from './db';
 
 export async function runMigration() {
   const client = await pool.connect();
@@ -1750,8 +1750,12 @@ export function ensureDatabaseSchema(): Promise<void> {
           ) {
             return;
           }
-        } catch {
-          // Fall through to full migration if quick check fails
+        } catch (checkErr: any) {
+          // Do NOT double-wait on pool.connect() inside runMigration() when DB is unreachable or misconfigured
+          if (isDatabaseConnectivityError(checkErr)) {
+            throw checkErr;
+          }
+          // Fall through to full migration only when schema check fails for structural reasons
         }
       }
       await runMigration();

@@ -83,15 +83,14 @@ export const AdminControlCenter: React.FC<AdminControlCenterProps> = ({
 
   const fetchSystemStatus = useCallback(async () => {
     try {
-      // 1. Check PostgreSQL health (live DB check)
+      // 1. Check PostgreSQL health (live DB readiness check)
       try {
-        const healthRes = await apiFetch('/api/health');
+        const healthRes = await apiFetch('/api/health?checkDb=1');
         if (healthRes.ok) {
           const healthData = await healthRes.json();
           const dbIsUp =
             healthData.database === 'connected' ||
-            healthData.services?.database?.status === 'connected' ||
-            healthData.status === 'ok';
+            healthData.services?.database?.status === 'connected';
           setPgStatus(dbIsUp ? 'connected' : 'offline');
         } else {
           setPgStatus('offline');

@@ -1,4 +1,4 @@
-import pool from '../db';
+import pool, { isDatabaseConnectivityError } from '../db';
 import {
   getAwardSettings,
   resolveAwardForPercentage,
@@ -149,35 +149,8 @@ const GENUINE_SUB_SQL = (subAlias: string = 'sub', stuAlias: string = 's') => `(
 
 let cachedLiveActivationIso: string | null = null;
 
-const FATAL_DB_ERROR_CODES = new Set([
-  'ENOTFOUND',
-  'ECONNREFUSED',
-  'ETIMEDOUT',
-  'EAI_AGAIN',
-  '08000',
-  '08001',
-  '08003',
-  '08004',
-  '08006',
-  '53000', // insufficient_resources (Neon quota exceeded — fail fast!)
-  '53100', // disk_full
-  '53200', // out_of_memory
-  '53300', // too_many_connections
-  '57014', // query_canceled / statement_timeout
-  '57P01',
-  '57P02',
-  '57P03',
-]);
-
 function isConnectivityError(err: any): boolean {
-  const code = String(err?.code || '');
-  const msg = String(err?.message || '');
-  return (
-    FATAL_DB_ERROR_CODES.has(code) ||
-    /getaddrinfo|connection terminated|cannot connect|ECONNREFUSED|ENOTFOUND|exceeded the quota|insufficient_resources|statement timeout/i.test(
-      msg
-    )
-  );
+  return isDatabaseConnectivityError(err);
 }
 
 function isTransientConnectTimeout(err: any): boolean {
@@ -240,6 +213,20 @@ export class AnalyticsService {
   // Ensure clean Live Analytics Activation Timestamp exists once in PostgreSQL
   static async ensureLiveAnalyticsBaseline(): Promise<string> {
     if (cachedLiveActivationIso) return cachedLiveActivationIso;
+    try {
+      const existing = await pool.query(
+        `SELECT value FROM analytics_settings WHERE key = 'live_tracking_activated_at' LIMIT 1`
+      );
+      if (existing.rows[0]?.value) {
+        cachedLiveActivationIso = existing.rows[0].value;
+        return cachedLiveActivationIso!;
+      }
+    } catch (err: any) {
+      if (err?.code !== '42P01') {
+        throw err;
+      }
+    }
+
     await pool.query(`
       CREATE TABLE IF NOT EXISTS analytics_settings (
         key VARCHAR(64) PRIMARY KEY,

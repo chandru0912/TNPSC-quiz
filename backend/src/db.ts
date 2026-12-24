@@ -117,11 +117,28 @@ if (!isVercel && !isLocalHost && resolvedHost) {
 }
 
 export const isProductionOrCloud = !isLocalHost && (isVercel || dbEnvMode === 'production');
+export const isPooledNeonHost = /-pooler\./i.test(resolvedHost);
 
 // Disable SSL strictly for local PostgreSQL; enable SSL for Neon/cloud production
 const sslConfig: PoolConfig['ssl'] = isLocalHost
   ? false
   : { rejectUnauthorized: process.env.PG_SSL_REJECT_UNAUTHORIZED === 'true' };
+
+/**
+ * Normalizes PostgreSQL connection strings so `pg` does not conflict between
+ * URL query `sslmode=...` parameters and explicit `PoolConfig.ssl` settings.
+ */
+function normalizeConnectionStringForPg(rawUrl: string): string {
+  if (!rawUrl || isLocalHost) return rawUrl;
+  try {
+    const u = new URL(rawUrl);
+    u.searchParams.delete('sslmode');
+    u.searchParams.delete('channel_binding');
+    return u.toString();
+  } catch {
+    return rawUrl;
+  }
+}
 
 export function getDirectDatabaseUrl(): string {
   if (dbEnvMode === 'local' && !isVercel) {
@@ -137,28 +154,99 @@ export function getDatabaseIdentity() {
     port: Number.isFinite(resolvedPort) ? resolvedPort : 5432,
     database: resolvedDatabase,
     isLocalHost,
+    isPooled: isPooledNeonHost,
     sslEnabled: Boolean(sslConfig),
     isServerless: isVercel,
   };
 }
 
+const DB_ERROR_CONNECTIVITY_CODES = new Set([
+  'ENOTFOUND',
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'ETIMEDOUT',
+  'EAI_AGAIN',
+  '08000',
+  '08001',
+  '08003',
+  '08004',
+  '08006',
+  '08P01',
+  '28P01',
+  '57P01',
+  '57P02',
+  '57P03',
+]);
+
+const DB_ERROR_QUOTA_CODES = new Set(['53000', '53100', '53200', '53300']);
+
+export function isDatabaseConnectivityError(err: any): boolean {
+  if (!err) return false;
+  const code = String(err?.code || '').toUpperCase();
+  const msg = String(err?.message || '');
+  return (
+    DB_ERROR_CONNECTIVITY_CODES.has(code) ||
+    DB_ERROR_QUOTA_CODES.has(code) ||
+    code === '57014' ||
+    /getaddrinfo|econnrefused|enotfound|etimedout|connection terminated|timeout exceeded when trying to connect|password authentication failed|exceeded the quota|insufficient_resources|statement timeout/i.test(
+      msg
+    )
+  );
+}
+
+export function classifyDatabaseError(err: any): {
+  httpStatus: 503 | 504;
+  errorCode: 'DATABASE_QUOTA_EXCEEDED' | 'DATABASE_AUTH_FAILED' | 'DATABASE_QUERY_TIMEOUT' | 'DATABASE_UNAVAILABLE';
+  message: string;
+} {
+  const code = String(err?.code || '').toUpperCase();
+  const msg = String(err?.message || '');
+
+  if (DB_ERROR_QUOTA_CODES.has(code) || /exceeded the quota|insufficient_resources/i.test(msg)) {
+    return {
+      httpStatus: 503,
+      errorCode: 'DATABASE_QUOTA_EXCEEDED',
+      message: 'Database resource or compute quota exceeded. Please check Neon Console limits.',
+    };
+  }
+  if (code === '28P01' || /password authentication failed/i.test(msg)) {
+    return {
+      httpStatus: 503,
+      errorCode: 'DATABASE_AUTH_FAILED',
+      message: 'Database authentication failed. Please verify DATABASE_URL credentials in environment variables.',
+    };
+  }
+  if (code === '57014' || /statement timeout|query read timeout/i.test(msg)) {
+    return {
+      httpStatus: 504,
+      errorCode: 'DATABASE_QUERY_TIMEOUT',
+      message: 'Database query timed out before completion. Please retry shortly.',
+    };
+  }
+  return {
+    httpStatus: 503,
+    errorCode: 'DATABASE_UNAVAILABLE',
+    message: 'Database connection unavailable. Please try again shortly.',
+  };
+}
+
 const parsedPoolMax = Number(process.env.PG_POOL_MAX);
 const poolSettings = {
-  max: Number.isFinite(parsedPoolMax) && parsedPoolMax > 0 ? parsedPoolMax : isVercel ? 3 : 10,
-  connectionTimeoutMillis: 12000,
+  max: Number.isFinite(parsedPoolMax) && parsedPoolMax > 0 ? parsedPoolMax : isVercel ? 5 : 10,
+  connectionTimeoutMillis: isVercel ? 7500 : 10000,
   idleTimeoutMillis: isVercel ? 8000 : 20000,
   maxUses: isVercel ? 500 : 7500,
   keepAlive: true,
   keepAliveInitialDelayMillis: 10000,
-  statement_timeout: isVercel ? 15000 : 20000,
-  query_timeout: isVercel ? 15000 : 20000,
+  statement_timeout: isVercel ? 12000 : 20000,
+  query_timeout: isVercel ? 12000 : 20000,
   allowExitOnIdle: isVercel,
 };
 
 function buildPoolConfig(): PoolConfig {
   if (rawConnectionString) {
     return {
-      connectionString: rawConnectionString,
+      connectionString: normalizeConnectionStringForPg(rawConnectionString),
       ssl: sslConfig,
       ...poolSettings,
     };

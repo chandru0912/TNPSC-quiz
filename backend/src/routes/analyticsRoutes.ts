@@ -1,6 +1,7 @@
 import { Router, Request, Response } from 'express';
 import crypto from 'crypto';
 import { AnalyticsService, TN_DISTRICTS } from '../services/analyticsService';
+import { isDatabaseConnectivityError, classifyDatabaseError } from '../db';
 import { requireAdminAuth, verifyAdminToken, optionalStudentAuth, StudentAuthenticatedRequest } from '../middleware/auth';
 import { analyticsEventBus } from '../services/analyticsEventBus';
 import {
@@ -61,36 +62,9 @@ function normalizeRange(raw: unknown): AnalyticsRange {
   return VALID_RANGES.has(s) ? s : '30d';
 }
 
-const DB_CONNECTIVITY_CODES = new Set([
-  'ENOTFOUND',
-  'ECONNREFUSED',
-  'ECONNRESET',
-  'ETIMEDOUT',
-  'EAI_AGAIN',
-  '08000',
-  '08001',
-  '08003',
-  '08004',
-  '08006',
-  '57P01',
-  '57P02',
-  '57P03',
-]);
-
-const DB_QUOTA_CODES = new Set(['53000', '53100', '53200', '53300']);
-
 function handleAnalyticsRouteError(res: Response, label: string, req: Request, err: any) {
   const code = String(err?.code || '');
   const msg = String(err?.message || 'Unexpected analytics error');
-  const isQuotaError =
-    DB_QUOTA_CODES.has(code) ||
-    /exceeded the quota|insufficient_resources|compute time quota|data transfer quota/i.test(msg);
-  const isQueryTimeout =
-    code === '57014' ||
-    /statement timeout|canceling statement due to statement timeout|query read timeout/i.test(msg);
-  const isDbOutage =
-    DB_CONNECTIVITY_CODES.has(code) ||
-    /getaddrinfo|timeout exceeded when trying to connect|connection terminated|cannot connect/i.test(msg);
 
   console.error(`[Analytics ${label} Error]`, {
     range: req.query?.range || null,
@@ -99,30 +73,13 @@ function handleAnalyticsRouteError(res: Response, label: string, req: Request, e
     message: msg,
   });
 
-  if (isQuotaError) {
-    return res.status(503).json({
+  if (isDatabaseConnectivityError(err)) {
+    const classified = classifyDatabaseError(err);
+    return res.status(classified.httpStatus).json({
       status: 'error',
-      code: 'DATABASE_QUOTA_EXCEEDED',
+      code: classified.errorCode,
       provider: 'neon_postgresql',
-      message:
-        'Neon PostgreSQL project quota exceeded (SQLSTATE 53000). Check Compute / Data Transfer / Storage usage in Neon Console. Existing student and question data is safe.',
-      detail: process.env.NODE_ENV === 'production' ? undefined : msg,
-    });
-  }
-
-  if (isQueryTimeout) {
-    return res.status(504).json({
-      status: 'error',
-      code: 'ANALYTICS_QUERY_TIMEOUT',
-      message: 'Analytics query timed out. Try a shorter date range or retry in a moment.',
-    });
-  }
-
-  if (isDbOutage) {
-    return res.status(503).json({
-      status: 'error',
-      code: 'DATABASE_UNAVAILABLE',
-      message: 'Analytics database is temporarily unreachable. Please retry in a moment.',
+      message: classified.message,
       detail: process.env.NODE_ENV === 'production' ? undefined : msg,
     });
   }
@@ -165,6 +122,7 @@ router.get('/stream', (req: Request, res: Response) => {
   res.setHeader('Connection', 'keep-alive');
   res.setHeader('X-Accel-Buffering', 'no');
   res.flushHeaders?.();
+  res.write('retry: 15000\n\n');
 
   const clientId = analyticsEventBus.addClient(res, range);
 

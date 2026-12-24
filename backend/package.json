@@ -12,7 +12,8 @@
     "verify:oauth:local": "tsx src/scripts/verifyLocalOAuth.ts",
     "migrate:validate": "tsx src/scripts/validateMigrations.ts",
     "start": "node dist/server.js",
-    "db:prod:check": "tsx src/scripts/checkProdDb.ts"
+    "db:prod:check": "tsx src/scripts/checkProdDb.ts",
+    "db:sync:verify": "tsx src/scripts/verifyNeonSync.ts"
   },
   "keywords": [],
   "author": "",

@@ -9,6 +9,7 @@ import {
   Clock,
 } from 'lucide-react';
 import { apiFetch } from '../../utils/api';
+import { createResilientSseConnection } from '../../utils/sseReconnect';
 import { AnalyticsOverviewTab } from './AnalyticsOverviewTab';
 import { TamilNaduMap } from './TamilNaduMap';
 import { LiveMonitoringTab } from './LiveMonitoringTab';
@@ -225,10 +226,6 @@ export const AdvancedAnalyticsDashboard: React.FC<AdvancedAnalyticsDashboardProp
       return;
     }
 
-    let es: EventSource | null = null;
-    let reconnectTimer: number | null = null;
-    let closed = false;
-
     const refreshActiveTabData = async () => {
       if (quotaBlockedRef.current || document.visibilityState !== 'visible') return;
       const now = Date.now();
@@ -237,33 +234,24 @@ export const AdvancedAnalyticsDashboard: React.FC<AdvancedAnalyticsDashboardProp
       await fetchAllAnalytics(true, false);
     };
 
-    const connect = () => {
-      if (closed) return;
-      try {
-        const streamUrl = `/api/analytics/stream?token=${encodeURIComponent(activeToken)}&range=${encodeURIComponent(dateRange)}`;
-        es = new EventSource(streamUrl);
-        es.addEventListener('connected', () => {
-          setSseStatus('connected');
-        });
-        es.addEventListener('metrics_updated', () => {
+    const sseManager = createResilientSseConnection({
+      url: `/api/analytics/stream?token=${encodeURIComponent(activeToken)}&range=${encodeURIComponent(dateRange)}`,
+      maxReconnectAttempts: 4,
+      baseDelayMs: 5000,
+      maxDelayMs: 45000,
+      shouldReconnect: () => !quotaBlockedRef.current,
+      onStatusChange: (status) => {
+        setSseStatus(status === 'connected' ? 'connected' : status === 'reconnecting' ? 'reconnecting' : 'polling');
+      },
+      events: {
+        metrics_updated: () => {
           void refreshActiveTabData();
-        });
-        es.onerror = () => {
-          es?.close();
-          if (closed) return;
-          setSseStatus('reconnecting');
-          reconnectTimer = window.setTimeout(connect, 15000);
-        };
-      } catch {
-        setSseStatus('polling');
-      }
-    };
+        },
+      },
+    });
 
-    connect();
     return () => {
-      closed = true;
-      es?.close();
-      if (reconnectTimer) window.clearTimeout(reconnectTimer);
+      sseManager.close();
     };
   }, [token, dateRange, fetchAllAnalytics]);
 

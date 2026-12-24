@@ -10,7 +10,7 @@ dotenv.config({ path: path.resolve(process.cwd(), '.env.local') }); // Root .env
 
 import express, { Request, Response, NextFunction } from 'express';
 import cors, { CorsOptions } from 'cors';
-import pool, { getDatabaseIdentity } from './db';
+import pool, { getDatabaseIdentity, isDatabaseConnectivityError, classifyDatabaseError } from './db';
 import { ensureDatabaseSchema } from './migrate';
 import { isTrustedOrigin } from './config/trustedOrigins';
 import { normalizePayloadUnicode } from './utils/tamilUnicode';
@@ -369,18 +369,17 @@ const requireSchemaMiddleware = async (_req: Request, res: Response, next: NextF
     await ensureDatabaseSchema();
     next();
   } catch (err: any) {
-    const msg = err?.message || 'Database connection unavailable.';
-    const code = String(err?.code || '').toUpperCase();
-    const isDbConnErr =
-      ['ECONNREFUSED', 'ETIMEDOUT', 'ENOTFOUND', 'ECONNRESET', '57P01', '57P02', '57P03', '08001', '08006'].includes(code) ||
-      /connection terminated|timeout|econnrefused|enotfound|database/i.test(msg);
-    if (isDbConnErr && !res.headersSent) {
-      return res.status(503).json({
+    if (isDatabaseConnectivityError(err) && !res.headersSent) {
+      const classified = classifyDatabaseError(err);
+      return res.status(classified.httpStatus).json({
         success: false,
         status: 'error',
-        errorCode: 'DATABASE_UNAVAILABLE',
-        message: 'Database connection unavailable. Please try again shortly.',
-        error: { code: 'DATABASE_UNAVAILABLE', details: msg },
+        errorCode: classified.errorCode,
+        message: classified.message,
+        error: {
+          code: classified.errorCode,
+          details: process.env.NODE_ENV === 'production' ? undefined : err?.message,
+        },
       });
     }
     next(err);
@@ -538,21 +537,36 @@ app.get(
   }
 );
 
-// Health check endpoint with separate service status for Backend Server, Database Connection, and Authentication Service
-app.get('/api/health', async (_req: Request, res: Response) => {
-  const startDb = Date.now();
-  let dbStatus: 'connected' | 'disconnected' = 'disconnected';
-  let dbLatencyMs: number | null = null;
+// Lightweight /api/health endpoint: DB-free liveness by default; pass ?checkDb=1 (or ?db=1 / ?readiness=1) for bounded DB readiness check
+app.get('/api/health', async (req: Request, res: Response) => {
+  const checkDb =
+    req.query.checkDb === '1' ||
+    req.query.checkDb === 'true' ||
+    req.query.db === '1' ||
+    req.query.db === 'true' ||
+    req.query.readiness === '1' ||
+    req.query.readiness === 'true';
 
-  try {
-    await Promise.race([
-      pool.query('SELECT 1 AS result'),
-      new Promise((_, reject) => setTimeout(() => reject(new Error('Database health check timeout')), 3000)),
-    ]);
-    dbStatus = 'connected';
-    dbLatencyMs = Date.now() - startDb;
-  } catch {
-    dbStatus = 'disconnected';
+  const dbId = getDatabaseIdentity();
+  let dbStatus: 'connected' | 'disconnected' | 'skipped' = 'skipped';
+  let dbLatencyMs: number | null = null;
+  let dbErrorCode: string | undefined;
+
+  if (checkDb) {
+    const startDb = Date.now();
+    try {
+      const probePromise = pool.query('SELECT 1 AS result');
+      probePromise.catch(() => {});
+      await Promise.race([
+        probePromise,
+        new Promise((_, reject) => setTimeout(() => reject(new Error('Database health check timeout')), 2500)),
+      ]);
+      dbStatus = 'connected';
+      dbLatencyMs = Date.now() - startDb;
+    } catch (err: any) {
+      dbStatus = 'disconnected';
+      dbErrorCode = classifyDatabaseError(err).errorCode;
+    }
   }
 
   let jwtOk = false;
@@ -577,6 +591,7 @@ app.get('/api/health', async (_req: Request, res: Response) => {
 
   res.status(200).json({
     status: 'ok',
+    mode: checkDb ? 'readiness' : 'liveness',
     uptime: process.uptime(),
     timestamp: new Date().toISOString(),
     services: {
@@ -587,6 +602,9 @@ app.get('/api/health', async (_req: Request, res: Response) => {
       database: {
         status: dbStatus,
         latencyMs: dbLatencyMs,
+        isLocalHost: dbId.isLocalHost,
+        isPooled: dbId.isPooled,
+        ...(dbErrorCode ? { errorCode: dbErrorCode } : {}),
       },
       authentication: {
         status: authReady ? 'ready' : 'degraded',
@@ -674,6 +692,14 @@ app.use((req: Request, res: Response) => {
 // Global JSON error handler to ensure runtime or middleware errors never drop CORS headers or return raw HTML
 app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
   console.error('[Server Error]:', err?.message || err);
+  if (isDatabaseConnectivityError(err)) {
+    const classified = classifyDatabaseError(err);
+    return res.status(classified.httpStatus).json({
+      status: 'error',
+      code: classified.errorCode,
+      message: classified.message,
+    });
+  }
   const statusCode = typeof err?.status === 'number' ? err.status : typeof err?.statusCode === 'number' ? err.statusCode : 500;
   res.status(statusCode).json({
     status: 'error',
