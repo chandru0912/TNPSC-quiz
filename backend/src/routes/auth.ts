@@ -7,6 +7,7 @@ import {
   revokeAdminToken,
   requireAdminAuth,
   isAuthorizedAdminRole,
+  runBoundedAuthDbQuery,
   AuthenticatedRequest,
 } from '../middleware/auth';
 import { adminLoginLimiter } from '../middleware/rateLimiter';
@@ -200,20 +201,32 @@ router.post(['/login', '/owner-login', '/', '/api/admin/login', '/admin/login'],
     );
 
     authStage = 'db_auth';
-    try {
-      await ensureAdminUsersTable();
-    } catch (err: any) {
-      console.error('Admin table initialization error:', err.message);
-    }
 
-    // 2. Check in Database admin_users table
+    // 2. Check in Database admin_users table directly (initialize table lazily only if missing or uninitialized)
     let dbError: string | null = null;
     let matchedDbUser: { id: number; username: string; name: string; role: string } | null = null;
     try {
-      const dbRes = await pool.query(
-        'SELECT id, username, password, name, role FROM admin_users WHERE LOWER(username) = LOWER($1)',
-        [cleanUser]
-      );
+      let dbRes;
+      try {
+        dbRes = await runBoundedAuthDbQuery(() =>
+          pool.query(
+            'SELECT id, username, password, name, role FROM admin_users WHERE LOWER(username) = LOWER($1)',
+            [cleanUser]
+          )
+        );
+      } catch (queryErr: any) {
+        if (queryErr?.code === '42P01') {
+          await runBoundedAuthDbQuery(() => ensureAdminUsersTable());
+          dbRes = await runBoundedAuthDbQuery(() =>
+            pool.query(
+              'SELECT id, username, password, name, role FROM admin_users WHERE LOWER(username) = LOWER($1)',
+              [cleanUser]
+            )
+          );
+        } else {
+          throw queryErr;
+        }
+      }
 
       if (dbRes.rows.length > 0) {
         const user = dbRes.rows[0];

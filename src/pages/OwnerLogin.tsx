@@ -26,7 +26,7 @@ const OwnerLogin: React.FC = () => {
     let cancelled = false
     apiFetch('/api/admin/verify', {
       headers: { Authorization: `Bearer ${existingToken}` },
-      timeoutMs: 10000,
+      timeoutMs: 25000,
     })
       .then(async (res) => {
         if (!res.ok) {
@@ -71,30 +71,41 @@ const OwnerLogin: React.FC = () => {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ username: cleanUsername, password: cleanPassword }),
-        timeoutMs: 15000,
+        timeoutMs: 25000,
+        retryOnceOnTimeout: true,
       })
 
       const parsed = await parseApiResponse(res)
 
       if (res.ok && parsed.data?.status === 'success' && parsed.data?.token) {
         const issuedToken = String(parsed.data.token)
-        // Server-side verification check before trusting session
-        const verifyRes = await apiFetch('/api/admin/verify', {
-          headers: { Authorization: `Bearer ${issuedToken}` },
-          timeoutMs: 10000,
-        })
-        const verifyParsed = await parseApiResponse(verifyRes)
-        const verifyJson = verifyParsed.data
-        if (!verifyRes.ok || !verifyJson?.valid || !verifyJson?.user) {
-          setError(
-            (typeof verifyJson?.message === 'string' && verifyJson.message.trim()) ||
-              'Admin role verification failed on server. Access denied.'
-          )
-          return
+        let verifiedUser = parsed.data?.user || null
+
+        // Confirm token with server-side verification, tolerating transient verify timeout
+        // only when /api/admin/login already returned a complete authenticated user payload.
+        try {
+          const verifyRes = await apiFetch('/api/admin/verify', {
+            headers: { Authorization: `Bearer ${issuedToken}` },
+            timeoutMs: 20000,
+          })
+          const verifyParsed = await parseApiResponse(verifyRes)
+          const verifyJson = verifyParsed.data
+          if (!verifyRes.ok || !verifyJson?.valid || !verifyJson?.user) {
+            setError(
+              (typeof verifyJson?.message === 'string' && verifyJson.message.trim()) ||
+                'Admin role verification failed on server. Access denied.'
+            )
+            return
+          }
+          verifiedUser = verifyJson.user
+        } catch (verifyErr: any) {
+          if (verifyErr?.name !== 'TimeoutError' || !verifiedUser) {
+            throw verifyErr
+          }
         }
 
         localStorage.setItem('tnpsc_admin_token', issuedToken)
-        localStorage.setItem('tnpsc_admin_user', JSON.stringify(verifyJson.user))
+        localStorage.setItem('tnpsc_admin_user', JSON.stringify(verifiedUser))
         navigate('/admin', { replace: true })
         return
       }
@@ -108,7 +119,7 @@ const OwnerLogin: React.FC = () => {
         setError(classified)
       }
     } catch (err) {
-      const failure = await classifyFetchFailure(err)
+      const failure = await classifyFetchFailure(err, { endpointLabel: '/api/admin/login' })
       setError(failure || 'Unable to reach authentication server.')
     } finally {
       setIsSubmitting(false)

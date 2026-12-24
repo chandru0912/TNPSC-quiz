@@ -1312,7 +1312,8 @@ const Admin = () => {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ username: cleanUser, password: cleanPass }),
-          timeoutMs: 15000,
+          timeoutMs: 25000,
+          retryOnceOnTimeout: true,
         })
         rawText = await res.text().catch(() => '')
         if (rawText) {

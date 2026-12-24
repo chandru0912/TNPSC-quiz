@@ -11,11 +11,54 @@ const LEGACY_DEV_ADMIN_SECRET = 'tnpsc_quiz_admin_jwt_secret_key_2026';
 const LEGACY_DEV_STUDENT_SECRET = 'tnpsc_student_session_secret_key_2026';
 const MIN_PROD_SECRET_LENGTH = 32;
 const REVOKED_CLEANUP_INTERVAL_MS = 5 * 60 * 1000;
+const AUTH_DB_QUERY_TIMEOUT_MS = 4000;
+const AUTH_DB_COOLDOWN_MS = 15000;
 
 // L1 per-instance cache backed by PostgreSQL `revoked_admin_tokens` for multi-instance serverless consistency.
 const revokedAdminTokens = new Map<string, number>();
 let revokedTableReady = false;
 let lastRevokedCleanupMs = 0;
+let authDbUnavailableUntil = 0;
+
+export function isAuthDbTemporarilyUnavailable(): boolean {
+  return Date.now() < authDbUnavailableUntil;
+}
+
+/** Runs lightweight auth DB lookups with a strict timeout and brief cooldown when PostgreSQL is unreachable. */
+export async function runBoundedAuthDbQuery<T>(
+  operation: () => Promise<T>,
+  timeoutMs: number = AUTH_DB_QUERY_TIMEOUT_MS
+): Promise<T> {
+  if (isAuthDbTemporarilyUnavailable()) {
+    throw new Error('Auth database lookup skipped during temporary unavailability cooldown');
+  }
+
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const queryPromise = operation();
+  // Prevent unhandled rejections if timeout wins the race
+  queryPromise.catch(() => {});
+
+  try {
+    const result = await Promise.race([
+      queryPromise,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error(`Auth database lookup timed out after ${timeoutMs}ms`)), timeoutMs);
+      }),
+    ]);
+    authDbUnavailableUntil = 0;
+    return result;
+  } catch (err: any) {
+    const code = String(err?.code || '');
+    const msg = String(err?.message || '').toLowerCase();
+    // Only trip the cooldown on connectivity/timeout failures, not schema errors like 42P01
+    if (code !== '42P01' && (msg.includes('timed out') || msg.includes('timeout') || msg.includes('connect') || msg.includes('econn') || msg.includes('terminat'))) {
+      authDbUnavailableUntil = Date.now() + AUTH_DB_COOLDOWN_MS;
+    }
+    throw err;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
 
 async function ensureRevokedAdminTokensTable(): Promise<void> {
   if (revokedTableReady) return;
@@ -101,17 +144,23 @@ export async function isAdminTokenRevokedDistributed(
   if (isAdminTokenRevoked(token, payload)) return true;
 
   try {
-    await ensureRevokedAdminTokensTable();
-    const res = await pool.query(
-      'SELECT expires_at FROM revoked_admin_tokens WHERE token_id = $1 AND expires_at > NOW() LIMIT 1',
-      [tokenId]
+    const res = await runBoundedAuthDbQuery(() =>
+      pool.query(
+        'SELECT expires_at FROM revoked_admin_tokens WHERE token_id = $1 AND expires_at > NOW() LIMIT 1',
+        [tokenId]
+      )
     );
+    revokedTableReady = true;
     if (res.rows.length > 0) {
       const expMs = new Date(res.rows[0].expires_at).getTime();
       revokedAdminTokens.set(tokenId, Number.isFinite(expMs) ? expMs : Date.now() + 60_000);
       return true;
     }
   } catch (err: any) {
+    if (err?.code === '42P01') {
+      void ensureRevokedAdminTokensTable().catch(() => {});
+      return false;
+    }
     console.warn('[AdminAuth] Distributed revocation lookup notice:', err?.message || err);
   }
   return false;
@@ -241,9 +290,11 @@ async function verifyAdminUserInDatabaseOrEnv(
 
   // 1. Check PostgreSQL admin_users table (authoritative server-side role check)
   try {
-    const dbRes = await pool.query(
-      'SELECT username, name, role FROM admin_users WHERE LOWER(username) = LOWER($1) LIMIT 1',
-      [cleanUser]
+    const dbRes = await runBoundedAuthDbQuery(() =>
+      pool.query(
+        'SELECT username, name, role FROM admin_users WHERE LOWER(username) = LOWER($1) LIMIT 1',
+        [cleanUser]
+      )
     );
     if (dbRes.rows.length > 0) {
       const row = dbRes.rows[0];

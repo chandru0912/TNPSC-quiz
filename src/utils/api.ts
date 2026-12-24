@@ -89,6 +89,7 @@ export function getAuthenticatedApiUrl(path: string): string {
 
 export interface ApiFetchOptions extends RequestInit {
   timeoutMs?: number;
+  retryOnceOnTimeout?: boolean;
 }
 
 // Coalesces concurrent identical GET requests (e.g. StrictMode double-effects or sibling widgets)
@@ -116,11 +117,18 @@ export async function apiFetch(path: string, options: ApiFetchOptions = {}): Pro
     return res.clone();
   }
 
-  return apiFetchInternal(path, options);
+  try {
+    return await apiFetchInternal(path, options);
+  } catch (err: any) {
+    if (options.retryOnceOnTimeout && err?.name === 'TimeoutError' && !options.signal) {
+      return await apiFetchInternal(path, options);
+    }
+    throw err;
+  }
 }
 
 async function apiFetchInternal(path: string, options: ApiFetchOptions = {}): Promise<Response> {
-  const { timeoutMs = 30000, cache = 'no-store', ...fetchOptions } = options;
+  const { timeoutMs = 30000, retryOnceOnTimeout: _retryOnceOnTimeout, cache = 'no-store', ...fetchOptions } = options;
   const primaryUrl = getApiUrl(path);
 
   const mergedHeaders = new Headers(fetchOptions.headers || {});
