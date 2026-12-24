@@ -1,4 +1,5 @@
 const LOCAL_BACKEND_URL = 'http://localhost:5000';
+const PRODUCTION_BACKEND_URL = 'https://tnpsc-quiz-lval.vercel.app';
 
 function isLocalhostUrl(url: string): boolean {
   return /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?(\/|$)/i.test(url.trim());
@@ -181,8 +182,10 @@ async function apiFetchInternal(path: string, options: ApiFetchOptions = {}): Pr
           (import.meta.env?.VITE_API_URL as string) ||
           (import.meta.env?.VITE_API_BASE_URL as string) ||
           (import.meta.env?.VITE_BACKEND_URL as string) ||
-          ''
-        ).trim();
+          PRODUCTION_BACKEND_URL
+        )
+          .trim()
+          .replace(/\/+$/, '');
 
         if (!isBrowserOnLocalhost && productionBackendUrl && !primaryUrl.startsWith(productionBackendUrl)) {
           try {

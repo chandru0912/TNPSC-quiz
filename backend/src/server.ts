@@ -332,6 +332,14 @@ app.post(['/api/admin/login', '/admin/login', '/api/api/admin/login'], (req: Req
   return authRouter(req, res, next);
 });
 
+app.all(['/api/admin/login', '/admin/login', '/api/api/admin/login'], (req: Request, res: Response) => {
+  res.setHeader('Allow', 'GET, POST, OPTIONS');
+  return res.status(405).json({
+    status: 'error',
+    message: `Method Not Allowed (405): ${req.method} is not supported on ${req.originalUrl}. Use POST with application/json credentials.`,
+  });
+});
+
 // Fallback: If a browser visits /admin on the backend API server (e.g. after OAuth),
 // seamlessly forward to the frontend Admin Dashboard preserving all query parameters.
 app.get('/admin', (req: Request, res: Response) => {
