@@ -3,15 +3,66 @@ import dotenv from 'dotenv';
 import dns from 'dns';
 import path from 'path';
 
-if (!process.env.VERCEL) {
-  dotenv.config();
-  dotenv.config({ path: path.resolve(process.cwd(), 'backend/.env') });
-  dotenv.config({ path: path.resolve(process.cwd(), '.env') });
-  dotenv.config({ path: path.resolve(__dirname, '../.env') });
-  dotenv.config({ path: path.resolve(__dirname, '../../backend/.env') });
+const isVercel = Boolean(process.env.VERCEL);
 
-  // Resilient DNS fallback for local Windows/ISP resolvers that intermittently return ENOTFOUND
-  // for cloud PostgreSQL hostnames (e.g. *.aws.neon.tech) while public DNS resolves them cleanly.
+if (!isVercel) {
+  // Deterministic dotenv loading order: backend/.env takes precedence for local development
+  dotenv.config({ path: path.resolve(__dirname, '../.env') });
+  dotenv.config({ path: path.resolve(process.cwd(), 'backend/.env') });
+  dotenv.config();
+}
+
+const LOCAL_HOSTNAMES = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
+
+function isLocalHostname(hostname: string | null | undefined): boolean {
+  if (!hostname) return false;
+  return LOCAL_HOSTNAMES.has(hostname.trim().toLowerCase());
+}
+
+export type DatabaseEnvMode = 'local' | 'production';
+
+export const dbEnvMode: DatabaseEnvMode = (() => {
+  if (isVercel) return 'production';
+  const explicit = String(process.env.DB_ENV || '').trim().toLowerCase();
+  if (explicit === 'local' || explicit === 'development' || explicit === 'dev') return 'local';
+  if (explicit === 'production' || explicit === 'prod' || explicit === 'neon') return 'production';
+  return process.env.NODE_ENV === 'production' ? 'production' : 'local';
+})();
+
+const rawConnectionString = (process.env.DATABASE_URL || process.env.POSTGRES_URL || '').trim();
+const hasExplicitPgVars = Boolean(process.env.PGHOST && process.env.PGUSER && process.env.PGPASSWORD);
+
+let parsedUrl: URL | null = null;
+if (rawConnectionString) {
+  try {
+    parsedUrl = new URL(rawConnectionString);
+  } catch {
+    throw new Error(
+      '[DB Config Error] Invalid DATABASE_URL / POSTGRES_URL format. Expected postgresql://user:password@host:port/database'
+    );
+  }
+}
+
+const resolvedHost = (parsedUrl?.hostname || process.env.PGHOST || '').trim();
+const resolvedPort = Number(parsedUrl?.port || process.env.PGPORT || 5432);
+const resolvedDatabase = (
+  parsedUrl?.pathname?.replace(/^\//, '') ||
+  process.env.PGDATABASE ||
+  (dbEnvMode === 'local' ? 'tnpsc_study_hub' : 'neondb')
+).trim();
+
+export const isLocalHost = isLocalHostname(resolvedHost);
+
+// STRICT ENVIRONMENT GUARD: Local development must NEVER accidentally connect to Neon/cloud DB
+if (dbEnvMode === 'local' && !isVercel && resolvedHost && !isLocalHost) {
+  throw new Error(
+    `[DB Safety Guard] Refusing to connect to non-local host "${resolvedHost}" while DB_ENV=local. ` +
+      `Configure DATABASE_URL in backend/.env to point to localhost:5432/tnpsc_study_hub (never Neon during local dev).`
+  );
+}
+
+// Only install public DNS fallback when connecting to a cloud/remote PostgreSQL host outside Vercel
+if (!isVercel && !isLocalHost && resolvedHost) {
   const globalKey = '__tnpscDnsFallbackInstalled';
   if (!(globalThis as any)[globalKey]) {
     (globalThis as any)[globalKey] = true;
@@ -32,7 +83,7 @@ if (!process.env.VERCEL) {
       const opts = typeof options === 'number' ? { family: options } : options || {};
 
       origLookup(hostname, opts, (err: NodeJS.ErrnoException | null, address: any, family?: number) => {
-        if (!err || err.code !== 'ENOTFOUND' || !hostname || hostname === 'localhost') {
+        if (!err || err.code !== 'ENOTFOUND' || !hostname || isLocalHostname(hostname)) {
           return callback(err, address, family);
         }
 
@@ -65,45 +116,49 @@ if (!process.env.VERCEL) {
   }
 }
 
-export const isProductionOrCloud =
-  process.env.NODE_ENV === 'production' ||
-  Boolean(process.env.VERCEL) ||
-  Boolean(process.env.PGHOST && process.env.PGHOST !== 'localhost' && process.env.PGHOST !== '127.0.0.1') ||
-  Boolean(process.env.DATABASE_URL || process.env.POSTGRES_URL);
+export const isProductionOrCloud = !isLocalHost && (isVercel || dbEnvMode === 'production');
 
-const isServerless = Boolean(process.env.VERCEL);
-const connectionString = (process.env.DATABASE_URL || process.env.POSTGRES_URL || '').trim();
-const hasExplicitPgVars = Boolean(process.env.PGHOST && process.env.PGUSER && process.env.PGPASSWORD);
-const isLocalHost =
-  !connectionString &&
-  (process.env.PGHOST === 'localhost' || process.env.PGHOST === '127.0.0.1');
-
-const sslConfig =
-  isProductionOrCloud && !isLocalHost
-    ? { rejectUnauthorized: process.env.PG_SSL_REJECT_UNAUTHORIZED === 'true' }
-    : undefined;
+// Disable SSL strictly for local PostgreSQL; enable SSL for Neon/cloud production
+const sslConfig: PoolConfig['ssl'] = isLocalHost
+  ? false
+  : { rejectUnauthorized: process.env.PG_SSL_REJECT_UNAUTHORIZED === 'true' };
 
 export function getDirectDatabaseUrl(): string {
-  return process.env.DIRECT_URL || process.env.DATABASE_URL || process.env.POSTGRES_URL || '';
+  if (dbEnvMode === 'local' && !isVercel) {
+    return rawConnectionString;
+  }
+  return (process.env.DIRECT_URL || rawConnectionString).trim();
+}
+
+export function getDatabaseIdentity() {
+  return {
+    dbEnv: dbEnvMode,
+    host: resolvedHost || 'unconfigured',
+    port: Number.isFinite(resolvedPort) ? resolvedPort : 5432,
+    database: resolvedDatabase,
+    isLocalHost,
+    sslEnabled: Boolean(sslConfig),
+    isServerless: isVercel,
+  };
 }
 
 const parsedPoolMax = Number(process.env.PG_POOL_MAX);
 const poolSettings = {
-  max: Number.isFinite(parsedPoolMax) && parsedPoolMax > 0 ? parsedPoolMax : isServerless ? 5 : 15,
-  connectionTimeoutMillis: 15000,
-  idleTimeoutMillis: isServerless ? 10000 : 30000,
-  maxUses: isServerless ? 500 : 7500,
+  max: Number.isFinite(parsedPoolMax) && parsedPoolMax > 0 ? parsedPoolMax : isVercel ? 3 : 10,
+  connectionTimeoutMillis: 12000,
+  idleTimeoutMillis: isVercel ? 8000 : 20000,
+  maxUses: isVercel ? 500 : 7500,
   keepAlive: true,
   keepAliveInitialDelayMillis: 10000,
-  statement_timeout: isServerless ? 25000 : 30000,
-  query_timeout: isServerless ? 25000 : 30000,
-  allowExitOnIdle: isServerless,
+  statement_timeout: isVercel ? 15000 : 20000,
+  query_timeout: isVercel ? 15000 : 20000,
+  allowExitOnIdle: isVercel,
 };
 
 function buildPoolConfig(): PoolConfig {
-  if (connectionString) {
+  if (rawConnectionString) {
     return {
-      connectionString,
+      connectionString: rawConnectionString,
       ssl: sslConfig,
       ...poolSettings,
     };
@@ -113,7 +168,7 @@ function buildPoolConfig(): PoolConfig {
     return {
       host: process.env.PGHOST,
       port: parseInt(process.env.PGPORT || '5432', 10),
-      database: process.env.PGDATABASE || 'neondb',
+      database: process.env.PGDATABASE || (dbEnvMode === 'local' ? 'tnpsc_study_hub' : 'neondb'),
       user: process.env.PGUSER,
       password: process.env.PGPASSWORD,
       ssl: sslConfig,
@@ -137,7 +192,8 @@ function buildPoolConfig(): PoolConfig {
 
   throw new Error(
     '[DB Config Error] Missing DATABASE_URL (or POSTGRES_URL / PGHOST+PGUSER+PGPASSWORD). ' +
-      'Localhost fallback is disabled to prevent database drift. Configure your Neon PostgreSQL DATABASE_URL in backend/.env or Vercel Environment Variables.'
+      'For local development, set DB_ENV=local and DATABASE_URL=postgresql://<user>:<password>@localhost:5432/tnpsc_study_hub in backend/.env. ' +
+      'For Vercel production, configure Neon DATABASE_URL in Vercel Environment Variables.'
   );
 }
 

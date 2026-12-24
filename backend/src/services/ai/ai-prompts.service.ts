@@ -7,17 +7,23 @@ import pool from '../../db';
 import { AIProviderName, AIPromptType, AIPromptRecord } from './ai-provider.interface';
 import { CLAUDE_DEFAULT_PROMPTS } from './providers/claude/claude.prompts';
 import { GEMINI_DEFAULT_PROMPTS } from './providers/gemini/gemini.prompts';
+import { NEMOTRON_DEFAULT_PROMPTS } from './providers/nemotron/nemotron.prompts';
 
 export class AIPromptsService {
   /**
    * Initializes default prompts in the database if empty.
    */
   static async seedDefaultsIfEmpty(): Promise<void> {
-    const providers: AIProviderName[] = ['claude', 'gemini', 'openai'];
+    const providers: AIProviderName[] = ['claude', 'gemini', 'openai', 'ollama', 'nemotron'];
     const types: AIPromptType[] = ['notes_system', 'notes_template', 'mcq_system', 'mcq_template'];
 
     for (const provider of providers) {
-      const defMap = provider === 'claude' ? CLAUDE_DEFAULT_PROMPTS : provider === 'openai' ? CLAUDE_DEFAULT_PROMPTS : GEMINI_DEFAULT_PROMPTS;
+      const defMap =
+        provider === 'claude'
+          ? CLAUDE_DEFAULT_PROMPTS
+          : provider === 'nemotron'
+          ? NEMOTRON_DEFAULT_PROMPTS
+          : GEMINI_DEFAULT_PROMPTS;
       for (const type of types) {
         const def = (defMap as any)[type];
         if (!def) continue;
@@ -77,7 +83,12 @@ export class AIPromptsService {
       // Fallback to static defaults
     }
 
-    const defMap = provider === 'claude' ? CLAUDE_DEFAULT_PROMPTS : provider === 'openai' ? CLAUDE_DEFAULT_PROMPTS : GEMINI_DEFAULT_PROMPTS;
+    const defMap =
+      provider === 'claude'
+        ? CLAUDE_DEFAULT_PROMPTS
+        : provider === 'nemotron'
+        ? NEMOTRON_DEFAULT_PROMPTS
+        : GEMINI_DEFAULT_PROMPTS;
     return (defMap as any)[promptType]?.content || '';
   }
 

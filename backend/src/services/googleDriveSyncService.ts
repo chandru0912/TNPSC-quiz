@@ -632,9 +632,9 @@ export async function getDriveSyncDiagnostic(): Promise<DriveSyncDiagnostic> {
 
   const [gdmRes, tbRes, dupGdmRes, dupTbRes, failedLogsRes] = await Promise.all([
     pool.query(`SELECT google_drive_file_id FROM google_drive_materials WHERE COALESCE(sync_status, 'ACTIVE') = 'ACTIVE'`),
-    pool.query(`SELECT google_drive_file_id, file_path FROM textbooks`),
-    pool.query(`SELECT google_drive_file_id FROM google_drive_materials GROUP BY google_drive_file_id HAVING COUNT(*) > 1`),
-    pool.query(`SELECT google_drive_file_id FROM textbooks WHERE google_drive_file_id IS NOT NULL GROUP BY google_drive_file_id HAVING COUNT(*) > 1`),
+    pool.query(`SELECT google_drive_file_id, file_path FROM textbooks WHERE deleted_at IS NULL AND COALESCE(drive_available, true) = true`),
+    pool.query(`SELECT google_drive_file_id FROM google_drive_materials WHERE COALESCE(sync_status, 'ACTIVE') = 'ACTIVE' GROUP BY google_drive_file_id HAVING COUNT(*) > 1`),
+    pool.query(`SELECT google_drive_file_id FROM textbooks WHERE google_drive_file_id IS NOT NULL AND deleted_at IS NULL GROUP BY google_drive_file_id, LOWER(COALESCE(drive_account_email, '')) HAVING COUNT(*) > 1`),
     pool.query(`SELECT id, status, total_drive_files, inserted_count, error_message, started_at, completed_at FROM google_drive_sync_logs WHERE status != 'COMPLETED' ORDER BY id DESC LIMIT 10`),
   ]);
 

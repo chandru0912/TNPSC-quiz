@@ -365,6 +365,10 @@
   border-radius: 18px;
   backdrop-filter: blur(16px);
   position: relative;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+  overflow: hidden;
 }
 
 .aiwf-zone-panel.zone-left {
@@ -443,6 +447,27 @@
   display: flex;
   flex-direction: column;
   gap: 0.62rem;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.aiwf-provider-status-card {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  padding: 0.55rem 0.75rem;
+  border-radius: 8px;
+  font-size: 0.75rem;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.aiwf-provider-status-break {
+  overflow-wrap: anywhere;
+  word-break: break-all;
 }
 
 .aiwf-left-row-2 {
@@ -455,6 +480,8 @@
   display: flex;
   flex-direction: column;
   gap: 0.26rem;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .aiwf-field label {
@@ -622,6 +649,12 @@
   box-shadow: 0 0 22px rgba(245, 158, 11, 0.28);
 }
 
+.aiwf-node-card.status-PARTIAL {
+  border-color: #f59e0b;
+  background: linear-gradient(145deg, rgba(245, 158, 11, 0.14), rgba(15, 23, 42, 0.92));
+  box-shadow: 0 0 20px rgba(245, 158, 11, 0.22);
+}
+
 .aiwf-node-top {
   display: flex;
   align-items: center;
@@ -702,6 +735,11 @@
 }
 
 .aiwf-node-card.status-PAUSED .aiwf-agent-icon-stage {
+  color: #fbbf24;
+  border-color: rgba(245, 158, 11, 0.55);
+}
+
+.aiwf-node-card.status-PARTIAL .aiwf-agent-icon-stage {
   color: #fbbf24;
   border-color: rgba(245, 158, 11, 0.55);
 }
@@ -799,6 +837,10 @@
 
 .aiwf-node-card.status-FAILED .aiwf-node-progress-inner {
   background: #ef4444;
+}
+
+.aiwf-node-card.status-PARTIAL .aiwf-node-progress-inner {
+  background: linear-gradient(90deg, #f59e0b, #fbbf24);
 }
 
 .aiwf-node-metrics {
@@ -2665,4 +2707,79 @@
     flex: 1 1 auto;
     justify-content: center;
   }
+}
+
+/* ============================================================================
+ * EXACT MCQ GENERATION COUNTERS & SUB-BATCH PROGRESS (STAGE 7 - STAGE 11)
+ * ============================================================================ */
+.aiwf-mcq-counters-box {
+  margin-top: 0.65rem;
+  margin-bottom: 0.75rem;
+  padding: 0.75rem;
+  border-radius: 10px;
+  border: 1px solid rgba(56, 189, 248, 0.25);
+  background: rgba(15, 23, 42, 0.72);
+}
+
+.aiwf-mcq-counters-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  margin-bottom: 0.6rem;
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: #e2e8f0;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.aiwf-mcq-batch-badge {
+  padding: 0.16rem 0.55rem;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 700;
+  background: rgba(56, 189, 248, 0.16);
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  color: #7dd3fc;
+}
+
+.aiwf-mcq-counters-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+  gap: 0.45rem;
+}
+
+.aiwf-mcq-counter-item {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+  padding: 0.45rem 0.55rem;
+  border-radius: 8px;
+  background: rgba(30, 41, 59, 0.65);
+  border: 1px solid rgba(148, 163, 184, 0.16);
+}
+
+.aiwf-mcq-counter-item .lbl {
+  font-size: 0.68rem;
+  color: #94a3b8;
+  line-height: 1.2;
+}
+
+.aiwf-mcq-counter-item .val {
+  font-size: 0.96rem;
+  font-weight: 800;
+  color: #f8fafc;
+}
+
+.aiwf-mcq-counter-item .val.ok {
+  color: #34d399;
+}
+
+.aiwf-mcq-counter-item .val.warn {
+  color: #fbbf24;
+}
+
+.aiwf-mcq-counter-item .val.bad {
+  color: #f87171;
 }

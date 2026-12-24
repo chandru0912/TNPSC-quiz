@@ -44,8 +44,13 @@ interface StudyNoteRecord {
   language: string
   noteFormat?: 'short' | 'full'
   title: string
+  description?: string
   content: string
   contentHtml?: string | null
+  pdfFilename?: string | null
+  pdfSizeBytes?: number | null
+  hasPdf?: boolean
+  pdfUrl?: string | null
   tags?: any
   status: string
   sourceReference?: string | null
@@ -320,6 +325,36 @@ const StudyNotesPage: React.FC = () => {
   const [error, setError] = useState<string | null>(null)
   const [driveMaterial, setDriveMaterial] = useState<GoogleDriveMaterialItem | null>(null)
   const [isPdfViewerOpen, setIsPdfViewerOpen] = useState(false)
+  const [attachedNotePdfUrl, setAttachedNotePdfUrl] = useState<string | null>(null)
+  const [attachedNotePdfTitle, setAttachedNotePdfTitle] = useState<string>('')
+
+  const handleOpenAttachedNotePdf = async (note: StudyNoteRecord, download = false) => {
+    if (!note.pdfUrl) return
+    const authToken = localStorage.getItem('tnpsc_student_token') || localStorage.getItem('tnpsc_admin_token') || ''
+    try {
+      const res = await apiFetch(`${note.pdfUrl}${download ? '?download=1' : ''}`, {
+        headers: authToken ? { Authorization: `Bearer ${authToken}` } : undefined,
+      })
+      if (!res.ok) return
+      const blob = await res.blob()
+      const blobUrl = URL.createObjectURL(blob)
+      if (download) {
+        const a = document.createElement('a')
+        a.href = blobUrl
+        a.download = note.pdfFilename || `${note.title || 'study-notes'}.pdf`
+        document.body.appendChild(a)
+        a.click()
+        a.remove()
+        setTimeout(() => URL.revokeObjectURL(blobUrl), 5000)
+      } else {
+        if (attachedNotePdfUrl) URL.revokeObjectURL(attachedNotePdfUrl)
+        setAttachedNotePdfUrl(blobUrl)
+        setAttachedNotePdfTitle(note.title || note.pdfFilename || 'Study Notes PDF')
+      }
+    } catch (err) {
+      console.warn('Failed to open attached study note PDF:', err)
+    }
+  }
 
   // Real-Time Reading Progress Logging
   useEffect(() => {
@@ -623,6 +658,11 @@ const StudyNotesPage: React.FC = () => {
     return matching.length > 0 ? matching : notes
   }, [notes, activeFormat])
 
+  const attachedPdfNotes = useMemo(
+    () => filteredNotes.filter((n) => n.hasPdf && n.pdfUrl),
+    [filteredNotes]
+  )
+
   // Automatic Topic-Wise Separation:
   // Converts database topic records or segments content into individual topic cards
   const displayTopics = useMemo<TopicDisplayCard[]>(() => {
@@ -826,6 +866,76 @@ const StudyNotesPage: React.FC = () => {
 
       {/* Main Content Area */}
       <main className="study-notes-container">
+        {attachedPdfNotes.length > 0 && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem', marginBottom: '1.25rem' }}>
+            {attachedPdfNotes.map((pdfNote) => (
+              <div
+                key={`pdf-${pdfNote.id}`}
+                className="study-state-card glass"
+                style={{
+                  textAlign: 'left',
+                  padding: '1rem 1.25rem',
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  flexWrap: 'wrap',
+                  gap: '0.75rem',
+                }}
+              >
+                <div>
+                  <div style={{ fontWeight: 700, color: '#ffd700', fontSize: '0.95rem' }}>
+                    {pdfNote.title || pdfNote.pdfFilename || 'Study Notes PDF'}
+                  </div>
+                  {pdfNote.description && (
+                    <div style={{ color: '#cbd5e1', fontSize: '0.84rem', marginTop: '0.2rem' }}>
+                      {pdfNote.description}
+                    </div>
+                  )}
+                  <div style={{ color: '#94a3b8', fontSize: '0.76rem', marginTop: '0.25rem' }}>
+                    {pdfNote.pdfFilename || 'Attached PDF'}
+                    {pdfNote.pdfSizeBytes ? ` • ${(pdfNote.pdfSizeBytes / (1024 * 1024)).toFixed(2)} MB` : ''}
+                  </div>
+                </div>
+                <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+                  <button
+                    className="study-btn study-btn-primary"
+                    onClick={() => handleOpenAttachedNotePdf(pdfNote, false)}
+                  >
+                    <BookOpen size={15} />
+                    <span>View PDF</span>
+                  </button>
+                  <button
+                    className="study-btn study-btn-secondary"
+                    onClick={() => handleOpenAttachedNotePdf(pdfNote, true)}
+                  >
+                    <span>Download PDF</span>
+                  </button>
+                </div>
+              </div>
+            ))}
+            {attachedNotePdfUrl && (
+              <div className="study-state-card glass" style={{ padding: '0.75rem', textAlign: 'left' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.5rem' }}>
+                  <strong style={{ color: '#ffd700', fontSize: '0.9rem' }}>{attachedNotePdfTitle}</strong>
+                  <button
+                    className="study-btn study-btn-secondary"
+                    onClick={() => {
+                      URL.revokeObjectURL(attachedNotePdfUrl)
+                      setAttachedNotePdfUrl(null)
+                    }}
+                  >
+                    Close PDF
+                  </button>
+                </div>
+                <iframe
+                  title={attachedNotePdfTitle}
+                  src={attachedNotePdfUrl}
+                  style={{ width: '100%', height: '560px', border: 'none', borderRadius: '8px', background: '#0f172a' }}
+                />
+              </div>
+            )}
+          </div>
+        )}
         {loading ? (
           <div className="study-state-card glass">
             <Loader2 size={42} className="study-state-icon animate-spin" />

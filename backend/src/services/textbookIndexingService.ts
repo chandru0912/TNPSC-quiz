@@ -14,6 +14,8 @@
 import crypto from 'crypto';
 import pool from '../db';
 import { extractPageSyllabusMeta, isFrontOrBackMatterPage, normalizeTamilPdfText } from './pdfProcessor';
+import { getMappedTextbookSubjects } from './mcqCascadeService';
+import { isStrictTextbookSubjectCompatible } from './stage2To6IntegrityService';
 
 export interface TextbookIndexingResult {
   textbookId: number;
@@ -220,17 +222,26 @@ function parseTocFromPages(pages: Array<{ page_number: number; content: string }
   const frontPages = pages.filter((p) => p.page_number <= 12);
   for (const p of frontPages) {
     const text = normalizeTamilPdfText(p.content || '');
-    if (!/(?:contents|பொருளடக்கம்|index|unit\s*1|அலகு\s*1|இயல்\s*1)/i.test(text)) continue;
+    if (!/(?:contents|பொருளடக்கம்|பொபாருளடக்கம்|index|unit\s*1|அலகு\s*1|இயல்\s*1)/i.test(text)) continue;
 
     const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
     for (const line of lines) {
-      // Match patterns like "1. Measurement ... 1" or "Unit 1 Evolution of Humans 102" or "1 அளவீடுகள் 1"
-      const m = line.match(/^(?:(?:unit|chapter|lesson|அலகு|இயல்|பாடம்)\s*[-:.]?\s*)?(\d{1,2})[.)\s]+([^\d\n]{3,90}?)(?:\s+\.{2,}\s*|\s+)(\d{1,3})\s*$/i);
+      // Match patterns like "1. Measurement ... 1", "1 அளவீடுகள் ... 1 ஜுன்", "2. Land and Oceans 176 July & August", "Unit 1 Evolution of Humans 102"
+      const m = line.match(
+        /^(?:(?:unit|chapter|lesson|அலகு|இயல்|பாடம்)\s*[-:.]?\s*)?(\d{1,2})[.)\s]+([^\d\n]{2,90}?)(?:\s+\.{2,}\s*|\s+)(\d{1,3})(?:\s+(?:(?:June|July|August|September|October|November|December|January|February|March|April|May|Term\s*[123]|[A-Za-z]{2,14}|[\u0B80-\u0BFF]{2,20})(?:[\s,&/\-–]+(?:&|and|to|மற்றும்)?[\s,&/\-–]*(?:June|July|August|September|October|November|December|January|February|March|April|May|Term\s*[123]|[A-Za-z]{2,14}|[\u0B80-\u0BFF]{2,20}))*))?\s*$/i
+      );
       if (m) {
         const unitNumber = parseInt(m[1], 10);
         const title = m[2].replace(/[.\-–—:|]+$/g, '').trim();
         const printedPage = parseInt(m[3], 10);
-        if (unitNumber >= 1 && unitNumber <= 25 && title.length >= 3 && printedPage >= 1 && printedPage <= 500) {
+        if (
+          unitNumber >= 1 &&
+          unitNumber <= 25 &&
+          title.length >= 3 &&
+          !/^(?:unit|topic|page|month|table of contents)$/i.test(title) &&
+          printedPage >= 1 &&
+          printedPage <= 500
+        ) {
           const key = `${unitNumber}:${title.toLowerCase()}`;
           if (!seen.has(key)) {
             seen.add(key);
@@ -252,39 +263,37 @@ function makeSlug(text: string): string {
   return ascii || 'lesson';
 }
 
-function isSubjectCompatible(syllabusSubjectId: string, syllabusUnitNum: number, textbookSubject: string, lessonTitle: string): boolean {
+function isSubjectCompatible(
+  syllabusSubjectId: string,
+  syllabusUnitNum: number,
+  textbookSubject: string,
+  lessonTitle: string,
+  standard?: number
+): boolean {
   const tbSub = String(textbookSubject || '').toLowerCase().trim();
   const sylSub = String(syllabusSubjectId || '').toLowerCase().trim();
+  const titleLow = String(lessonTitle || '').toLowerCase();
 
-  if (sylSub.includes('tamil')) return tbSub.includes('tamil');
-  if (sylSub.includes('english')) return tbSub.includes('english');
-  if (sylSub.includes('aptitude') || sylSub.includes('mental')) {
-    return tbSub.includes('math') || tbSub.includes('aptitude');
-  }
-
-  // General Studies spans Science, Social Science, Physics, Chemistry, Botany, Zoology, History, Geography, Civics, Economics, Political Science, Ethics
   if (sylSub.includes('general-studies') || sylSub.includes('general_studies')) {
-    const titleLow = String(lessonTitle || '').toLowerCase();
-    if (tbSub.includes('tamil') || tbSub.includes('english') || tbSub.includes('math')) return false;
-    if (syllabusUnitNum === 1) {
-      return /science|physics|chemistry|biology|botany|zoology/i.test(tbSub) && !/social|political/i.test(tbSub);
+    if (
+      (syllabusUnitNum === 4 || syllabusUnitNum === 6 || syllabusUnitNum === 8) &&
+      /tamil/i.test(tbSub) &&
+      /sangam|thirukkural|சங்க|திருக்குறள்/i.test(titleLow)
+    ) {
+      return true;
     }
-    if (syllabusUnitNum === 2 || syllabusUnitNum === 3) {
-      return /social|geography|science|economics/i.test(tbSub);
-    }
-    if (syllabusUnitNum === 4 || syllabusUnitNum === 7 || syllabusUnitNum === 8) {
-      return /social|history|ethics|indian culture/i.test(tbSub) || (/tamil/i.test(tbSub) && /sangam|thirukkural|சங்க|திருக்குறள்/i.test(titleLow));
-    }
-    if (syllabusUnitNum === 5 || syllabusUnitNum === 9) {
-      return /social|civics|political|polity|commerce/i.test(tbSub);
-    }
-    if (syllabusUnitNum === 6) {
-      return /social|economics|economy|commerce/i.test(tbSub);
-    }
-    return true;
+    const cleanSubj = sylSub.replace(/^group(?:1|2a|2|4)[-_]+/i, '');
+    const mapped = getMappedTextbookSubjects(cleanSubj || 'general-studies', syllabusUnitNum, lessonTitle, standard);
+    return isStrictTextbookSubjectCompatible(tbSub, mapped);
   }
 
-  return tbSub.includes(sylSub) || sylSub.includes(tbSub);
+  const mapped = getMappedTextbookSubjects(
+    sylSub.replace(/^group(?:1|2a|2|4)[-_]+/i, '') || sylSub,
+    syllabusUnitNum,
+    lessonTitle,
+    standard
+  );
+  return isStrictTextbookSubjectCompatible(tbSub, mapped);
 }
 
 function termCompatible(syllabusTerm: string | null, textbookTerm: string | null): boolean {
@@ -365,7 +374,7 @@ export async function indexTextbookPages(textbookId: number): Promise<TextbookIn
 
   const tocEntries = parseTocFromPages(pages);
 
-  // Estimate offset between printed page numbers and PDF page numbers
+  // Estimate offset between printed page numbers and PDF page numbers (skip TOC/front-matter lines!)
   let tocPageOffset = 0;
   if (tocEntries.length > 0) {
     const firstEntry = tocEntries[0];
@@ -375,7 +384,11 @@ export async function indexTextbookPages(textbookId: number): Promise<TextbookIn
         (p) =>
           p.page_number > 4 &&
           p.page_number <= 30 &&
-          firstWords.some((w) => normalizeTamilPdfText(p.content || '').toLowerCase().includes(w))
+          !/(?:table of contents|contents\b|பொருளடக்கம்)/i.test(String(p.content || '').slice(0, 300)) &&
+          (new RegExp(`(?:^|\\n)\\s*(?:unit\\s*)?${firstEntry.unitNumber}\\s+${firstWords[0]}`, 'i').test(
+            normalizeTamilPdfText(p.content || '').slice(0, 260)
+          ) ||
+            firstWords.some((w) => normalizeTamilPdfText(p.content || '').toLowerCase().includes(w)))
       );
       if (hit) {
         tocPageOffset = hit.page_number - firstEntry.printedPage;
@@ -462,6 +475,7 @@ export async function indexTextbookPages(textbookId: number): Promise<TextbookIn
     extractedPages++;
 
     // Check TOC boundary hit first (if TOC parsed cleanly)
+    const hasReliableTocPages = tocEntries.length >= 2 && tocEntries.some((e) => e.printedPage != null);
     const tocHit = tocEntries.find(
       (e) => e.printedPage != null && e.printedPage + tocPageOffset === pageNum
     );
@@ -493,15 +507,26 @@ export async function indexTextbookPages(textbookId: number): Promise<TextbookIn
     }
 
     if (meta.unitId) {
-      if (meta.unitId !== activeUnitId && !tocHit) {
-        activeLessonTitle = meta.lessonTitle || `${subject} Unit ${meta.unitId}`;
-        activeChapterTitle = meta.chapterTitle || null;
+      const tocConfirmsUnitSwitch =
+        !hasReliableTocPages ||
+        Boolean(tocHit && tocHit.unitNumber === meta.unitId) ||
+        tocEntries.some(
+          (e) =>
+            e.unitNumber === meta.unitId &&
+            e.printedPage != null &&
+            Math.abs(e.printedPage + tocPageOffset - pageNum) <= 2
+        );
+      if (meta.unitId === activeUnitId || tocConfirmsUnitSwitch) {
+        if (meta.unitId !== activeUnitId && !tocHit) {
+          activeLessonTitle = meta.lessonTitle || `${subject} Unit ${meta.unitId}`;
+          activeChapterTitle = meta.chapterTitle || null;
+        }
+        activeUnitId = meta.unitId;
+        if (meta.unitTitle) activeUnitTitle = meta.unitTitle;
       }
-      activeUnitId = meta.unitId;
     }
-    if (meta.unitTitle) activeUnitTitle = meta.unitTitle;
-    if (meta.chapterTitle) activeChapterTitle = meta.chapterTitle;
-    if (meta.lessonTitle) activeLessonTitle = meta.lessonTitle;
+    if (meta.chapterTitle && (!meta.unitId || meta.unitId === activeUnitId)) activeChapterTitle = meta.chapterTitle;
+    if (meta.lessonTitle && (!meta.unitId || meta.unitId === activeUnitId)) activeLessonTitle = meta.lessonTitle;
     if (meta.topic) activeTopic = meta.topic;
 
     const canonicalLessonId = `tb${textbookId}-u${activeUnitId}-${makeSlug(activeLessonTitle)}`;
@@ -544,7 +569,7 @@ export async function indexTextbookPages(textbookId: number): Promise<TextbookIn
 
   for (const sl of sylRes.rows) {
     const unitNum = Number(sl.unit_number || 1);
-    if (!isSubjectCompatible(sl.subject_id, unitNum, subject, sl.title)) continue;
+    if (!isSubjectCompatible(sl.subject_id, unitNum, subject, sl.title, standard)) continue;
     if (!termCompatible(sl.term, term)) continue;
 
     // Prefer English textbooks for English-title syllabus lessons unless it's General Tamil or Tamil-script title
@@ -558,15 +583,28 @@ export async function indexTextbookPages(textbookId: number): Promise<TextbookIn
     const keywords = extractBilingualKeywords(sl.title);
     if (keywords.length === 0 || bodyPlans.length === 0) continue;
 
-    // Score each body page
+    // Score each body page with stem-aware matching (forces<->force, measurements<->measurement, laws<->law)
+    const stemWords = (s: string) =>
+      s
+        .toLowerCase()
+        .replace(/[^a-z0-9\u0B80-\u0BFF\s]/g, ' ')
+        .split(/\s+/)
+        .map((w) => (w.length > 4 && w.endsWith('s') && !w.endsWith('ss') ? w.slice(0, -1) : w))
+        .filter((w) => w.length >= 3 && !STOP_WORDS.has(w));
+
     const scored: Array<{ pageNumber: number; score: number }> = [];
     const cleanTitleLow = normalizeTamilPdfText(sl.title || '').toLowerCase().trim();
+    const titleStemSet = stemWords(cleanTitleLow);
 
     for (const bp of bodyPlans) {
       let score = 0;
       const bpLessonLow = bp.lessonTitle.toLowerCase();
+      const bpLessonStem = stemWords(bpLessonLow);
+      const overlapCount = titleStemSet.filter((tw) => bpLessonStem.includes(tw)).length;
       if (cleanTitleLow.length >= 4 && (bpLessonLow.includes(cleanTitleLow) || cleanTitleLow.includes(bpLessonLow))) {
-        score += 60;
+        score += 65;
+      } else if (titleStemSet.length > 0 && overlapCount >= Math.min(2, titleStemSet.length)) {
+        score += 55 + overlapCount * 5;
       }
       if (cleanTitleLow.length >= 5 && bp.lowerContent.includes(cleanTitleLow)) {
         score += 40;
@@ -578,26 +616,47 @@ export async function indexTextbookPages(textbookId: number): Promise<TextbookIn
           score += 6;
         }
       }
-      if (score >= 12 || kwHits >= Math.min(2, keywords.length)) {
+      if (score >= 16 || kwHits >= Math.min(3, keywords.length)) {
         scored.push({ pageNumber: bp.pageNumber, score });
       }
     }
 
     if (scored.length === 0) continue;
 
-    // Pick contiguous cluster around highest-scoring page
+    // Pick contiguous cluster strictly within the matched chapter/lesson title span so adjacent chapters/units never bleed!
     scored.sort((a, b) => b.score - a.score || a.pageNumber - b.pageNumber);
     const anchor = scored[0].pageNumber;
-    const clusterPages = scored
-      .map((s) => s.pageNumber)
-      .filter((pn) => Math.abs(pn - anchor) <= 18)
-      .sort((a, b) => a - b);
+    const anchorPlan = bodyPlans.find((bp) => bp.pageNumber === anchor);
 
-    const startPage = clusterPages[0] ?? anchor;
-    const endPage = Math.min(
-      bodyPlans[bodyPlans.length - 1].pageNumber,
-      Math.max(clusterPages[clusterPages.length - 1] ?? anchor, startPage + 2)
-    );
+    // Group contiguous pages sharing the same indexed lessonTitle around anchor
+    let sameLessonPlans = bodyPlans;
+    if (anchorPlan) {
+      const anchorIdx = bodyPlans.findIndex((bp) => bp.pageNumber === anchor);
+      const targetLessonLow = anchorPlan.lessonTitle.trim().toLowerCase();
+      let left = anchorIdx;
+      while (
+        left > 0 &&
+        bodyPlans[left - 1].unitId === anchorPlan.unitId &&
+        bodyPlans[left - 1].lessonTitle.trim().toLowerCase() === targetLessonLow
+      ) {
+        left--;
+      }
+      let right = anchorIdx;
+      while (
+        right < bodyPlans.length - 1 &&
+        bodyPlans[right + 1].unitId === anchorPlan.unitId &&
+        bodyPlans[right + 1].lessonTitle.trim().toLowerCase() === targetLessonLow
+      ) {
+        right++;
+      }
+      sameLessonPlans = bodyPlans.slice(left, right + 1);
+    }
+
+    const lessonMinPage = sameLessonPlans[0]?.pageNumber ?? anchor;
+    const lessonMaxPage = sameLessonPlans[sameLessonPlans.length - 1]?.pageNumber ?? anchor;
+
+    const startPage = lessonMinPage;
+    const endPage = Math.min(lessonMaxPage, startPage + 35);
 
     syllabusUpdates.push({
       lessonId: String(sl.id),
@@ -646,6 +705,7 @@ export async function indexTextbookPages(textbookId: number): Promise<TextbookIn
     );
   }
 
+  // Preserve existing syllabus_textbook_mappings records (never delete valid or pending mappings during re-indexing).
   // Batched UNNEST update for matched syllabus_lessons
   if (syllabusUpdates.length > 0) {
     const slIds = syllabusUpdates.map((u) => u.lessonId);
@@ -667,6 +727,36 @@ export async function indexTextbookPages(textbookId: number): Promise<TextbookIn
        WHERE sl.id = v.id`,
       [slIds, starts, ends, refs, textbookId, tb.book_name]
     );
+
+    // Keep non-manual ALREADY-MAPPED syllabus_textbook_mappings rows in sync with refreshed textbook unit boundaries
+    for (const upd of syllabusUpdates) {
+      const matchedArr: number[] = [];
+      for (let p = upd.startPage; p <= upd.endPage; p++) matchedArr.push(p);
+      await pool
+        .query(
+          `UPDATE syllabus_textbook_mappings
+           SET source_page_start = $1,
+               source_page_end = $2,
+               matched_pages = $3::jsonb,
+               textbook_page_reference = $4,
+               review_notes = $5,
+               updated_at = CURRENT_TIMESTAMP
+           WHERE textbook_id = $6
+             AND syllabus_lesson_id = $7
+             AND mapping_status = 'FULLY MAPPED'
+             AND COALESCE(verification_status, '') != 'MANUALLY_VERIFIED'`,
+          [
+            upd.startPage,
+            upd.endPage,
+            JSON.stringify(matchedArr),
+            upd.pageRef,
+            `Verified via synced TOC & unit indexing in Textbook #${textbookId} ("${tb.book_name}", Pages ${upd.startPage}–${upd.endPage}).`,
+            textbookId,
+            upd.lessonId,
+          ]
+        )
+        .catch(() => {});
+    }
   }
 
   let indexingStatus: 'COMPLETED' | 'PARTIALLY_COMPLETED' | 'PENDING' | 'FAILED' = 'COMPLETED';

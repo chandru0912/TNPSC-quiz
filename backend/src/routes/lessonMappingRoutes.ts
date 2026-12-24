@@ -137,8 +137,13 @@ router.post('/bulk-validate', requireAdminAuth, async (req: Request, res: Respon
       group: b.group ? String(b.group) : undefined,
       subject: b.subject ? String(b.subject) : undefined,
       standard: b.standard && b.standard !== 'all' ? Number(b.standard) : undefined,
-      medium: normalizeMedium(b.medium || 'English'),
-      limit: b.limit ? Number(b.limit) : 50,
+      medium:
+        b.medium && String(b.medium).toLowerCase() !== 'all'
+          ? normalizeMedium(b.medium)
+          : 'all',
+      onlyUnmapped: b.onlyUnmapped === true,
+      limit: b.limit ? Number(b.limit) : 150,
+      offset: b.offset ? Number(b.offset) : 0,
     });
     return res.status(200).json({ status: 'success', summary });
   } catch (err: any) {
@@ -147,8 +152,25 @@ router.post('/bulk-validate', requireAdminAuth, async (req: Request, res: Respon
 });
 
 /**
+ * POST /api/admin/lesson-mappings/repair
+ * Repairs broken textbook references, deduplicates mappings, and aligns Tamil mediums.
+ */
+router.post('/repair', requireAdminAuth, async (req: Request, res: Response) => {
+  try {
+    const b = req.body || {};
+    const summary = await UnifiedLessonMappingService.reconcileAndRepairMappings({
+      group: b.group ? String(b.group) : undefined,
+      standard: b.standard && b.standard !== 'all' ? Number(b.standard) : undefined,
+    });
+    return res.status(200).json({ status: 'success', summary });
+  } catch (err: any) {
+    return res.status(500).json({ status: 'error', message: err?.message || 'Mapping repair failed.' });
+  }
+});
+
+/**
  * POST /api/admin/lesson-mappings/rerun-failed
- * Re-runs all FAILED / PENDING_REVIEW / PENDING_EXTRACTION mappings.
+ * Re-runs all FAILED / REJECTED / PENDING_REVIEW / PENDING_EXTRACTION mappings.
  */
 router.post('/rerun-failed', requireAdminAuth, async (req: Request, res: Response) => {
   try {
@@ -156,11 +178,64 @@ router.post('/rerun-failed', requireAdminAuth, async (req: Request, res: Respons
     const summary = await UnifiedLessonMappingService.rerunFailedMappings({
       group: b.group ? String(b.group) : undefined,
       standard: b.standard && b.standard !== 'all' ? Number(b.standard) : undefined,
-      limit: b.limit ? Number(b.limit) : 50,
+      limit: b.limit ? Number(b.limit) : 150,
     });
     return res.status(200).json({ status: 'success', summary });
   } catch (err: any) {
     return res.status(500).json({ status: 'error', message: err?.message || 'Re-run failed mappings error.' });
+  }
+});
+
+/**
+ * GET /api/admin/lesson-mappings/extraction-progress
+ * Live textbook PDF extraction + lesson-mapping progress directly from PostgreSQL.
+ */
+router.get('/extraction-progress', requireAdminAuth, async (_req: Request, res: Response) => {
+  try {
+    const progress = await UnifiedLessonMappingService.getExtractionAndMappingProgress();
+    return res.status(200).json({ status: 'success', ...progress });
+  } catch (err: any) {
+    return res.status(500).json({ status: 'error', message: err?.message || 'Failed to read extraction progress.' });
+  }
+});
+
+/**
+ * POST /api/admin/lesson-mappings/extract-batch
+ * Runs a resumable bounded batch of textbook PDF extractions + lesson re-mapping.
+ */
+router.post('/extract-batch', requireAdminAuth, async (req: Request, res: Response) => {
+  try {
+    const b = req.body || {};
+    const result = await UnifiedLessonMappingService.runResumableExtractionAndRemappingBatch({
+      mode: b.mode === 'failed_only' ? 'failed_only' : b.mode === 'all_unextracted' ? 'all_unextracted' : 'blocking_first',
+      batchSize: b.batchSize ? Number(b.batchSize) : 2,
+      concurrency: b.concurrency ? Number(b.concurrency) : 2,
+      jobId: b.jobId ? String(b.jobId) : undefined,
+      forceReExtract: Boolean(b.forceReExtract),
+      processAllPages: b.processAllPages !== false,
+      retryFailedMappingsAfter: Boolean(b.retryFailedMappingsAfter),
+    });
+    return res.status(200).json({ status: 'success', result });
+  } catch (err: any) {
+    return res.status(500).json({ status: 'error', message: err?.message || 'Batch extraction failed.' });
+  }
+});
+
+/**
+ * POST /api/admin/lesson-mappings/re-evaluate-pending
+ * Re-evaluates all pending/review mappings against extracted textbook content.
+ */
+router.post('/re-evaluate-pending', requireAdminAuth, async (req: Request, res: Response) => {
+  try {
+    const b = req.body || {};
+    const summary = await UnifiedLessonMappingService.reEvaluateAllPendingAgainstExtracted({
+      group: b.group ? String(b.group) : undefined,
+      includeRetryableFailed: Boolean(b.includeRetryableFailed),
+      limit: b.limit ? Number(b.limit) : 1000,
+    });
+    return res.status(200).json({ status: 'success', summary });
+  } catch (err: any) {
+    return res.status(500).json({ status: 'error', message: err?.message || 'Re-evaluation failed.' });
   }
 });
 

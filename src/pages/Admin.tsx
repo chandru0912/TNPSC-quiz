@@ -83,6 +83,7 @@ import { AiAgentWorkflowCanvas } from '../components/admin/AiAgentWorkflowCanvas
 import { AiAutoPublishAgentModal } from '../components/admin/AiAutoPublishAgentModal'
 import { LessonMappingManagement } from '../components/admin/LessonMappingManagement'
 const AiAspirantOrbit = lazy(() => import('../components/admin/AiAspirantOrbit'))
+const EliteMcqSkillSection = lazy(() => import('./Admin/sections/EliteMcqSkill/EliteMcqSkillSection'))
 import { McqBackgroundMonitor } from '../components/McqBackgroundMonitor'
 import { cleanTamilUnicodeText } from '../utils/tamilUnicodeCleaner'
 import { TamilStudyNotesRenderer } from '../components/TamilStudyNotesRenderer'
@@ -235,6 +236,7 @@ const Admin = () => {
   const isClaude = rawPath === '/admin/ai-private-hub'
   const isAiAgentWorkflow = rawPath === '/admin/ai-agent-workflow'
   const isAiAspirantOrbit = rawPath === '/admin/ai-aspirant-orbit'
+  const isEliteMcqSkill = rawPath === '/admin/elite-mcq-skill'
   const isDashboardView = rawPath === '/admin/dashboard-view'
 
   // Reset application-level Orbit fullscreen if navigating away from AI Assistant Orbit
@@ -257,6 +259,7 @@ const Admin = () => {
     isGdrive ? 'gdrive' :
     isAiAgentWorkflow ? 'ai-agent-workflow' :
     isAiAspirantOrbit ? 'ai-aspirant-orbit' :
+    isEliteMcqSkill ? 'elite-mcq-skill' :
     isClaude ? 'claude' :
     isDashboardView ? 'dashboard-view' :
     isControlCenter ? 'control-center' :
@@ -464,12 +467,202 @@ const Admin = () => {
   } | null>(null)
 
   // AI Active Provider & Tab states
-  const [activeAiProvider, setActiveAiProvider] = useState<'claude' | 'gemini'>('claude')
-  const [selectedAiConfigTab, setSelectedAiConfigTab] = useState<'claude' | 'gemini'>('claude')
+  const [activeAiProvider, setActiveAiProvider] = useState<'claude' | 'gemini' | 'ollama' | 'nemotron'>('claude')
+  const [selectedAiConfigTab, setSelectedAiConfigTab] = useState<'claude' | 'gemini' | 'ollama' | 'nemotron'>('claude')
   const [isSwitchingProvider, setIsSwitchingProvider] = useState(false)
 
+  // Ollama Local AI Configuration state (localhost loopback)
+  const isLocalhostUi =
+    typeof window !== 'undefined' &&
+    ['localhost', '127.0.0.1'].includes(window.location.hostname)
+  const [ollamaStatus, setOllamaStatus] = useState<{
+    configured: boolean
+    connected?: boolean
+    model: string
+    endpoint: string
+    name: string
+    installedModels: Array<{ name: string; parameterSize?: string; quantization?: string }>
+  }>({
+    configured: false,
+    connected: false,
+    model: 'qwen3:8b',
+    endpoint: 'http://127.0.0.1:11434',
+    name: 'Ollama Local AI',
+    installedModels: [],
+  })
+  const [ollamaInputEndpoint, setOllamaInputEndpoint] = useState('http://127.0.0.1:11434')
+  const [ollamaInputModel, setOllamaInputModel] = useState('qwen3:8b')
+  const [isTestingOllama, setIsTestingOllama] = useState(false)
+  const [isSavingOllamaConfig, setIsSavingOllamaConfig] = useState(false)
+  const [ollamaTestResult, setOllamaTestResult] = useState<{
+    tested: boolean
+    success: boolean
+    message: string
+  } | null>(null)
+
+  // NVIDIA Nemotron 3 Ultra Configuration state
+  const [nemotronStatus, setNemotronStatus] = useState<{
+    configured: boolean
+    connected?: boolean
+    model: string
+    baseUrl: string
+    name: string
+    maskedKey?: string
+  }>({
+    configured: false,
+    connected: false,
+    model: 'nvidia/nemotron-3-ultra-550b-a55b',
+    baseUrl: 'https://integrate.api.nvidia.com/v1',
+    name: 'NVIDIA Nemotron 3 Ultra',
+  })
+  const [nemotronInputModel, setNemotronInputModel] = useState('nvidia/nemotron-3-ultra-550b-a55b')
+  const [nemotronInputBaseUrl, setNemotronInputBaseUrl] = useState('https://integrate.api.nvidia.com/v1')
+  const [nemotronInputKey, setNemotronInputKey] = useState('')
+  const [showNemotronKey, setShowNemotronKey] = useState(false)
+  const [isTestingNemotron, setIsTestingNemotron] = useState(false)
+  const [isSavingNemotronConfig, setIsSavingNemotronConfig] = useState(false)
+  const [nemotronTestResult, setNemotronTestResult] = useState<{
+    tested: boolean
+    success: boolean
+    message: string
+  } | null>(null)
+
+  // Central AI Agent Registry state
+  const [registeredAgents, setRegisteredAgents] = useState<any[]>([])
+  const [agentDiagnostics, setAgentDiagnostics] = useState<{
+    healthy: boolean
+    totalRegistered: number
+    expectedCount: number
+    missingAgents: string[]
+    duplicateAgents: string[]
+    disabledAgents: string[]
+    offlineAgents: string[]
+    warnings: string[]
+    checkedAt?: string
+  } | null>(null)
+  const [togglingAgentId, setTogglingAgentId] = useState<string | null>(null)
+  const [registeredSkills, setRegisteredSkills] = useState<any[]>([])
+  const [skillsDiagnostics, setSkillsDiagnostics] = useState<{
+    healthy: boolean
+    totalRegistered: number
+    expectedCount: number
+    missingSkills: string[]
+    duplicateSkills: string[]
+  } | null>(null)
+  const [togglingSkillId, setTogglingSkillId] = useState<string | null>(null)
+  const aiHubConfigRef = useRef<HTMLDivElement | null>(null)
+  const aiHubLogsRef = useRef<HTMLDivElement | null>(null)
+
+  const getRegisteredAgent = (agentId: 'claude' | 'gemini' | 'ollama' | 'nemotron') =>
+    registeredAgents.find((a: any) => a.id === agentId || a.provider === agentId) || null
+
+  const renderAgentRegistryControls = (
+    agentId: 'claude' | 'gemini' | 'ollama' | 'nemotron',
+    accent: { border: string; bg: string; text: string }
+  ) => {
+    const reg = getRegisteredAgent(agentId)
+    const isEnabled = reg ? Boolean(reg.enabled) : true
+    const workflowLabel =
+      reg?.workflowStatus ||
+      (!isEnabled
+        ? 'DISABLED'
+        : activeAiProvider === agentId
+        ? 'ACTIVE_ENGINE'
+        : agentId === 'ollama' && !isLocalhostUi
+        ? 'LOCALHOST_ONLY'
+        : 'STANDBY')
+    const execLabel = reg?.lastExecutionStatus || 'IDLE'
+
+    return (
+      <div
+        style={{
+          display: 'flex',
+          flexDirection: 'column',
+          gap: '0.55rem',
+          borderTop: '1px solid rgba(255,255,255,0.08)',
+          paddingTop: '0.65rem',
+          minWidth: 0,
+        }}
+      >
+        {reg && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '0.28rem', fontSize: '0.75rem', color: '#94a3b8', minWidth: 0 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', gap: '0.5rem', minWidth: 0 }}>
+              <span>Category:</span>
+              <span style={{ color: '#e2e8f0', textAlign: 'right', overflowWrap: 'anywhere' }}>{reg.category}</span>
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'space-between', gap: '0.5rem', minWidth: 0 }}>
+              <span>Agent / Workflow:</span>
+              <span style={{ color: isEnabled ? accent.text : '#f87171', fontWeight: 600, textAlign: 'right' }}>
+                {reg.agentStatus || (isEnabled ? 'READY' : 'DISABLED')} • {workflowLabel}
+              </span>
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'space-between', gap: '0.5rem', minWidth: 0 }}>
+              <span>Last Execution:</span>
+              <span style={{ color: execLabel === 'FAILED' ? '#f87171' : '#34d399', fontWeight: 600, textAlign: 'right' }}>
+                {execLabel}
+              </span>
+            </div>
+            <p style={{ margin: '0.15rem 0 0', fontSize: '0.73rem', lineHeight: 1.38, color: '#94a3b8', overflowWrap: 'anywhere' }}>
+              {reg.description}
+            </p>
+          </div>
+        )}
+
+        <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
+          <button
+            type="button"
+            onClick={() => {
+              setSelectedAiConfigTab(agentId)
+              aiHubConfigRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+            }}
+            className="admin-btn admin-btn-secondary"
+            style={{ fontSize: '0.72rem', padding: '0.3rem 0.55rem', flex: '1 1 auto' }}
+          >
+            Configure
+          </button>
+          <button
+            type="button"
+            onClick={() => handleToggleRegisteredAgent(agentId, !isEnabled)}
+            disabled={togglingAgentId === agentId}
+            className="admin-btn"
+            style={{
+              fontSize: '0.72rem',
+              padding: '0.3rem 0.55rem',
+              flex: '1 1 auto',
+              background: isEnabled ? 'rgba(245, 158, 11, 0.14)' : accent.bg,
+              border: `1px solid ${isEnabled ? 'rgba(245, 158, 11, 0.4)' : accent.border}`,
+              color: isEnabled ? '#fcd34d' : accent.text,
+            }}
+          >
+            {togglingAgentId === agentId ? 'Saving...' : isEnabled ? 'Disable' : 'Enable'}
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setHistoryProviderFilter(agentId)
+              fetchAiHistory(agentId)
+              aiHubLogsRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+            }}
+            className="admin-btn admin-btn-secondary"
+            style={{ fontSize: '0.72rem', padding: '0.3rem 0.55rem', flex: '1 1 auto' }}
+          >
+            View Logs
+          </button>
+          <button
+            type="button"
+            onClick={() => navigate('/admin/ai-agent-workflow')}
+            className="admin-btn admin-btn-secondary"
+            style={{ fontSize: '0.72rem', padding: '0.3rem 0.55rem', flex: '1 1 auto' }}
+          >
+            Open Workflow
+          </button>
+        </div>
+      </div>
+    )
+  }
+
   // AI Prompts Management state
-  const [promptProvider, setPromptProvider] = useState<'claude' | 'gemini'>('claude')
+  const [promptProvider, setPromptProvider] = useState<'claude' | 'gemini' | 'ollama' | 'nemotron'>('claude')
   const [selectedPromptType, setSelectedPromptType] = useState<'notes_system' | 'notes_template' | 'mcq_system' | 'mcq_template'>('notes_system')
   const [promptContent, setPromptContent] = useState('')
   const [promptVersion, setPromptVersion] = useState<number>(1)
@@ -479,15 +672,21 @@ const Admin = () => {
   const [isRestoringPrompt, setIsRestoringPrompt] = useState(false)
 
   // AI Generation History state
-  const [historyProviderFilter, setHistoryProviderFilter] = useState<'all' | 'claude' | 'gemini'>('all')
+  const [historyProviderFilter, setHistoryProviderFilter] = useState<'all' | 'claude' | 'gemini' | 'ollama' | 'nemotron'>('all')
   const [aiHistoryLogs, setAiHistoryLogs] = useState<any[]>([])
   const [isLoadingAiHistory, setIsLoadingAiHistory] = useState(false)
 
   // Google Drive state
   const [driveStatus, setDriveStatus] = useState<{
     connected: boolean
+    driveConnected?: boolean
+    driveApiVerified?: boolean
+    folderAccessible?: boolean
+    countsVisible?: boolean
     configured: boolean
-    connectionState?: 'CONNECTED' | 'DISCONNECTED' | 'AUTHORIZATION_REQUIRED' | 'INVALID_CLIENT_SECRET' | 'TOKEN_EXPIRED' | 'QUOTA_EXCEEDED' | 'API_ERROR' | 'CONNECTION_ERROR'
+    oauthStatus?: string
+    oauthRequired?: boolean
+    connectionState?: 'CONNECTED' | 'DISCONNECTED' | 'AUTHORIZATION_REQUIRED' | 'REAUTHORIZATION_REQUIRED' | 'REFRESH_FAILED' | 'DRIVE_PERMISSION_ERROR' | 'DRIVE_API_UNAVAILABLE' | 'INVALID_CLIENT_SECRET' | 'TOKEN_EXPIRED' | 'QUOTA_EXCEEDED' | 'API_ERROR' | 'CONNECTION_ERROR'
     errorSource?: 'database_quota' | 'google_drive_quota' | 'oauth' | 'client_secret' | 'config' | 'network' | 'unknown'
     remediationHint?: string
     email?: string
@@ -495,12 +694,31 @@ const Admin = () => {
     folderId?: string
     redirectUri?: string
     error?: string
+    liveDrivePdfCount?: number
+    liveDrivePdfCountAvailable?: boolean
+    liveDriveStorageBytes?: number | null
+    accessibleFilesCount?: number
+    inaccessibleFilesCount?: number
+    cachedMetadataCount?: number
+    publishedMetadataCount?: number
+    unavailableMetadataCount?: number
+    cachedStorageBytes?: number
+    lastSuccessfulSyncAt?: string | null
   }>({
     connected: false,
+    driveConnected: false,
+    driveApiVerified: false,
+    folderAccessible: false,
+    countsVisible: false,
     configured: true,
     connectionState: 'DISCONNECTED',
-    folderName: 'TNPSC Aspirant Orbit Materials',
+    folderName: 'TNPSC Study Hub Textbooks',
   })
+  const isDriveVerifiedForTextbooks = Boolean(
+    driveStatus.connected &&
+      (driveStatus.driveApiVerified ?? driveStatus.folderAccessible !== false) &&
+      driveStatus.countsVisible !== false
+  )
   const [isCheckingDrive, setIsCheckingDrive] = useState(false)
   const [isConnectingDrive, setIsConnectingDrive] = useState(false)
   const [driveConnectionError, setDriveConnectionError] = useState<string | null>(null)
@@ -818,6 +1036,47 @@ const Admin = () => {
   const [isNotesBulkUploading, setIsNotesBulkUploading] = useState(false)
   const [isNotesBulkPublishing, setIsNotesBulkPublishing] = useState(false)
   const [notesPreviewTab, setNotesPreviewTab] = useState<'edit' | 'preview'>('edit')
+  const [isNotesModalExpanded, setIsNotesModalExpanded] = useState<boolean>(true)
+  const [notesPdfFile, setNotesPdfFile] = useState<File | null>(null)
+  const [notesPdfPreviewUrl, setNotesPdfPreviewUrl] = useState<string | null>(null)
+  const [notesRemoveExistingPdf, setNotesRemoveExistingPdf] = useState<boolean>(false)
+  const [isSavingNote, setIsSavingNote] = useState<boolean>(false)
+  const [notesUploadProgress, setNotesUploadProgress] = useState<number>(0)
+  const [showNotesPdfPreview, setShowNotesPdfPreview] = useState<boolean>(false)
+
+  useEffect(() => {
+    if (!notesPdfFile) {
+      setNotesPdfPreviewUrl(null)
+      return
+    }
+    const url = URL.createObjectURL(notesPdfFile)
+    setNotesPdfPreviewUrl(url)
+    return () => {
+      URL.revokeObjectURL(url)
+    }
+  }, [notesPdfFile])
+
+  useEffect(() => {
+    if (!showNotesPdfPreview || notesPdfFile || !editingNote?.id || !editingNote?.hasPdf || notesRemoveExistingPdf || !token) {
+      return
+    }
+    let active = true
+    let blobUrl: string | null = null
+    apiFetch(`/api/notes/${editingNote.id}/pdf`, {
+      headers: { Authorization: `Bearer ${token}` },
+    })
+      .then((res) => (res.ok ? res.blob() : null))
+      .then((blob) => {
+        if (!active || !blob) return
+        blobUrl = URL.createObjectURL(blob)
+        setNotesPdfPreviewUrl(blobUrl)
+      })
+      .catch(() => undefined)
+    return () => {
+      active = false
+      if (blobUrl) URL.revokeObjectURL(blobUrl)
+    }
+  }, [showNotesPdfPreview, notesPdfFile, editingNote?.id, editingNote?.hasPdf, notesRemoveExistingPdf, token])
 
   // Filter Bar state (reuses cascading syllabus logic)
   const [targetSystemFilter, setTargetSystemFilter] = useState<'study_materials' | 'main_practice'>('study_materials')
@@ -1457,9 +1716,9 @@ const Admin = () => {
         })
         setQuestions(filteredLocal)
         setMetrics({
-          totalQuestions: 320 + localStaged.length,
-          stagingCount: localStaged.length,
-          publishedCount: 320,
+          totalQuestions: localStaged.length,
+          stagingCount: localStaged.filter((q) => q.status === 'staging').length,
+          publishedCount: localStaged.filter((q) => q.status === 'published').length,
         })
         setFilteredTotal(filteredLocal.length)
       }
@@ -1561,9 +1820,14 @@ const Admin = () => {
       })
       const { data } = await parseApiResponse(res)
       if (res.ok && data.status === 'success' && Array.isArray(data.data)) {
-        setTextbooksList(data.data)
-        if (data.metrics) {
-          setTextbookMetrics(data.metrics)
+        if (!data.driveConnected || data.countsVisible === false) {
+          setTextbooksList([])
+          setTextbookMetrics({ totalTextbooks: 0, stagingCount: 0, publishedCount: 0, classesCovered: 0 })
+        } else {
+          setTextbooksList(data.data)
+          if (data.metrics) {
+            setTextbookMetrics(data.metrics)
+          }
         }
       }
     } catch (err) {
@@ -1955,18 +2219,28 @@ const Admin = () => {
     }
   }
 
-  // Fetch Status for both Claude and Gemini
+  // Fetch Status for all AI Private Hub agents & providers (Claude, Gemini, Ollama, NVIDIA Nemotron)
   const fetchAiProvidersStatus = useCallback(async () => {
     try {
-      const res = await apiFetch('/api/ai/providers', {
-        headers: token ? { Authorization: `Bearer ${token}` } : {},
-      })
-      const { data } = await parseApiResponse(res)
-      if (res.ok && data) {
+      const [providersRes, agentsRes, skillsRes] = await Promise.all([
+        apiFetch('/api/ai/providers', {
+          headers: token ? { Authorization: `Bearer ${token}` } : {},
+        }),
+        apiFetch('/api/ai/agents', {
+          headers: token ? { Authorization: `Bearer ${token}` } : {},
+        }).catch(() => null),
+        apiFetch('/api/ai/skills', {
+          headers: token ? { Authorization: `Bearer ${token}` } : {},
+        }).catch(() => null),
+      ])
+      const { data } = await parseApiResponse(providersRes)
+      if (providersRes.ok && data) {
         const statuses = Array.isArray(data) ? data : (data?.providers || [])
         if (Array.isArray(statuses)) {
           const claudeInfo = statuses.find((s: any) => s.provider === 'claude')
           const geminiInfo = statuses.find((s: any) => s.provider === 'gemini')
+          const ollamaInfo = statuses.find((s: any) => s.provider === 'ollama')
+          const nemotronInfo = statuses.find((s: any) => s.provider === 'nemotron')
 
           if (claudeInfo) {
             setClaudeStatus((prev) => ({
@@ -1994,9 +2268,58 @@ const Admin = () => {
             if (geminiInfo.isActive) setActiveAiProvider('gemini')
           }
 
+          if (ollamaInfo) {
+            setOllamaStatus((prev) => ({
+              ...prev,
+              configured: Boolean(ollamaInfo.configured),
+              connected: Boolean(ollamaInfo.connected),
+              model: ollamaInfo.model || 'qwen3:8b',
+              endpoint: ollamaInfo.endpoint || ollamaInfo.maskedKey || 'http://127.0.0.1:11434',
+              name: ollamaInfo.name || 'Ollama Local AI',
+              installedModels: Array.isArray(ollamaInfo.installedModels) ? ollamaInfo.installedModels : [],
+            }))
+            if (ollamaInfo.model) setOllamaInputModel(ollamaInfo.model)
+            if (ollamaInfo.endpoint || ollamaInfo.maskedKey) setOllamaInputEndpoint(ollamaInfo.endpoint || ollamaInfo.maskedKey)
+            if (ollamaInfo.isActive) setActiveAiProvider('ollama')
+          }
+
+          if (nemotronInfo) {
+            setNemotronStatus((prev) => ({
+              ...prev,
+              configured: Boolean(nemotronInfo.configured),
+              connected: Boolean(nemotronInfo.connected),
+              model: nemotronInfo.model || 'nvidia/nemotron-3-ultra-550b-a55b',
+              baseUrl: String(nemotronInfo.endpoint || 'https://integrate.api.nvidia.com/v1/chat/completions').replace(/\/chat\/completions\/?$/, ''),
+              name: nemotronInfo.name || 'NVIDIA Nemotron 3 Ultra',
+              maskedKey: nemotronInfo.maskedKey,
+            }))
+            if (nemotronInfo.model) setNemotronInputModel(nemotronInfo.model)
+            if (nemotronInfo.isActive) setActiveAiProvider('nemotron')
+          }
+
           if (data?.activeProvider) {
             setActiveAiProvider(data.activeProvider)
           }
+        }
+      }
+
+      if (agentsRes && agentsRes.ok) {
+        const { data: agentsData } = await parseApiResponse(agentsRes)
+        if (agentsData?.agents && Array.isArray(agentsData.agents)) {
+          setRegisteredAgents(agentsData.agents)
+        }
+        if (agentsData?.diagnostics) {
+          setAgentDiagnostics(agentsData.diagnostics)
+        }
+      }
+
+      if (skillsRes && skillsRes.ok) {
+        const { data: skillsData } = await parseApiResponse(skillsRes)
+        if (skillsData?.skills && Array.isArray(skillsData.skills)) {
+          setRegisteredSkills(skillsData.skills)
+        }
+        if (skillsData?.diagnostics) {
+          setSkillsDiagnostics(skillsData.diagnostics)
         }
       }
     } catch (e) {
@@ -2005,7 +2328,7 @@ const Admin = () => {
   }, [token])
 
   // Switch System Active AI Provider
-  const handleSwitchActiveProvider = async (targetProvider: 'claude' | 'gemini') => {
+  const handleSwitchActiveProvider = async (targetProvider: 'claude' | 'gemini' | 'ollama' | 'nemotron') => {
     if (!token || isSwitchingProvider) return
     setIsSwitchingProvider(true)
     try {
@@ -2022,12 +2345,226 @@ const Admin = () => {
         throw new Error(classifyApiError(res, data, rawText, 'POST /api/ai/providers/active'))
       }
       setActiveAiProvider(targetProvider)
-      setActionMessage({ type: 'success', text: `System Active AI Provider switched to ${targetProvider === 'claude' ? 'Anthropic Claude AI' : 'Google Gemini AI'}.` })
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('tnpsc-ai-provider-changed', { detail: { provider: targetProvider } }))
+      }
+      const label =
+        targetProvider === 'claude'
+          ? 'Anthropic Claude AI'
+          : targetProvider === 'ollama'
+          ? 'Ollama Local AI'
+          : targetProvider === 'nemotron'
+          ? 'NVIDIA Nemotron 3 Ultra'
+          : 'Google Gemini AI'
+      setActionMessage({ type: 'success', text: `System Active AI Provider switched to ${label}.` })
       fetchAiProvidersStatus()
     } catch (err: any) {
       setActionMessage({ type: 'error', text: err?.message || 'Failed to switch active provider' })
     } finally {
       setIsSwitchingProvider(false)
+    }
+  }
+
+  // Toggle Registered AI Agent Enable / Disable State (persisted in PostgreSQL)
+  const handleToggleRegisteredAgent = async (agentId: 'claude' | 'gemini' | 'ollama' | 'nemotron', nextEnabled: boolean) => {
+    if (!token || togglingAgentId) return
+    setTogglingAgentId(agentId)
+    try {
+      const res = await apiFetch(`/api/ai/agents/${agentId}/toggle`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ enabled: nextEnabled }),
+      })
+      const { data, rawText } = await parseApiResponse(res)
+      if (!res.ok) {
+        throw new Error(classifyApiError(res, data, rawText, `POST /api/ai/agents/${agentId}/toggle`))
+      }
+      setActionMessage({
+        type: 'success',
+        text: data?.message || `${agentId.toUpperCase()} agent ${nextEnabled ? 'enabled' : 'disabled'}.`,
+      })
+      await fetchAiProvidersStatus()
+    } catch (err: any) {
+      setActionMessage({ type: 'error', text: err?.message || 'Failed to update agent state' })
+    } finally {
+      setTogglingAgentId(null)
+    }
+  }
+
+  // Save Ollama Local AI Configuration
+  const saveOllamaConfig = async () => {
+    if (!token || isSavingOllamaConfig) return
+    setIsSavingOllamaConfig(true)
+    setOllamaTestResult(null)
+    try {
+      const res = await apiFetch('/api/ollama/config', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          endpoint: ollamaInputEndpoint.trim() || 'http://127.0.0.1:11434',
+          model: ollamaInputModel.trim() || 'qwen3:8b',
+        }),
+      })
+      const { data, rawText } = await parseApiResponse(res)
+      if (!res.ok || !data?.success) {
+        throw new Error(classifyApiError(res, data, rawText, 'POST /api/ollama/config'))
+      }
+      setOllamaStatus((prev) => ({
+        ...prev,
+        configured: Boolean(data.isConfigured ?? true),
+        model: data.model || ollamaInputModel,
+        endpoint: data.endpoint || ollamaInputEndpoint,
+      }))
+      setActionMessage({
+        type: 'success',
+        text: data.message || `Ollama Local AI configuration saved (${data.model || ollamaInputModel}).`,
+      })
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('tnpsc-ai-provider-changed', { detail: { provider: 'ollama', model: data.model || ollamaInputModel } }))
+      }
+      await fetchAiProvidersStatus()
+    } catch (err: any) {
+      setActionMessage({ type: 'error', text: err?.message || 'Failed to save Ollama configuration' })
+    } finally {
+      setIsSavingOllamaConfig(false)
+    }
+  }
+
+  // Test Ollama Local AI Connection
+  const testOllamaConnection = async () => {
+    if (!token) return
+    setIsTestingOllama(true)
+    setOllamaTestResult(null)
+    try {
+      const res = await apiFetch('/api/ollama/test', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          endpoint: ollamaInputEndpoint.trim() || 'http://127.0.0.1:11434',
+          model: ollamaInputModel.trim() || 'qwen3:8b',
+        }),
+      })
+      const { data, rawText } = await parseApiResponse(res)
+      if (res.ok && data?.success && data?.status === 'CONNECTED') {
+        setOllamaTestResult({
+          tested: true,
+          success: true,
+          message: data.message || `Connected (${data.model || ollamaInputModel})`,
+        })
+        setOllamaStatus((prev) => ({ ...prev, connected: true, configured: true, model: data.model || prev.model }))
+        setActionMessage({ type: 'success', text: data.message || 'Ollama Local AI connected successfully.' })
+        await fetchAiProvidersStatus()
+      } else {
+        const detailMsg = classifyApiError(res, data, rawText, 'POST /api/ollama/test')
+        setOllamaTestResult({ tested: true, success: false, message: detailMsg })
+        setOllamaStatus((prev) => ({ ...prev, connected: false }))
+        setActionMessage({ type: 'error', text: `Ollama Error: ${detailMsg}` })
+      }
+    } catch (err: any) {
+      const msg = err?.message || 'Failed to test local Ollama connection'
+      setOllamaTestResult({ tested: true, success: false, message: msg })
+      setOllamaStatus((prev) => ({ ...prev, connected: false }))
+      setActionMessage({ type: 'error', text: msg })
+    } finally {
+      setIsTestingOllama(false)
+    }
+  }
+
+  // Save NVIDIA Nemotron 3 Ultra Configuration
+  const saveNemotronConfig = async () => {
+    if (!token || isSavingNemotronConfig) return
+    setIsSavingNemotronConfig(true)
+    setNemotronTestResult(null)
+    try {
+      const res = await apiFetch('/api/nemotron/config', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          ...(nemotronInputKey.trim() ? { apiKey: nemotronInputKey.trim() } : {}),
+          model: nemotronInputModel.trim() || 'nvidia/nemotron-3-ultra-550b-a55b',
+          baseUrl: nemotronInputBaseUrl.trim() || 'https://integrate.api.nvidia.com/v1',
+        }),
+      })
+      const { data, rawText } = await parseApiResponse(res)
+      if (!res.ok || !data?.success) {
+        throw new Error(classifyApiError(res, data, rawText, 'POST /api/nemotron/config'))
+      }
+      setNemotronInputKey('')
+      setNemotronStatus((prev) => ({
+        ...prev,
+        configured: Boolean(data.isConfigured ?? true),
+        model: data.model || nemotronInputModel,
+        baseUrl: nemotronInputBaseUrl.trim() || prev.baseUrl,
+        maskedKey: data.maskedKey || prev.maskedKey,
+      }))
+      setActionMessage({
+        type: 'success',
+        text: data.message || `NVIDIA Nemotron 3 Ultra configuration saved (${data.model || nemotronInputModel}).`,
+      })
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('tnpsc-ai-provider-changed', { detail: { provider: 'nemotron', model: data.model || nemotronInputModel } }))
+      }
+      await fetchAiProvidersStatus()
+    } catch (err: any) {
+      setActionMessage({ type: 'error', text: err?.message || 'Failed to save NVIDIA Nemotron configuration' })
+    } finally {
+      setIsSavingNemotronConfig(false)
+    }
+  }
+
+  // Test NVIDIA Nemotron 3 Ultra Connection
+  const testNemotronConnection = async () => {
+    if (!token) return
+    setIsTestingNemotron(true)
+    setNemotronTestResult(null)
+    try {
+      const res = await apiFetch('/api/nemotron/test', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          ...(nemotronInputKey.trim() ? { apiKey: nemotronInputKey.trim() } : {}),
+          model: nemotronInputModel.trim() || 'nvidia/nemotron-3-ultra-550b-a55b',
+          baseUrl: nemotronInputBaseUrl.trim() || 'https://integrate.api.nvidia.com/v1',
+        }),
+      })
+      const { data, rawText } = await parseApiResponse(res)
+      if (res.ok && data?.success && data?.status === 'CONNECTED') {
+        setNemotronTestResult({
+          tested: true,
+          success: true,
+          message: data.message || `Connected (${data.model || nemotronInputModel})`,
+        })
+        setNemotronStatus((prev) => ({ ...prev, connected: true, configured: true, model: data.model || prev.model }))
+        setActionMessage({ type: 'success', text: data.message || 'NVIDIA Nemotron 3 Ultra connected successfully.' })
+        await fetchAiProvidersStatus()
+      } else {
+        const detailMsg = classifyApiError(res, data, rawText, 'POST /api/nemotron/test')
+        setNemotronTestResult({ tested: true, success: false, message: detailMsg })
+        setNemotronStatus((prev) => ({ ...prev, connected: false }))
+        setActionMessage({ type: 'error', text: `NVIDIA Nemotron Error: ${detailMsg}` })
+      }
+    } catch (err: any) {
+      const msg = err?.message || 'Failed to test NVIDIA Nemotron connection'
+      setNemotronTestResult({ tested: true, success: false, message: msg })
+      setNemotronStatus((prev) => ({ ...prev, connected: false }))
+      setActionMessage({ type: 'error', text: msg })
+    } finally {
+      setIsTestingNemotron(false)
     }
   }
 
@@ -2146,7 +2683,7 @@ const Admin = () => {
   }
 
   // Prompt Management functions
-  const fetchPromptsForProvider = useCallback(async (provider: 'claude' | 'gemini', type: string) => {
+  const fetchPromptsForProvider = useCallback(async (provider: 'claude' | 'gemini' | 'ollama' | 'nemotron', type: string) => {
     setIsLoadingPrompts(true)
     try {
       const [promptsRes, historyRes] = await Promise.all([
@@ -2234,7 +2771,7 @@ const Admin = () => {
   }
 
   // Generation History functions
-  const fetchAiHistory = useCallback(async (providerFilter: 'all' | 'claude' | 'gemini') => {
+  const fetchAiHistory = useCallback(async (providerFilter: 'all' | 'claude' | 'gemini' | 'ollama' | 'nemotron') => {
     setIsLoadingAiHistory(true)
     try {
       const param = providerFilter !== 'all' ? `?provider=${providerFilter}&limit=25` : '?limit=25'
@@ -2635,7 +3172,11 @@ const Admin = () => {
       }
       if (tRes && tRes.ok) {
         const tData = await tRes.json()
-        if (tData.metrics) setTextbookMetrics(tData.metrics)
+        if (!tData.driveConnected || tData.countsVisible === false) {
+          setTextbookMetrics({ totalTextbooks: 0, stagingCount: 0, publishedCount: 0, classesCovered: 0 })
+        } else if (tData.metrics) {
+          setTextbookMetrics(tData.metrics)
+        }
       }
       if (nRes && nRes.ok) {
         const nData = await nRes.json()
@@ -3731,75 +4272,153 @@ const Admin = () => {
     }
   }
 
-  // Open add note modal
+  // Open add note modal (reuses Question Bank syllabus hierarchy & defaults)
   const handleOpenAddNoteModal = () => {
-    const defaultGroup = notesGroupFilter !== 'all' ? notesGroupFilter : 'group2'
+    const defaultGroup = notesGroupFilter !== 'all' ? notesGroupFilter : 'group1'
     const subjects = getSubjectsForGroup(defaultGroup as any)
     const defaultSubject = subjects.find(s => s.id === notesSubjectFilter || s.name === notesSubjectFilter) || subjects[0]
+    const defaultSubjId = defaultSubject?.id || 'general-studies'
     const defaultClassId = notesStandardFilter !== 'all' ? Number(notesStandardFilter) : 6
-    const units = getUnitsForSubjectStandard(defaultGroup as any, defaultSubject?.id || 'general-studies', defaultClassId)
+    const units = getUnitsForSubjectStandard(defaultGroup as any, defaultSubjId, defaultClassId)
     const defaultUnit = units.find(u => u.id === notesUnitFilter) || units[0]
     const defaultUnitId = defaultUnit?.id || 1
-    const lessons = getLessonsForSelection(defaultGroup as any, defaultSubject?.id || 'general-studies', defaultClassId, defaultUnitId)
+    const lessons = getLessonsForSelection(defaultGroup as any, defaultSubjId, defaultClassId, defaultUnitId)
     const defaultLesson = lessons.find(l => l.id === notesSelectedLessonObj?.id) || lessons[0]
+    const topics = defaultLesson
+      ? getTopicsForSelection(defaultGroup as any, defaultSubjId, defaultClassId, defaultUnitId, defaultLesson.title)
+      : []
 
     setEditingNote({
       title: '',
+      description: '',
       content: '',
       category: defaultGroup,
-      subject: defaultSubject?.name || 'General Studies',
+      subject: defaultSubject?.name || defaultUnit?.subjectName || 'General Studies',
       classId: defaultClassId,
       unitId: defaultUnitId,
       lessonId: defaultLesson?.id || '',
       lessonNumber: defaultLesson?.lessonNumber || '',
       lessonTitle: defaultLesson?.title || (notesLessonFilter !== 'all' ? notesLessonFilter : ''),
-      topic: '',
+      topic: topics[0]?.name || '',
+      topicId: topics[0]?.id || null,
       language: notesLanguageFilter !== 'all' ? notesLanguageFilter : 'tamil',
       status: 'staging',
-      sourceReference: '',
+      sourceReference: `Samacheer Kalvi Class ${defaultClassId}`,
     })
+    setNotesPdfFile(null)
+    setNotesRemoveExistingPdf(false)
+    setNotesUploadProgress(0)
+    setShowNotesPdfPreview(false)
+    setIsNotesModalExpanded(true)
     setNotesPreviewTab('edit')
     setIsNotesEditModalOpen(true)
   }
 
-  // Save add/edit note
+  // Save add/edit note (supports text content, PDF upload with progress, or both)
   const handleSaveNote = async () => {
-    if (!token || !editingNote) return
-    if (!editingNote.content || editingNote.content.trim().length < 5) {
-      showToast('error', 'Content is required (minimum 5 characters)')
+    if (!token || !editingNote || isSavingNote) return
+    const hasExistingPdf = Boolean(editingNote.hasPdf) && !notesRemoveExistingPdf
+    const hasTextContent = Boolean(editingNote.content && editingNote.content.trim().length >= 5)
+    if (!editingNote.category) {
+      showToast('error', 'TNPSC Examination Group is required')
       return
     }
     if (!editingNote.lessonTitle || !editingNote.lessonTitle.trim()) {
       showToast('error', 'Lesson title is required')
       return
     }
+    if (!editingNote.title || !editingNote.title.trim()) {
+      showToast('error', 'Study Notes Title is required')
+      return
+    }
+    if (!hasTextContent && !notesPdfFile && !hasExistingPdf) {
+      showToast('error', 'Please enter text content (minimum 5 characters) or upload a PDF file')
+      return
+    }
+
+    setIsSavingNote(true)
+    setNotesUploadProgress(0)
 
     try {
       const isExisting = Boolean(editingNote.id)
       const url = isExisting ? `/api/notes/${editingNote.id}` : '/api/notes'
       const method = isExisting ? 'PATCH' : 'POST'
 
-      const res = await apiFetch(url, {
-        method,
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-        body: JSON.stringify({
-          ...editingNote,
-          lessonId: editingNote.lessonId || undefined,
-          lessonNumber: editingNote.lessonNumber || undefined,
-          status: editingNote.status || 'staging',
-        }),
-      })
-      const data = await res.json()
-      if (res.ok) {
+      let ok = false
+      let data: any = {}
+
+      if (notesPdfFile || notesRemoveExistingPdf) {
+        const formData = new FormData()
+        formData.append('title', editingNote.title.trim())
+        formData.append('description', editingNote.description || '')
+        formData.append('content', editingNote.content || '')
+        formData.append('category', editingNote.category)
+        formData.append('subject', editingNote.subject || 'General Studies')
+        formData.append('classId', String(editingNote.classId || 6))
+        formData.append('unitId', String(editingNote.unitId || 1))
+        if (editingNote.lessonId) formData.append('lessonId', String(editingNote.lessonId))
+        if (editingNote.lessonNumber) formData.append('lessonNumber', String(editingNote.lessonNumber))
+        formData.append('lessonTitle', editingNote.lessonTitle.trim())
+        if (editingNote.topic) formData.append('topic', editingNote.topic)
+        formData.append('language', editingNote.language || 'tamil')
+        formData.append('status', editingNote.status || 'staging')
+        if (editingNote.sourceReference) formData.append('sourceReference', editingNote.sourceReference)
+        if (notesRemoveExistingPdf) formData.append('removePdf', 'true')
+        if (notesPdfFile) formData.append('pdf', notesPdfFile)
+
+        const xhrResult = await new Promise<{ ok: boolean; data: any }>((resolve, reject) => {
+          const xhr = new XMLHttpRequest()
+          xhr.open(method, getApiUrl(url), true)
+          xhr.setRequestHeader('Authorization', `Bearer ${token}`)
+          xhr.upload.onprogress = (evt) => {
+            if (evt.lengthComputable) {
+              setNotesUploadProgress(Math.round((evt.loaded / evt.total) * 100))
+            }
+          }
+          xhr.onload = () => {
+            try {
+              const parsed = JSON.parse(xhr.responseText || '{}')
+              resolve({ ok: xhr.status >= 200 && xhr.status < 300, data: parsed })
+            } catch {
+              resolve({ ok: false, data: { message: 'Invalid server response' } })
+            }
+          }
+          xhr.onerror = () => reject(new Error('Network error during upload'))
+          xhr.send(formData)
+        })
+        ok = xhrResult.ok
+        data = xhrResult.data
+      } else {
+        const res = await apiFetch(url, {
+          method,
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+          body: JSON.stringify({
+            ...editingNote,
+            lessonId: editingNote.lessonId || undefined,
+            lessonNumber: editingNote.lessonNumber || undefined,
+            status: editingNote.status || 'staging',
+          }),
+        })
+        data = await res.json()
+        ok = res.ok
+      }
+
+      if (ok) {
         showToast('success', isExisting ? 'Study note updated successfully' : 'Study note created in Staging successfully')
         setIsNotesEditModalOpen(false)
         setEditingNote(null)
+        setNotesPdfFile(null)
+        setNotesRemoveExistingPdf(false)
+        setShowNotesPdfPreview(false)
+        setNotesUploadProgress(0)
         fetchNotes()
       } else {
         showToast('error', data.message || 'Failed to save study note')
       }
     } catch (err: any) {
       showToast('error', err.message || 'Network error saving study note')
+    } finally {
+      setIsSavingNote(false)
     }
   }
 
@@ -4221,7 +4840,7 @@ const Admin = () => {
         />
 
         <div className="admin-enterprise-body-content">
-          <div className={`admin-page ${(isQuestions || isTextbooks || isNotes || isStudyMaterialsManagement || isMockTests || isMockTestGenerator || isPreviousYearPapers || isHelpCenter || isGdrive || isClaude || isAiAgentWorkflow || isAiAspirantOrbit) ? 'is-content-page' : ''}`}>
+          <div className={`admin-page ${(isQuestions || isTextbooks || isNotes || isStudyMaterialsManagement || isMockTests || isMockTestGenerator || isPreviousYearPapers || isHelpCenter || isGdrive || isClaude || isAiAgentWorkflow || isAiAspirantOrbit || isEliteMcqSkill) ? 'is-content-page' : ''}`}>
             <div className="admin-container">
         {/* Toast Notification */}
         {actionMessage && (
@@ -4420,13 +5039,13 @@ const Admin = () => {
         )}
 
         {/* 5. Header for Content Management & Integration Pages (Zero Horizontal Tabs) */}
-        {(isQuestions || isTextbooks || isNotes || isStudyMaterialsManagement || isMockTests || isMockTestGenerator || isPreviousYearPapers || isGdrive || isClaude || isAiAgentWorkflow) && (
+        {(isQuestions || isTextbooks || isNotes || isStudyMaterialsManagement || isMockTests || isMockTestGenerator || isPreviousYearPapers || isGdrive || isClaude || isAiAgentWorkflow || isEliteMcqSkill) && (
           <div className="admin-header">
             <div className="admin-header-main">
               <div className="admin-badge-row">
                 <span className="admin-badge">
                   <Sparkles size={13} />
-                  {isQuestions ? 'Question Bank' : isTextbooks ? 'Textbook Management' : isNotes ? 'Study Notes' : isStudyMaterialsManagement ? 'Study Materials Management' : isPreviousYearPapers ? 'Previous Year Papers Management' : isMockTestGenerator ? 'Mock Test MCQ Generator' : isMockTests ? 'Mock Test Management' : isGdrive ? 'Google Drive' : 'AI Provider Hub'}
+                  {isQuestions ? 'Question Bank' : isTextbooks ? 'Textbook Management' : isNotes ? 'Study Notes' : isStudyMaterialsManagement ? 'Study Materials Management' : isPreviousYearPapers ? 'Previous Year Papers Management' : isMockTestGenerator ? 'Mock Test MCQ Generator' : isMockTests ? 'Mock Test Management' : isGdrive ? 'Google Drive' : isEliteMcqSkill ? 'TNPSC Elite MCQ Skill' : 'AI Provider Hub'}
                 </span>
                 <span
                   className="admin-user-pill admin-db-pill"
@@ -4471,7 +5090,15 @@ const Admin = () => {
                 {isClaude && (
                   <span className="admin-user-pill" style={{ color: '#c084fc' }}>
                     <Cpu size={13} />
-                    AI: {activeAiProvider === 'claude' ? 'Claude' : 'Gemini'} Active
+                    AI:{' '}
+                    {activeAiProvider === 'claude'
+                      ? 'Claude'
+                      : activeAiProvider === 'ollama'
+                      ? 'Ollama Local'
+                      : activeAiProvider === 'nemotron'
+                      ? 'NVIDIA Nemotron 3 Ultra'
+                      : 'Gemini'}{' '}
+                    Active
                   </span>
                 )}
               </div>
@@ -4484,9 +5111,10 @@ const Admin = () => {
                 {isMockTestGenerator && 'Mock Test MCQ Generator'}
                 {isPreviousYearPapers && 'Previous Year Papers Management'}
                 {isGdrive && 'Google Drive PDF Materials'}
-                {isClaude && 'AI Provider Hub (Claude & Gemini)'}
+                {isClaude && 'AI Provider Hub (Claude, Gemini, Ollama & NVIDIA Nemotron)'}
                 {isAiAgentWorkflow && 'AI Agent Automation — Live Workflow'}
                 {isAiAspirantOrbit && 'TNPSC ASPIRANT ORBIT — 3D Multi-Agent Command'}
+                {isEliteMcqSkill && 'TNPSC Elite Question Generation Engine'}
               </h1>
               <p className="admin-subtitle">
                 {isQuestions && 'Review, edit, stage, and publish verified Samacheer Kalvi topic-wise MCQs directly into the database.'}
@@ -4497,9 +5125,10 @@ const Admin = () => {
                 {isMockTestGenerator && 'Generate Lesson-wise, Unit-wise, and Full-length (6th–12th Standard) Mock Tests from the existing Question Bank with staging review and publishing.'}
                 {isPreviousYearPapers && 'Upload official TNPSC previous-year question paper PDFs, extract and verify questions with answer keys, and publish online examinations.'}
                 {isGdrive && 'Connect your personal Google Drive account to store and stream official PDF textbooks and study materials with zero serverless size limits.'}
-                {isClaude && 'Configure Anthropic Claude AI and Google Gemini AI as two completely independent providers with separate keys, models, prompts, and generation logs.'}
+                {isClaude && 'Configure Anthropic Claude AI, Google Gemini AI, Ollama Local AI, and NVIDIA Nemotron 3 Ultra with persistent registry diagnostics, prompts, and generation logs.'}
                 {isAiAgentWorkflow && 'Monitor real-time multi-agent MCQ generation, quality verification, duplicate detection, PostgreSQL staging, and mandatory Admin approval.'}
                 {isAiAspirantOrbit && 'Space-based 3D multi-agent command center supervising Question Bank, Study Notes, Mock Test Generation, and Previous Year Papers teams in real time.'}
+                {isEliteMcqSkill && 'Unified multi-provider Skill (Nemotron, Gemini, OpenAI, Ollama & Claude) with Samacheer Kalvi Textbook Intelligence, Book-Back Extraction, Quality Rubric (85+), and Staging Approval.'}
               </p>
             </div>
           </div>
@@ -4554,7 +5183,7 @@ const Admin = () => {
           <AdminTranslationControlCenter token={token} />
         )}
 
-        {isTextbooks && (
+        {isTextbooks && isDriveVerifiedForTextbooks && (
           <div className="admin-metrics-grid">
             <div className="admin-metric-card glass">
               <div className="metric-icon-box metric-icon-gold">
@@ -4646,15 +5275,15 @@ const Admin = () => {
           </div>
         )}
 
-        {isGdrive && (
+        {isGdrive && isDriveVerifiedForTextbooks && (
           <div className="admin-metrics-grid" style={{ marginBottom: '1.75rem' }}>
             <div className="admin-metric-card glass">
               <div className="metric-icon-box metric-icon-gold">
                 <Cloud size={24} />
               </div>
               <div className="metric-info">
-                <span className="metric-value">{driveMaterials.length}</span>
-                <span className="metric-label">Google Drive Materials</span>
+                <span className="metric-value">{driveStatus.liveDrivePdfCount ?? 0}</span>
+                <span className="metric-label">Live Google Drive PDFs</span>
               </div>
             </div>
 
@@ -4662,34 +5291,18 @@ const Admin = () => {
               <div
                 className="metric-icon-box"
                 style={{
-                  background: driveStatus.connected ? 'rgba(16, 185, 129, 0.15)' : 'rgba(239, 68, 68, 0.15)',
-                  color: driveStatus.connected ? '#10b981' : '#ef4444',
+                  background: 'rgba(16, 185, 129, 0.15)',
+                  color: '#10b981',
                 }}
               >
-                {driveStatus.connected ? <CheckCircle size={24} /> : <AlertCircle size={24} />}
+                <CheckCircle size={24} />
               </div>
               <div className="metric-info">
                 <span className="metric-value" style={{ fontSize: '1.1rem' }}>
-                  {driveStatus.connected
-                    ? 'Connected'
-                    : driveStatus.connectionState === 'QUOTA_EXCEEDED'
-                      ? driveStatus.errorSource === 'database_quota'
-                        ? 'DB Quota Exceeded'
-                        : 'Quota Exceeded'
-                      : driveStatus.connectionState === 'INVALID_CLIENT_SECRET'
-                        ? 'Invalid Client Secret'
-                        : driveStatus.connectionState === 'TOKEN_EXPIRED'
-                          ? 'Token Expired'
-                          : driveStatus.connectionState === 'AUTHORIZATION_REQUIRED'
-                            ? 'OAuth Required'
-                            : driveStatus.connectionState === 'API_ERROR' || driveStatus.connectionState === 'CONNECTION_ERROR'
-                              ? 'API Error'
-                              : 'Disconnected'}
+                  Connected
                 </span>
                 <span className="metric-label" style={{ wordBreak: 'break-all' }}>
-                  {driveStatus.connected
-                    ? driveStatus.email || 'OAuth Active'
-                    : driveStatus.error || 'OAuth Disconnected'}
+                  {driveStatus.email || 'OAuth Active'}
                 </span>
               </div>
             </div>
@@ -4700,7 +5313,7 @@ const Admin = () => {
               </div>
               <div className="metric-info">
                 <span className="metric-value" style={{ fontSize: '0.95rem', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                  {driveStatus.folderName || 'TNPSC Aspirant Orbit Materials'}
+                  {driveStatus.folderName || 'TNPSC Study Hub Textbooks'}
                 </span>
                 <span className="metric-label">Target Drive Folder</span>
               </div>
@@ -4712,9 +5325,11 @@ const Admin = () => {
               </div>
               <div className="metric-info">
                 <span className="metric-value">
-                  {(driveMaterials.reduce((acc, m) => acc + (m.fileSize || 0), 0) / (1024 * 1024)).toFixed(1)} MB
+                  {driveStatus.liveDriveStorageBytes != null
+                    ? `${(driveStatus.liveDriveStorageBytes / (1024 * 1024)).toFixed(1)} MB`
+                    : '0.0 MB'}
                 </span>
-                <span className="metric-label">Total Cloud Materials Size</span>
+                <span className="metric-label">Live Drive Storage Size</span>
               </div>
             </div>
           </div>
@@ -4723,12 +5338,38 @@ const Admin = () => {
         {isClaude && (
           <div className="admin-metrics-grid" style={{ marginBottom: '1.75rem' }}>
             <div className="admin-metric-card glass">
-              <div className="metric-icon-box" style={{ background: activeAiProvider === 'claude' ? 'rgba(192, 132, 252, 0.15)' : 'rgba(56, 189, 248, 0.15)', color: activeAiProvider === 'claude' ? '#c084fc' : '#38bdf8' }}>
+              <div
+                className="metric-icon-box"
+                style={{
+                  background:
+                    activeAiProvider === 'claude'
+                      ? 'rgba(192, 132, 252, 0.15)'
+                      : activeAiProvider === 'ollama'
+                      ? 'rgba(16, 185, 129, 0.15)'
+                      : activeAiProvider === 'nemotron'
+                      ? 'rgba(132, 204, 22, 0.15)'
+                      : 'rgba(56, 189, 248, 0.15)',
+                  color:
+                    activeAiProvider === 'claude'
+                      ? '#c084fc'
+                      : activeAiProvider === 'ollama'
+                      ? '#34d399'
+                      : activeAiProvider === 'nemotron'
+                      ? '#a3e635'
+                      : '#38bdf8',
+                }}
+              >
                 <Cpu size={24} />
               </div>
               <div className="metric-info">
-                <span className="metric-value" style={{ fontSize: '1.1rem' }}>
-                  {activeAiProvider === 'claude' ? 'Claude AI (Active)' : 'Gemini AI (Active)'}
+                <span className="metric-value" style={{ fontSize: '1.05rem', overflowWrap: 'anywhere' }}>
+                  {activeAiProvider === 'claude'
+                    ? 'Claude AI (Active)'
+                    : activeAiProvider === 'ollama'
+                    ? 'Ollama Local (Active)'
+                    : activeAiProvider === 'nemotron'
+                    ? 'NVIDIA Nemotron 3 Ultra (Active)'
+                    : 'Gemini AI (Active)'}
                 </span>
                 <span className="metric-label">System Default Generation Provider</span>
               </div>
@@ -4752,13 +5393,16 @@ const Admin = () => {
                 <span
                   className="metric-value"
                   style={{
-                    fontSize: '1.02rem',
+                    fontSize: '0.96rem',
                     color: claudeStatus.connected ? '#34d399' : claudeStatus.configured ? '#ffd700' : '#f87171',
                   }}
                 >
-                  {claudeStatus.connected ? 'CONNECTED' : (claudeStatus.configured ? 'READY' : 'OFFLINE')}
+                  {claudeStatus.connected ? 'CONNECTED' : (claudeStatus.configured ? 'READY' : 'OFFLINE')} •{' '}
+                  {geminiStatus.connected ? 'GEMINI OK' : geminiStatus.configured ? 'GEMINI READY' : 'GEMINI OFF'}
                 </span>
-                <span className="metric-label">Claude Health ({claudeStatus.model})</span>
+                <span className="metric-label" style={{ overflowWrap: 'anywhere' }}>
+                  Cloud Engines: {claudeStatus.model} / {geminiStatus.model}
+                </span>
               </div>
             </div>
 
@@ -4766,27 +5410,30 @@ const Admin = () => {
               <div
                 className="metric-icon-box"
                 style={{
-                  background: geminiStatus.connected
+                  background: nemotronStatus.connected
+                    ? 'rgba(132, 204, 22, 0.15)'
+                    : ollamaStatus.connected
                     ? 'rgba(16, 185, 129, 0.15)'
-                    : geminiStatus.configured
-                    ? 'rgba(255, 215, 0, 0.15)'
-                    : 'rgba(239, 68, 68, 0.15)',
-                  color: geminiStatus.connected ? '#10b981' : geminiStatus.configured ? '#ffd700' : '#ef4444',
+                    : 'rgba(255, 215, 0, 0.15)',
+                  color: nemotronStatus.connected ? '#a3e635' : ollamaStatus.connected ? '#34d399' : '#ffd700',
                 }}
               >
-                {geminiStatus.connected ? <CheckCircle size={24} /> : geminiStatus.configured ? <Clock size={24} /> : <AlertCircle size={24} />}
+                {nemotronStatus.connected || ollamaStatus.connected ? <CheckCircle size={24} /> : <Clock size={24} />}
               </div>
               <div className="metric-info">
                 <span
                   className="metric-value"
                   style={{
-                    fontSize: '1.02rem',
-                    color: geminiStatus.connected ? '#34d399' : geminiStatus.configured ? '#ffd700' : '#f87171',
+                    fontSize: '0.96rem',
+                    color: nemotronStatus.connected ? '#a3e635' : '#cbd5e1',
                   }}
                 >
-                  {geminiStatus.connected ? 'CONNECTED' : (geminiStatus.configured ? 'READY' : 'OFFLINE')}
+                  NIM: {nemotronStatus.connected ? 'CONNECTED' : nemotronStatus.configured ? 'READY' : 'OFFLINE'} • Ollama:{' '}
+                  {ollamaStatus.connected ? 'CONNECTED' : ollamaStatus.configured ? 'READY' : 'OFFLINE'}
                 </span>
-                <span className="metric-label">Gemini Health ({geminiStatus.model})</span>
+                <span className="metric-label" style={{ overflowWrap: 'anywhere' }}>
+                  Restored Agents ({ollamaStatus.model} / {nemotronStatus.model})
+                </span>
               </div>
             </div>
 
@@ -4795,10 +5442,10 @@ const Admin = () => {
                 <Shield size={24} />
               </div>
               <div className="metric-info">
-                <span className="metric-value" style={{ fontSize: '0.92rem', color: '#38bdf8' }}>
-                  Strict Isolation
+                <span className="metric-value" style={{ fontSize: '0.95rem', color: agentDiagnostics?.healthy === false ? '#f87171' : '#38bdf8' }}>
+                  {agentDiagnostics ? `${agentDiagnostics.totalRegistered}/${agentDiagnostics.expectedCount} Agents Active` : 'Strict Isolation'}
                 </span>
-                <span className="metric-label">Zero Fallback • Separate DB Logs</span>
+                <span className="metric-label">Zero Fallback • Central Registry Verified</span>
               </div>
             </div>
           </div>
@@ -5627,6 +6274,8 @@ const Admin = () => {
               onSyncCompleted={() => fetchTextbooks(false)}
             />
 
+            {isDriveVerifiedForTextbooks && (
+            <>
             {/* Global Textbook Extraction & Indexing Control Center (Standards 6–12) */}
             <TextbookIndexingControlCenter
               token={token}
@@ -6065,6 +6714,8 @@ const Admin = () => {
             </div>
             </>
             )}
+            </>
+            )}
           </div>
         )}
 
@@ -6341,6 +6992,11 @@ const Admin = () => {
                                   }
                                 }
                                 setEditingNote(noteToEdit)
+                                setNotesPdfFile(null)
+                                setNotesRemoveExistingPdf(false)
+                                setNotesUploadProgress(0)
+                                setShowNotesPdfPreview(Boolean(noteToEdit.hasPdf))
+                                setIsNotesModalExpanded(true)
                                 setNotesPreviewTab('edit')
                                 setIsNotesEditModalOpen(true)
                               }}
@@ -6452,7 +7108,7 @@ const Admin = () => {
                           <RefreshCw size={13} className="spinning" />
                           Connecting...
                         </span>
-                      ) : driveStatus.connected || driveStatus.connectionState === 'CONNECTED' ? (
+                      ) : isDriveVerifiedForTextbooks ? (
                         <span className="gdrive-status-badge gdrive-status-badge-connected">
                           <CheckCircle2 size={13} />
                           CONNECTED: {driveStatus.email || 'Authorized'}
@@ -6462,10 +7118,20 @@ const Admin = () => {
                           <AlertTriangle size={13} />
                           QUOTA EXCEEDED
                         </span>
-                      ) : driveStatus.connectionState === 'AUTHORIZATION_REQUIRED' ? (
+                      ) : driveStatus.connectionState === 'DRIVE_PERMISSION_ERROR' || driveStatus.connectionState === 'DRIVE_API_UNAVAILABLE' ? (
+                        <span className="gdrive-status-badge gdrive-status-badge-disconnected">
+                          <AlertCircle size={13} />
+                          {driveStatus.connectionState === 'DRIVE_PERMISSION_ERROR' ? 'DRIVE PERMISSION ERROR' : 'DRIVE API UNAVAILABLE'}
+                        </span>
+                      ) : driveStatus.connectionState === 'TOKEN_EXPIRED' || driveStatus.connectionState === 'REFRESH_FAILED' ? (
                         <span className="gdrive-status-badge" style={{ background: 'rgba(245, 158, 11, 0.15)', border: '1px solid rgba(251, 191, 36, 0.4)', color: '#fde68a' }}>
                           <AlertCircle size={13} />
-                          AUTHORIZATION REQUIRED
+                          {driveStatus.connectionState === 'REFRESH_FAILED' ? 'REFRESH FAILED' : 'TOKEN EXPIRED'}
+                        </span>
+                      ) : driveStatus.connectionState === 'AUTHORIZATION_REQUIRED' || driveStatus.connectionState === 'REAUTHORIZATION_REQUIRED' ? (
+                        <span className="gdrive-status-badge" style={{ background: 'rgba(245, 158, 11, 0.15)', border: '1px solid rgba(251, 191, 36, 0.4)', color: '#fde68a' }}>
+                          <AlertCircle size={13} />
+                          REAUTHORIZATION REQUIRED
                         </span>
                       ) : driveStatus.connectionState === 'CONNECTION_ERROR' || driveConnectionError ? (
                         <span className="gdrive-status-badge gdrive-status-badge-disconnected">
@@ -7541,11 +8207,71 @@ const Admin = () => {
           </Suspense>
         )}
 
-        {/* Section 5: AI Provider Hub (Independent Claude AI & Google Gemini AI) */}
+        {/* Section 5D: TNPSC Elite MCQ Engine — NVIDIA Nemotron 3 Ultra + Samacheer Kalvi */}
+        {isEliteMcqSkill && token && (
+          <Suspense
+            fallback={
+              <div style={{ padding: '2rem', textAlign: 'center', color: '#94a3b8' }}>
+                Loading TNPSC Elite MCQ Engine…
+              </div>
+            }
+          >
+            <EliteMcqSkillSection
+              token={token}
+              onNavigateToStaging={() => navigate('/admin/question-bank')}
+              onQuestionsUpdated={() => {
+                fetchAllMetrics()
+                fetchQuestions()
+              }}
+            />
+          </Suspense>
+        )}
+
+        {/* Section 5: AI Provider Hub (Claude, Gemini, Ollama Local AI & NVIDIA Nemotron 3 Ultra) */}
         {isClaude && (
           <div className="admin-claude-section" style={{ display: 'flex', flexDirection: 'column', gap: '1.75rem' }}>
-            {/* 1. Dual Independent Provider Overview Cards */}
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(360px, 1fr))', gap: '1.25rem' }}>
+            {/* Central Agent Registry Diagnostics Banner */}
+            {agentDiagnostics && (
+              <div
+                className="glass"
+                style={{
+                  padding: '0.85rem 1.15rem',
+                  borderRadius: '12px',
+                  background: agentDiagnostics.healthy
+                    ? 'rgba(16, 185, 129, 0.08)'
+                    : 'rgba(239, 68, 68, 0.12)',
+                  border: `1px solid ${
+                    agentDiagnostics.healthy ? 'rgba(16, 185, 129, 0.28)' : 'rgba(239, 68, 68, 0.45)'
+                  }`,
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  flexWrap: 'wrap',
+                  gap: '0.75rem',
+                  fontSize: '0.8rem',
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.55rem', color: agentDiagnostics.healthy ? '#6ee7b7' : '#fca5a5' }}>
+                  {agentDiagnostics.healthy ? <CheckCircle2 size={16} /> : <AlertCircle size={16} />}
+                  <span>
+                    <strong>Central Agent Registry:</strong> {agentDiagnostics.totalRegistered}/{agentDiagnostics.expectedCount} agents registered
+                    {agentDiagnostics.duplicateAgents.length > 0 ? ` • Duplicates: ${agentDiagnostics.duplicateAgents.join(', ')}` : ' • Zero Duplicates'}
+                    {agentDiagnostics.warnings.length > 0 ? ` • ${agentDiagnostics.warnings.join(' | ')}` : ''}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={fetchAiProvidersStatus}
+                  className="admin-btn admin-btn-secondary"
+                  style={{ fontSize: '0.74rem', padding: '0.3rem 0.65rem' }}
+                >
+                  <RefreshCw size={12} /> Sync Registry
+                </button>
+              </div>
+            )}
+
+            {/* 1. Independent AI Agent Overview Cards */}
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: '1.25rem' }}>
               {/* Card 1: Anthropic Claude AI */}
               <div
                 className="glass"
@@ -7562,10 +8288,11 @@ const Admin = () => {
                   display: 'flex',
                   flexDirection: 'column',
                   gap: '1rem',
+                  minWidth: 0,
                 }}
               >
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '1rem' }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.85rem' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '0.75rem', flexWrap: 'wrap', minWidth: 0 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.85rem', minWidth: 0, flex: '1 1 200px' }}>
                     <div
                       style={{
                         width: '46px',
@@ -7681,10 +8408,16 @@ const Admin = () => {
                 </div>
 
                 {claudeTestResult && (
-                  <div style={{ padding: '0.5rem 0.75rem', borderRadius: '6px', fontSize: '0.78rem', background: claudeTestResult.success ? 'rgba(16, 185, 129, 0.12)' : 'rgba(239, 68, 68, 0.12)', border: `1px solid ${claudeTestResult.success ? 'rgba(16, 185, 129, 0.35)' : 'rgba(239, 68, 68, 0.35)'}`, color: claudeTestResult.success ? '#34d399' : '#f87171' }}>
+                  <div style={{ padding: '0.5rem 0.75rem', borderRadius: '6px', fontSize: '0.78rem', background: claudeTestResult.success ? 'rgba(16, 185, 129, 0.12)' : 'rgba(239, 68, 68, 0.12)', border: `1px solid ${claudeTestResult.success ? 'rgba(16, 185, 129, 0.35)' : 'rgba(239, 68, 68, 0.35)'}`, color: claudeTestResult.success ? '#34d399' : '#f87171', overflowWrap: 'anywhere' }}>
                     {claudeTestResult.message}
                   </div>
                 )}
+
+                {renderAgentRegistryControls('claude', {
+                  border: 'rgba(192, 132, 252, 0.35)',
+                  bg: 'rgba(192, 132, 252, 0.15)',
+                  text: '#e9d5ff',
+                })}
               </div>
 
               {/* Card 2: Google Gemini AI */}
@@ -7703,10 +8436,11 @@ const Admin = () => {
                   display: 'flex',
                   flexDirection: 'column',
                   gap: '1rem',
+                  minWidth: 0,
                 }}
               >
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '1rem' }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.85rem' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '0.75rem', flexWrap: 'wrap', minWidth: 0 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.85rem', minWidth: 0, flex: '1 1 200px' }}>
                     <div
                       style={{
                         width: '46px',
@@ -7822,15 +8556,551 @@ const Admin = () => {
                 </div>
 
                 {geminiTestResult && (
-                  <div style={{ padding: '0.5rem 0.75rem', borderRadius: '6px', fontSize: '0.78rem', background: geminiTestResult.success ? 'rgba(16, 185, 129, 0.12)' : 'rgba(239, 68, 68, 0.12)', border: `1px solid ${geminiTestResult.success ? 'rgba(16, 185, 129, 0.35)' : 'rgba(239, 68, 68, 0.35)'}`, color: geminiTestResult.success ? '#34d399' : '#f87171' }}>
+                  <div style={{ padding: '0.5rem 0.75rem', borderRadius: '6px', fontSize: '0.78rem', background: geminiTestResult.success ? 'rgba(16, 185, 129, 0.12)' : 'rgba(239, 68, 68, 0.12)', border: `1px solid ${geminiTestResult.success ? 'rgba(16, 185, 129, 0.35)' : 'rgba(239, 68, 68, 0.35)'}`, color: geminiTestResult.success ? '#34d399' : '#f87171', overflowWrap: 'anywhere' }}>
                     {geminiTestResult.message}
                   </div>
                 )}
+
+                {renderAgentRegistryControls('gemini', {
+                  border: 'rgba(56, 189, 248, 0.35)',
+                  bg: 'rgba(56, 189, 248, 0.15)',
+                  text: '#bae6fd',
+                })}
+              </div>
+
+              {/* Card 3: Ollama Local AI */}
+              <div
+                className="glass"
+                style={{
+                  padding: '1.5rem',
+                  borderRadius: '16px',
+                  background: activeAiProvider === 'ollama'
+                    ? 'linear-gradient(135deg, rgba(6, 78, 59, 0.72) 0%, rgba(15, 23, 42, 0.95) 100%)'
+                    : 'linear-gradient(135deg, rgba(15, 23, 42, 0.7) 0%, rgba(15, 23, 42, 0.9) 100%)',
+                  border: activeAiProvider === 'ollama'
+                    ? '1.5px solid rgba(16, 185, 129, 0.55)'
+                    : '1px solid rgba(255, 255, 255, 0.1)',
+                  boxShadow: activeAiProvider === 'ollama' ? '0 10px 30px rgba(16, 185, 129, 0.16)' : 'none',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '1rem',
+                  minWidth: 0,
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '0.75rem', flexWrap: 'wrap', minWidth: 0 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.85rem', minWidth: 0, flex: '1 1 200px' }}>
+                    <div
+                      style={{
+                        width: '46px',
+                        height: '46px',
+                        flexShrink: 0,
+                        borderRadius: '12px',
+                        background: 'rgba(16, 185, 129, 0.15)',
+                        border: '1px solid rgba(16, 185, 129, 0.35)',
+                        color: '#34d399',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                      }}
+                    >
+                      <Cpu size={24} />
+                    </div>
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
+                        <h3 style={{ margin: 0, fontSize: '1.1rem', fontWeight: 700, color: '#ffffff' }}>
+                          Ollama Local AI
+                        </h3>
+                        <span
+                          style={{
+                            fontSize: '0.66rem',
+                            fontWeight: 700,
+                            padding: '0.12rem 0.45rem',
+                            borderRadius: '999px',
+                            background: 'rgba(245, 158, 11, 0.18)',
+                            color: '#fcd34d',
+                            border: '1px solid rgba(245, 158, 11, 0.4)',
+                          }}
+                        >
+                          LOCALHOST ONLY
+                        </span>
+                        {activeAiProvider === 'ollama' && (
+                          <span
+                            style={{
+                              fontSize: '0.68rem',
+                              fontWeight: 700,
+                              padding: '0.15rem 0.5rem',
+                              borderRadius: '999px',
+                              background: 'rgba(16, 185, 129, 0.25)',
+                              color: '#6ee7b7',
+                              border: '1px solid rgba(16, 185, 129, 0.5)',
+                            }}
+                          >
+                            DEFAULT
+                          </span>
+                        )}
+                      </div>
+                      <span style={{ fontSize: '0.78rem', color: '#94a3b8', display: 'block', overflowWrap: 'anywhere' }}>
+                        Model: <strong style={{ color: '#cbd5e1' }}>{ollamaStatus.model}</strong>
+                      </span>
+                    </div>
+                  </div>
+
+                  {ollamaStatus.connected ? (
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem', padding: '0.2rem 0.65rem', borderRadius: '999px', fontSize: '0.74rem', fontWeight: 700, background: 'rgba(16, 185, 129, 0.2)', border: '1px solid rgba(16, 185, 129, 0.5)', color: '#34d399', flexShrink: 0 }}>
+                      <CheckCircle2 size={12} /> CONNECTED
+                    </span>
+                  ) : ollamaStatus.configured ? (
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem', padding: '0.2rem 0.65rem', borderRadius: '999px', fontSize: '0.74rem', fontWeight: 700, background: 'rgba(255, 215, 0, 0.18)', border: '1px solid rgba(255, 215, 0, 0.45)', color: '#facc15', flexShrink: 0 }}>
+                      <Clock size={12} /> READY
+                    </span>
+                  ) : (
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem', padding: '0.2rem 0.65rem', borderRadius: '999px', fontSize: '0.74rem', fontWeight: 700, background: 'rgba(239, 68, 68, 0.18)', border: '1px solid rgba(239, 68, 68, 0.45)', color: '#f87171', flexShrink: 0 }}>
+                      <AlertCircle size={12} /> OFFLINE
+                    </span>
+                  )}
+                </div>
+
+                <div style={{ fontSize: '0.82rem', color: '#cbd5e1', display: 'flex', flexDirection: 'column', gap: '0.35rem', background: 'rgba(0,0,0,0.2)', padding: '0.75rem', borderRadius: '8px', minWidth: 0 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', gap: '0.5rem', minWidth: 0 }}>
+                    <span style={{ color: '#94a3b8', flexShrink: 0 }}>Endpoint:</span>
+                    <span style={{ fontFamily: 'monospace', color: '#34d399', fontSize: '0.76rem', textAlign: 'right', overflowWrap: 'anywhere', wordBreak: 'break-word', minWidth: 0 }}>
+                      {ollamaStatus.endpoint || 'http://127.0.0.1:11434'}
+                    </span>
+                  </div>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', gap: '0.5rem', minWidth: 0 }}>
+                    <span style={{ color: '#94a3b8', flexShrink: 0 }}>Installed Models:</span>
+                    <span style={{ textAlign: 'right', overflowWrap: 'anywhere', wordBreak: 'break-word', minWidth: 0 }}>
+                      {ollamaStatus.installedModels?.length > 0
+                        ? ollamaStatus.installedModels.map((m) => m.name).join(', ')
+                        : isLocalhostUi ? 'None detected' : 'Loopback restricted'}
+                    </span>
+                  </div>
+                </div>
+
+                <div style={{ display: 'flex', gap: '0.65rem', marginTop: 'auto', flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    onClick={testOllamaConnection}
+                    disabled={isTestingOllama}
+                    className="admin-btn"
+                    style={{
+                      flex: 1,
+                      background: 'rgba(16, 185, 129, 0.15)',
+                      border: '1px solid rgba(16, 185, 129, 0.35)',
+                      color: '#6ee7b7',
+                      fontSize: '0.8rem',
+                      fontWeight: 600,
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      gap: '0.45rem',
+                      padding: '0.45rem 0.75rem',
+                    }}
+                  >
+                    <RefreshCw size={14} className={isTestingOllama ? 'spinning' : ''} />
+                    <span>{isTestingOllama ? 'Testing...' : 'Test Connection'}</span>
+                  </button>
+
+                  {activeAiProvider !== 'ollama' && (
+                    <button
+                      type="button"
+                      onClick={() => handleSwitchActiveProvider('ollama')}
+                      disabled={isSwitchingProvider}
+                      className="admin-btn"
+                      style={{
+                        background: 'linear-gradient(135deg, #34d399 0%, #059669 100%)',
+                        color: '#000000',
+                        fontSize: '0.8rem',
+                        fontWeight: 700,
+                        border: 'none',
+                        padding: '0.45rem 0.85rem',
+                      }}
+                    >
+                      <span>Set Active</span>
+                    </button>
+                  )}
+                </div>
+
+                {ollamaTestResult && (
+                  <div style={{ padding: '0.5rem 0.75rem', borderRadius: '6px', fontSize: '0.78rem', background: ollamaTestResult.success ? 'rgba(16, 185, 129, 0.12)' : 'rgba(239, 68, 68, 0.12)', border: `1px solid ${ollamaTestResult.success ? 'rgba(16, 185, 129, 0.35)' : 'rgba(239, 68, 68, 0.35)'}`, color: ollamaTestResult.success ? '#34d399' : '#f87171', overflowWrap: 'anywhere' }}>
+                    {ollamaTestResult.message}
+                  </div>
+                )}
+
+                {renderAgentRegistryControls('ollama', {
+                  border: 'rgba(16, 185, 129, 0.35)',
+                  bg: 'rgba(16, 185, 129, 0.15)',
+                  text: '#6ee7b7',
+                })}
+              </div>
+
+              {/* Card 4: NVIDIA Nemotron 3 Ultra */}
+              <div
+                className="glass"
+                style={{
+                  padding: '1.5rem',
+                  borderRadius: '16px',
+                  background: activeAiProvider === 'nemotron'
+                    ? 'linear-gradient(135deg, rgba(54, 83, 20, 0.72) 0%, rgba(15, 23, 42, 0.95) 100%)'
+                    : 'linear-gradient(135deg, rgba(15, 23, 42, 0.7) 0%, rgba(15, 23, 42, 0.9) 100%)',
+                  border: activeAiProvider === 'nemotron'
+                    ? '1.5px solid rgba(132, 204, 22, 0.6)'
+                    : '1px solid rgba(255, 255, 255, 0.1)',
+                  boxShadow: activeAiProvider === 'nemotron' ? '0 10px 30px rgba(132, 204, 22, 0.16)' : 'none',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '1rem',
+                  minWidth: 0,
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '0.75rem', flexWrap: 'wrap', minWidth: 0 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.85rem', minWidth: 0, flex: '1 1 200px' }}>
+                    <div
+                      style={{
+                        width: '46px',
+                        height: '46px',
+                        flexShrink: 0,
+                        borderRadius: '12px',
+                        background: 'rgba(132, 204, 22, 0.15)',
+                        border: '1px solid rgba(132, 204, 22, 0.35)',
+                        color: '#a3e635',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                      }}
+                    >
+                      <Cpu size={24} />
+                    </div>
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
+                        <h3 style={{ margin: 0, fontSize: '1.1rem', fontWeight: 700, color: '#ffffff' }}>
+                          NVIDIA Nemotron 3 Ultra
+                        </h3>
+                        {activeAiProvider === 'nemotron' && (
+                          <span
+                            style={{
+                              fontSize: '0.68rem',
+                              fontWeight: 700,
+                              padding: '0.15rem 0.5rem',
+                              borderRadius: '999px',
+                              background: 'rgba(132, 204, 22, 0.25)',
+                              color: '#bef264',
+                              border: '1px solid rgba(132, 204, 22, 0.5)',
+                            }}
+                          >
+                            DEFAULT
+                          </span>
+                        )}
+                      </div>
+                      <span style={{ fontSize: '0.78rem', color: '#94a3b8', display: 'block', overflowWrap: 'anywhere', wordBreak: 'break-word' }}>
+                        Model: <strong style={{ color: '#cbd5e1' }}>{nemotronStatus.model}</strong>
+                      </span>
+                    </div>
+                  </div>
+
+                  {nemotronStatus.connected ? (
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem', padding: '0.2rem 0.65rem', borderRadius: '999px', fontSize: '0.74rem', fontWeight: 700, background: 'rgba(132, 204, 22, 0.2)', border: '1px solid rgba(132, 204, 22, 0.5)', color: '#a3e635', flexShrink: 0 }}>
+                      <CheckCircle2 size={12} /> CONNECTED
+                    </span>
+                  ) : nemotronStatus.configured ? (
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem', padding: '0.2rem 0.65rem', borderRadius: '999px', fontSize: '0.74rem', fontWeight: 700, background: 'rgba(255, 215, 0, 0.18)', border: '1px solid rgba(255, 215, 0, 0.45)', color: '#facc15', flexShrink: 0 }}>
+                      <Clock size={12} /> READY
+                    </span>
+                  ) : (
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem', padding: '0.2rem 0.65rem', borderRadius: '999px', fontSize: '0.74rem', fontWeight: 700, background: 'rgba(239, 68, 68, 0.18)', border: '1px solid rgba(239, 68, 68, 0.45)', color: '#f87171', flexShrink: 0 }}>
+                      <AlertCircle size={12} /> NOT CONFIGURED
+                    </span>
+                  )}
+                </div>
+
+                <div style={{ fontSize: '0.82rem', color: '#cbd5e1', display: 'flex', flexDirection: 'column', gap: '0.35rem', background: 'rgba(0,0,0,0.2)', padding: '0.75rem', borderRadius: '8px', minWidth: 0 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', gap: '0.5rem', minWidth: 0 }}>
+                    <span style={{ color: '#94a3b8', flexShrink: 0 }}>Base URL:</span>
+                    <span style={{ fontFamily: 'monospace', color: '#a3e635', fontSize: '0.75rem', textAlign: 'right', overflowWrap: 'anywhere', wordBreak: 'break-word', minWidth: 0 }}>
+                      {nemotronStatus.baseUrl || 'https://integrate.api.nvidia.com/v1'}
+                    </span>
+                  </div>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', gap: '0.5rem', minWidth: 0 }}>
+                    <span style={{ color: '#94a3b8', flexShrink: 0 }}>NVIDIA API Key:</span>
+                    <span style={{ fontFamily: 'monospace', color: nemotronStatus.maskedKey ? '#bef264' : '#f87171', textAlign: 'right', overflowWrap: 'anywhere', wordBreak: 'break-word', minWidth: 0 }}>
+                      {nemotronStatus.maskedKey || 'Set NVIDIA_API_KEY in backend'}
+                    </span>
+                  </div>
+                </div>
+
+                <div style={{ display: 'flex', gap: '0.65rem', marginTop: 'auto', flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    onClick={testNemotronConnection}
+                    disabled={isTestingNemotron}
+                    className="admin-btn"
+                    style={{
+                      flex: 1,
+                      background: 'rgba(132, 204, 22, 0.15)',
+                      border: '1px solid rgba(132, 204, 22, 0.35)',
+                      color: '#bef264',
+                      fontSize: '0.8rem',
+                      fontWeight: 600,
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      gap: '0.45rem',
+                      padding: '0.45rem 0.75rem',
+                    }}
+                  >
+                    <RefreshCw size={14} className={isTestingNemotron ? 'spinning' : ''} />
+                    <span>{isTestingNemotron ? 'Testing...' : 'Test Connection'}</span>
+                  </button>
+
+                  {activeAiProvider !== 'nemotron' && (
+                    <button
+                      type="button"
+                      onClick={() => handleSwitchActiveProvider('nemotron')}
+                      disabled={isSwitchingProvider}
+                      className="admin-btn"
+                      style={{
+                        background: 'linear-gradient(135deg, #a3e635 0%, #65a30d 100%)',
+                        color: '#000000',
+                        fontSize: '0.8rem',
+                        fontWeight: 700,
+                        border: 'none',
+                        padding: '0.45rem 0.85rem',
+                      }}
+                    >
+                      <span>Set Active</span>
+                    </button>
+                  )}
+                </div>
+
+                {nemotronTestResult && (
+                  <div style={{ padding: '0.5rem 0.75rem', borderRadius: '6px', fontSize: '0.78rem', background: nemotronTestResult.success ? 'rgba(132, 204, 22, 0.12)' : 'rgba(239, 68, 68, 0.12)', border: `1px solid ${nemotronTestResult.success ? 'rgba(132, 204, 22, 0.35)' : 'rgba(239, 68, 68, 0.35)'}`, color: nemotronTestResult.success ? '#bef264' : '#f87171', overflowWrap: 'anywhere' }}>
+                    {nemotronTestResult.message}
+                  </div>
+                )}
+
+                {renderAgentRegistryControls('nemotron', {
+                  border: 'rgba(132, 204, 22, 0.35)',
+                  bg: 'rgba(132, 204, 22, 0.15)',
+                  text: '#bef264',
+                })}
+              </div>
+            </div>
+
+            {/* 1B. AI Private Hub — Permanent Skills Library */}
+            <div
+              className="admin-table-card glass"
+              style={{
+                padding: '1.5rem',
+                borderRadius: '16px',
+                border: '1px solid rgba(56, 189, 248, 0.28)',
+                background: 'linear-gradient(135deg, rgba(15, 23, 42, 0.88) 0%, rgba(12, 24, 48, 0.94) 100%)',
+              }}
+            >
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.75rem', marginBottom: '1rem' }}>
+                <div>
+                  <h3 style={{ margin: 0, fontSize: '1.1rem', fontWeight: 700, color: '#ffffff', display: 'flex', alignItems: 'center', gap: '0.55rem' }}>
+                    <Sparkles size={18} style={{ color: '#38bdf8' }} />
+                    AI Private Hub → Skills Library
+                  </h3>
+                  <p style={{ margin: '0.25rem 0 0', fontSize: '0.8rem', color: '#94a3b8' }}>
+                    Permanent reusable TNPSC syllabus skills integrated across NVIDIA Nemotron 3 Ultra, Live Workflow, MCQ Generation &amp; Full Syllabus Automation.
+                  </p>
+                </div>
+                {skillsDiagnostics && (
+                  <span
+                    style={{
+                      fontSize: '0.74rem',
+                      fontWeight: 700,
+                      padding: '0.28rem 0.7rem',
+                      borderRadius: '999px',
+                      background: skillsDiagnostics.healthy ? 'rgba(16, 185, 129, 0.15)' : 'rgba(239, 68, 68, 0.15)',
+                      border: `1px solid ${skillsDiagnostics.healthy ? 'rgba(16, 185, 129, 0.4)' : 'rgba(239, 68, 68, 0.4)'}`,
+                      color: skillsDiagnostics.healthy ? '#6ee7b7' : '#fca5a5',
+                    }}
+                  >
+                    {skillsDiagnostics.totalRegistered}/{skillsDiagnostics.expectedCount} Permanent Skills •{' '}
+                    {skillsDiagnostics.duplicateSkills.length === 0 ? 'Zero Duplicates' : `Duplicates: ${skillsDiagnostics.duplicateSkills.join(', ')}`}
+                  </span>
+                )}
+              </div>
+
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(340px, 1fr))', gap: '1rem' }}>
+                {(registeredSkills.length > 0
+                  ? registeredSkills
+                  : [
+                      {
+                        skillId: 'tnpsc-elite-question-generator',
+                        skillName: 'TNPSC Elite Question Generation Engine',
+                        version: '2.0.0-unified',
+                        description:
+                          'Generates 100 unique Samacheer Kalvi textbook-grounded MCQs per lesson (30% Easy / 50% Medium / 20% Hard) across Standards 6–12.',
+                        primaryProvider: 'nemotron',
+                        primaryModel: nemotronStatus.model || 'nvidia/nemotron-3-ultra-550b-a55b',
+                        supportedProviders: ['nemotron', 'claude', 'gemini', 'openai', 'ollama'],
+                        defaultLessonTarget: 100,
+                        availableIn: [
+                          'AI Private Hub → Skills Library',
+                          'NVIDIA Nemotron 3 Ultra',
+                          'AI Agent Live Workflow',
+                          'MCQ Generation',
+                          'Full Syllabus Automation',
+                          'Admin Question Generation',
+                        ],
+                        enabled: true,
+                        statusIndicators: {
+                          skillInstalled: true,
+                          skillActive: true,
+                          aiModelConnected: Boolean(nemotronStatus.connected || nemotronStatus.configured || geminiStatus.connected || ollamaStatus.connected),
+                          generationReady: Boolean(nemotronStatus.connected || nemotronStatus.configured || geminiStatus.connected || ollamaStatus.connected),
+                        },
+                      },
+                    ]
+                ).map((sk: any) => {
+                  const ind = sk.statusIndicators || {
+                    skillInstalled: true,
+                    skillActive: Boolean(sk.enabled),
+                    aiModelConnected: false,
+                    generationReady: false,
+                  }
+                  const toggleSkillInHub = async () => {
+                    if (!token || togglingSkillId) return
+                    setTogglingSkillId(sk.skillId)
+                    try {
+                      const res = await apiFetch(`/api/ai/skills/${encodeURIComponent(sk.skillId)}/toggle`, {
+                        method: 'POST',
+                        headers: {
+                          Authorization: `Bearer ${token}`,
+                          'Content-Type': 'application/json',
+                        },
+                        body: JSON.stringify({ enabled: !sk.enabled }),
+                      })
+                      if (res.ok) {
+                        await fetchAiProvidersStatus()
+                      }
+                    } finally {
+                      setTogglingSkillId(null)
+                    }
+                  }
+
+                  return (
+                    <div
+                      key={sk.skillId}
+                      style={{
+                        padding: '1.15rem',
+                        borderRadius: '12px',
+                        background: 'rgba(15, 23, 42, 0.78)',
+                        border: '1px solid rgba(132, 204, 22, 0.3)',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: '0.75rem',
+                      }}
+                    >
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '0.75rem', flexWrap: 'wrap' }}>
+                        <div>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+                            <strong style={{ color: '#ffffff', fontSize: '0.98rem' }}>{sk.skillName}</strong>
+                            <span style={{ fontSize: '0.7rem', fontFamily: 'monospace', padding: '0.15rem 0.45rem', borderRadius: '6px', background: 'rgba(56, 189, 248, 0.14)', color: '#7dd3fc', border: '1px solid rgba(56, 189, 248, 0.3)' }}>
+                              {sk.skillId}
+                            </span>
+                          </div>
+                          <div style={{ fontSize: '0.76rem', color: '#94a3b8', marginTop: '0.25rem' }}>
+                            Primary Engine: <strong style={{ color: '#bef264' }}>NVIDIA Nemotron 3 Ultra</strong> ({sk.primaryModel}) • Target: <strong style={{ color: '#facc15' }}>{sk.defaultLessonTarget || 100} MCQs / Lesson</strong>
+                          </div>
+                        </div>
+                      </div>
+
+                      <p style={{ margin: 0, fontSize: '0.8rem', color: '#cbd5e1', lineHeight: 1.45 }}>
+                        {sk.description}
+                      </p>
+
+                      {/* 4 Required Skill Status Indicators */}
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.45rem' }}>
+                        {[
+                          { label: 'Skill Installed', ok: ind.skillInstalled },
+                          { label: 'Skill Active', ok: ind.skillActive },
+                          { label: 'AI Model Connected', ok: ind.aiModelConnected },
+                          { label: 'Generation Ready', ok: ind.generationReady },
+                        ].map((st) => (
+                          <span
+                            key={st.label}
+                            style={{
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: '0.3rem',
+                              fontSize: '0.72rem',
+                              fontWeight: 700,
+                              padding: '0.22rem 0.55rem',
+                              borderRadius: '999px',
+                              background: st.ok ? 'rgba(16, 185, 129, 0.16)' : 'rgba(239, 68, 68, 0.16)',
+                              border: `1px solid ${st.ok ? 'rgba(16, 185, 129, 0.4)' : 'rgba(239, 68, 68, 0.4)'}`,
+                              color: st.ok ? '#6ee7b7' : '#fca5a5',
+                            }}
+                          >
+                            {st.ok ? <CheckCircle2 size={11} /> : <AlertCircle size={11} />}
+                            {st.label}
+                          </span>
+                        ))}
+                      </div>
+
+                      {/* Compatible Models + Availability */}
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.35rem', fontSize: '0.71rem', color: '#94a3b8' }}>
+                        <span>Models:</span>
+                        {(sk.supportedProviders || []).map((p: string) => (
+                          <span
+                            key={p}
+                            style={{
+                              padding: '0.12rem 0.45rem',
+                              borderRadius: '6px',
+                              background: p === 'nemotron' ? 'rgba(132, 204, 22, 0.18)' : 'rgba(255, 255, 255, 0.06)',
+                              color: p === 'nemotron' ? '#bef264' : '#cbd5e1',
+                              textTransform: 'uppercase',
+                            }}
+                          >
+                            {p}
+                          </span>
+                        ))}
+                      </div>
+
+                      {sk.lastExecution?.executedAt && (
+                        <div style={{ fontSize: '0.73rem', color: '#94a3b8', background: 'rgba(0,0,0,0.22)', padding: '0.45rem 0.65rem', borderRadius: '6px' }}>
+                          Last Run: <strong style={{ color: '#e2e8f0' }}>{sk.lastExecution.providerUsed}</strong> ({sk.lastExecution.modelUsed}) • {sk.lastExecution.questionsGenerated} MCQs • Fallback: {sk.lastExecution.fallbackUsed ? `Yes (${sk.lastExecution.fallbackReason || 'recorded'})` : 'No'} • Total Generated: {sk.totalQuestionsGenerated}
+                        </div>
+                      )}
+
+                      <div style={{ display: 'flex', gap: '0.6rem', flexWrap: 'wrap', marginTop: '0.2rem' }}>
+                        <button
+                          type="button"
+                          onClick={toggleSkillInHub}
+                          disabled={togglingSkillId === sk.skillId}
+                          className="admin-btn admin-btn-secondary"
+                          style={{ fontSize: '0.78rem', padding: '0.4rem 0.8rem' }}
+                        >
+                          {sk.enabled ? 'Disable Skill' : 'Activate Skill'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => navigate('/admin/elite-mcq-skill')}
+                          className="admin-btn"
+                          style={{
+                            fontSize: '0.78rem',
+                            padding: '0.4rem 0.85rem',
+                            background: 'linear-gradient(135deg, #38bdf8 0%, #0284c7 100%)',
+                            color: '#000000',
+                            fontWeight: 700,
+                            border: 'none',
+                          }}
+                        >
+                          Open Engine (/admin/elite-mcq-skill)
+                        </button>
+                      </div>
+                    </div>
+                  )
+                })}
               </div>
             </div>
 
             {/* 2. Independent Configuration Sub-Tabs */}
-            <div className="admin-table-card glass" style={{ padding: '1.75rem' }}>
+            <div ref={aiHubConfigRef} className="admin-table-card glass" style={{ padding: '1.75rem' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '1rem', borderBottom: '1px solid rgba(255, 255, 255, 0.08)', paddingBottom: '1rem', marginBottom: '1.5rem' }}>
                 <div>
                   <h3 style={{ margin: 0, fontSize: '1.15rem', fontWeight: 600, color: '#ffffff', display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
@@ -7842,8 +9112,8 @@ const Admin = () => {
                   </p>
                 </div>
 
-                {/* Sub-tab Switcher: Claude vs Gemini */}
-                <div style={{ display: 'inline-flex', padding: '3px', background: 'rgba(255, 255, 255, 0.06)', borderRadius: '10px', border: '1px solid rgba(255, 255, 255, 0.1)' }}>
+                {/* Sub-tab Switcher: Claude vs Gemini vs Ollama vs NVIDIA Nemotron */}
+                <div style={{ display: 'inline-flex', padding: '3px', background: 'rgba(255, 255, 255, 0.06)', borderRadius: '10px', border: '1px solid rgba(255, 255, 255, 0.1)', flexWrap: 'wrap', gap: '0.25rem' }}>
                   <button
                     type="button"
                     onClick={() => setSelectedAiConfigTab('claude')}
@@ -7877,6 +9147,40 @@ const Admin = () => {
                     }}
                   >
                     🔵 Gemini Configuration
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedAiConfigTab('ollama')}
+                    style={{
+                      padding: '0.45rem 1rem',
+                      borderRadius: '8px',
+                      border: 'none',
+                      fontSize: '0.82rem',
+                      fontWeight: 600,
+                      cursor: 'pointer',
+                      background: selectedAiConfigTab === 'ollama' ? 'rgba(16, 185, 129, 0.25)' : 'transparent',
+                      color: selectedAiConfigTab === 'ollama' ? '#6ee7b7' : '#94a3b8',
+                      transition: 'all 0.15s ease',
+                    }}
+                  >
+                    🟢 Ollama Local AI
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedAiConfigTab('nemotron')}
+                    style={{
+                      padding: '0.45rem 1rem',
+                      borderRadius: '8px',
+                      border: 'none',
+                      fontSize: '0.82rem',
+                      fontWeight: 600,
+                      cursor: 'pointer',
+                      background: selectedAiConfigTab === 'nemotron' ? 'rgba(132, 204, 22, 0.25)' : 'transparent',
+                      color: selectedAiConfigTab === 'nemotron' ? '#bef264' : '#94a3b8',
+                      transition: 'all 0.15s ease',
+                    }}
+                  >
+                    🟢 NVIDIA Nemotron 3 Ultra
                   </button>
                 </div>
               </div>
@@ -8052,6 +9356,149 @@ const Admin = () => {
                   </div>
                 </div>
               )}
+
+              {/* Sub-tab 3: Ollama Local AI Configuration */}
+              {selectedAiConfigTab === 'ollama' && (
+                <div>
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: '1.25rem' }}>
+                    <div className="form-field">
+                      <label style={{ fontSize: '0.85rem', fontWeight: 600, color: '#e2e8f0', marginBottom: '0.45rem', display: 'block' }}>
+                        Local Ollama Model *
+                      </label>
+                      <input
+                        type="text"
+                        className="admin-input"
+                        style={{ width: '100%', padding: '0.75rem', fontFamily: 'monospace', fontSize: '0.88rem' }}
+                        value={ollamaInputModel}
+                        onChange={(e) => setOllamaInputModel(e.target.value)}
+                        placeholder="qwen3:8b"
+                      />
+                      <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginTop: '0.35rem', display: 'block' }}>
+                        Default local model: <code>qwen3:8b</code>. {ollamaStatus.installedModels?.length > 0 ? `Detected: ${ollamaStatus.installedModels.map((m) => m.name).join(', ')}` : 'Start local Ollama daemon to auto-detect installed models.'}
+                      </span>
+                    </div>
+
+                    <div className="form-field">
+                      <label style={{ fontSize: '0.85rem', fontWeight: 600, color: '#e2e8f0', marginBottom: '0.45rem', display: 'block' }}>
+                        Localhost Endpoint URL *
+                      </label>
+                      <input
+                        type="text"
+                        className="admin-input"
+                        style={{ width: '100%', padding: '0.75rem', fontFamily: 'monospace', fontSize: '0.88rem' }}
+                        value={ollamaInputEndpoint}
+                        onChange={(e) => setOllamaInputEndpoint(e.target.value)}
+                        placeholder="http://127.0.0.1:11434"
+                      />
+                      <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginTop: '0.35rem', display: 'block' }}>
+                        Restricted strictly to localhost loopback (<code>127.0.0.1:11434</code>). Never exposed publicly or in Vercel.
+                      </span>
+                    </div>
+                  </div>
+
+                  <div style={{ marginTop: '1.25rem', display: 'flex', gap: '0.75rem', justifyContent: 'flex-end', flexWrap: 'wrap' }}>
+                    <button
+                      type="button"
+                      onClick={saveOllamaConfig}
+                      disabled={isSavingOllamaConfig}
+                      className="admin-btn admin-btn-primary"
+                      style={{ background: 'linear-gradient(135deg, #34d399 0%, #059669 100%)', color: '#000000', fontWeight: 700 }}
+                    >
+                      {isSavingOllamaConfig ? <RefreshCw size={14} className="spinning" /> : <Check size={14} />}
+                      <span>Save Ollama Configuration</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* Sub-tab 4: NVIDIA Nemotron 3 Ultra Configuration */}
+              {selectedAiConfigTab === 'nemotron' && (
+                <div>
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: '1.25rem' }}>
+                    <div className="form-field">
+                      <label style={{ fontSize: '0.85rem', fontWeight: 600, color: '#e2e8f0', marginBottom: '0.45rem', display: 'block' }}>
+                        NVIDIA Nemotron Model *
+                      </label>
+                      <input
+                        type="text"
+                        className="admin-input"
+                        style={{ width: '100%', padding: '0.75rem', fontFamily: 'monospace', fontSize: '0.88rem' }}
+                        value={nemotronInputModel}
+                        onChange={(e) => setNemotronInputModel(e.target.value)}
+                        placeholder="nvidia/nemotron-3-ultra-550b-a55b"
+                      />
+                      <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginTop: '0.35rem', display: 'block' }}>
+                        Default model: <code>nvidia/nemotron-3-ultra-550b-a55b</code>.
+                      </span>
+                    </div>
+
+                    <div className="form-field">
+                      <label style={{ fontSize: '0.85rem', fontWeight: 600, color: '#e2e8f0', marginBottom: '0.45rem', display: 'block' }}>
+                        Base URL *
+                      </label>
+                      <input
+                        type="text"
+                        className="admin-input"
+                        style={{ width: '100%', padding: '0.75rem', fontFamily: 'monospace', fontSize: '0.88rem' }}
+                        value={nemotronInputBaseUrl}
+                        onChange={(e) => setNemotronInputBaseUrl(e.target.value)}
+                        placeholder="https://integrate.api.nvidia.com/v1"
+                      />
+                      <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginTop: '0.35rem', display: 'block' }}>
+                        Calls <code>POST /chat/completions</code> on NVIDIA Integrate NIM API.
+                      </span>
+                    </div>
+
+                    <div className="form-field">
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.45rem' }}>
+                        <label style={{ fontSize: '0.85rem', fontWeight: 600, color: '#e2e8f0', margin: 0 }}>
+                          NVIDIA API Key *
+                        </label>
+                        {nemotronStatus.maskedKey && (
+                          <span style={{ fontSize: '0.75rem', padding: '0.15rem 0.5rem', borderRadius: '6px', background: 'rgba(132, 204, 22, 0.1)', border: '1px solid rgba(132, 204, 22, 0.3)', color: '#a3e635', fontFamily: 'monospace' }}>
+                            Configured: {nemotronStatus.maskedKey}
+                          </span>
+                        )}
+                      </div>
+                      <div style={{ position: 'relative' }}>
+                        <input
+                          type={showNemotronKey ? 'text' : 'password'}
+                          className="admin-input"
+                          style={{ width: '100%', padding: '0.75rem 2.75rem 0.75rem 0.85rem', fontFamily: 'monospace', fontSize: '0.88rem' }}
+                          value={nemotronInputKey}
+                          onChange={(e) => setNemotronInputKey(e.target.value)}
+                          placeholder={nemotronStatus.maskedKey ? `Retain: ${nemotronStatus.maskedKey}` : 'nvapi-...'}
+                          autoComplete="off"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowNemotronKey(!showNemotronKey)}
+                          title={showNemotronKey ? 'Hide Secret Key' : 'Show Secret Key'}
+                          style={{ position: 'absolute', right: '10px', top: '50%', transform: 'translateY(-50%)', background: 'transparent', border: 'none', color: 'var(--text-secondary)', cursor: 'pointer', padding: '4px' }}
+                        >
+                          {showNemotronKey ? <EyeOff size={16} /> : <Eye size={16} />}
+                        </button>
+                      </div>
+                      <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginTop: '0.35rem', display: 'block' }}>
+                        Stored securely in backend <code>NVIDIA_API_KEY</code> and encrypted DB config; never returned to clients.
+                      </span>
+                    </div>
+                  </div>
+
+                  <div style={{ marginTop: '1.25rem', display: 'flex', gap: '0.75rem', justifyContent: 'flex-end', flexWrap: 'wrap' }}>
+                    <button
+                      type="button"
+                      onClick={saveNemotronConfig}
+                      disabled={isSavingNemotronConfig}
+                      className="admin-btn admin-btn-primary"
+                      style={{ background: 'linear-gradient(135deg, #a3e635 0%, #65a30d 100%)', color: '#000000', fontWeight: 700 }}
+                    >
+                      {isSavingNemotronConfig ? <RefreshCw size={14} className="spinning" /> : <Check size={14} />}
+                      <span>Save Nemotron Configuration</span>
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
 
             {/* 3. Independent System Prompt Management Section */}
@@ -8078,7 +9525,7 @@ const Admin = () => {
               <div style={{ display: 'flex', gap: '1rem', flexWrap: 'wrap', marginBottom: '1.25rem', alignItems: 'center' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
                   <label style={{ fontSize: '0.82rem', fontWeight: 600, color: '#e2e8f0' }}>Target Provider:</label>
-                  <div style={{ display: 'inline-flex', padding: '2px', background: 'rgba(255, 255, 255, 0.06)', borderRadius: '8px', border: '1px solid rgba(255, 255, 255, 0.1)' }}>
+                  <div style={{ display: 'inline-flex', padding: '2px', background: 'rgba(255, 255, 255, 0.06)', borderRadius: '8px', border: '1px solid rgba(255, 255, 255, 0.1)', flexWrap: 'wrap', gap: '0.2rem' }}>
                     <button
                       type="button"
                       onClick={() => {
@@ -8116,6 +9563,44 @@ const Admin = () => {
                       }}
                     >
                       Gemini AI
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPromptProvider('ollama')
+                        fetchPromptsForProvider('ollama', selectedPromptType)
+                      }}
+                      style={{
+                        padding: '0.35rem 0.75rem',
+                        borderRadius: '6px',
+                        border: 'none',
+                        fontSize: '0.78rem',
+                        fontWeight: 600,
+                        cursor: 'pointer',
+                        background: promptProvider === 'ollama' ? 'rgba(16, 185, 129, 0.3)' : 'transparent',
+                        color: promptProvider === 'ollama' ? '#6ee7b7' : '#94a3b8',
+                      }}
+                    >
+                      Ollama Local
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPromptProvider('nemotron')
+                        fetchPromptsForProvider('nemotron', selectedPromptType)
+                      }}
+                      style={{
+                        padding: '0.35rem 0.75rem',
+                        borderRadius: '6px',
+                        border: 'none',
+                        fontSize: '0.78rem',
+                        fontWeight: 600,
+                        cursor: 'pointer',
+                        background: promptProvider === 'nemotron' ? 'rgba(132, 204, 22, 0.3)' : 'transparent',
+                        color: promptProvider === 'nemotron' ? '#bef264' : '#94a3b8',
+                      }}
+                    >
+                      NVIDIA Nemotron
                     </button>
                   </div>
                 </div>
@@ -8250,7 +9735,7 @@ const Admin = () => {
             </div>
 
             {/* 4. Independent Generation History & Audit Logs Section */}
-            <div className="admin-table-card glass" style={{ padding: '1.75rem' }}>
+            <div ref={aiHubLogsRef} className="admin-table-card glass" style={{ padding: '1.75rem' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '1rem', borderBottom: '1px solid rgba(255, 255, 255, 0.08)', paddingBottom: '1rem', marginBottom: '1.25rem' }}>
                 <div>
                   <h3 style={{ margin: 0, fontSize: '1.15rem', fontWeight: 600, color: '#ffffff', display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
@@ -8262,8 +9747,8 @@ const Admin = () => {
                   </p>
                 </div>
 
-                <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem' }}>
-                  <div style={{ display: 'inline-flex', padding: '2px', background: 'rgba(255, 255, 255, 0.06)', borderRadius: '8px', border: '1px solid rgba(255, 255, 255, 0.1)' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem', flexWrap: 'wrap' }}>
+                  <div style={{ display: 'inline-flex', padding: '2px', background: 'rgba(255, 255, 255, 0.06)', borderRadius: '8px', border: '1px solid rgba(255, 255, 255, 0.1)', flexWrap: 'wrap', gap: '0.2rem' }}>
                     <button
                       type="button"
                       onClick={() => {
@@ -8320,6 +9805,44 @@ const Admin = () => {
                       }}
                     >
                       Gemini AI
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setHistoryProviderFilter('ollama')
+                        fetchAiHistory('ollama')
+                      }}
+                      style={{
+                        padding: '0.3rem 0.65rem',
+                        borderRadius: '6px',
+                        border: 'none',
+                        fontSize: '0.75rem',
+                        fontWeight: 600,
+                        cursor: 'pointer',
+                        background: historyProviderFilter === 'ollama' ? 'rgba(16, 185, 129, 0.3)' : 'transparent',
+                        color: historyProviderFilter === 'ollama' ? '#6ee7b7' : '#94a3b8',
+                      }}
+                    >
+                      Ollama Local
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setHistoryProviderFilter('nemotron')
+                        fetchAiHistory('nemotron')
+                      }}
+                      style={{
+                        padding: '0.3rem 0.65rem',
+                        borderRadius: '6px',
+                        border: 'none',
+                        fontSize: '0.75rem',
+                        fontWeight: 600,
+                        cursor: 'pointer',
+                        background: historyProviderFilter === 'nemotron' ? 'rgba(132, 204, 22, 0.3)' : 'transparent',
+                        color: historyProviderFilter === 'nemotron' ? '#bef264' : '#94a3b8',
+                      }}
+                    >
+                      NVIDIA Nemotron
                     </button>
                   </div>
 
@@ -8380,9 +9903,31 @@ const Admin = () => {
                                 fontSize: '0.72rem',
                                 fontWeight: 700,
                                 textTransform: 'uppercase',
-                                background: log.provider === 'claude' ? 'rgba(192, 132, 252, 0.2)' : 'rgba(56, 189, 248, 0.2)',
-                                color: log.provider === 'claude' ? '#c084fc' : '#38bdf8',
-                                border: `1px solid ${log.provider === 'claude' ? 'rgba(192, 132, 252, 0.4)' : 'rgba(56, 189, 248, 0.4)'}`,
+                                background:
+                                  log.provider === 'claude'
+                                    ? 'rgba(192, 132, 252, 0.2)'
+                                    : log.provider === 'ollama'
+                                    ? 'rgba(16, 185, 129, 0.2)'
+                                    : log.provider === 'nemotron'
+                                    ? 'rgba(132, 204, 22, 0.2)'
+                                    : 'rgba(56, 189, 248, 0.2)',
+                                color:
+                                  log.provider === 'claude'
+                                    ? '#c084fc'
+                                    : log.provider === 'ollama'
+                                    ? '#34d399'
+                                    : log.provider === 'nemotron'
+                                    ? '#a3e635'
+                                    : '#38bdf8',
+                                border: `1px solid ${
+                                  log.provider === 'claude'
+                                    ? 'rgba(192, 132, 252, 0.4)'
+                                    : log.provider === 'ollama'
+                                    ? 'rgba(16, 185, 129, 0.4)'
+                                    : log.provider === 'nemotron'
+                                    ? 'rgba(132, 204, 22, 0.4)'
+                                    : 'rgba(56, 189, 248, 0.4)'
+                                }`,
                               }}
                             >
                               {log.provider}
@@ -8885,10 +10430,15 @@ const Admin = () => {
                           }
                         }}
                         onSavedToQuestionBank={(ids, count) => {
-                          fetchQuestions()
+                          if (statusFilter === 'published') {
+                            setStatusFilter('staging')
+                            setPage(1)
+                          } else {
+                            fetchQuestions()
+                          }
                           fetchAllMetrics()
                           if (count > 0) {
-                            showToast('success', `Committed ${count} MCQ(s) to Staging (IDs: ${ids.slice(0, 3).map((id) => `#${id}`).join(', ')}${ids.length > 3 ? '…' : ''})`)
+                            showToast('success', `Saved ${count} MCQ(s) to Question Bank Staging (IDs: ${ids.slice(0, 3).map((id) => `#${id}`).join(', ')}${ids.length > 3 ? '…' : ''})`)
                           }
                         }}
                         onViewInQuestionBank={() => {
@@ -10602,73 +12152,138 @@ const Admin = () => {
         }}
       />
 
-      {/* 1. Add / Edit Study Note Modal */}
+      {/* 1. Add / Edit Study Note Modal (Reuses Question Bank Add Question Interface & Syllabus Cascade) */}
       <AnimatePresence>
         {isNotesEditModalOpen && editingNote && (
           <div className="admin-modal-backdrop">
             <motion.div
-              className="admin-modal"
-              style={{ maxWidth: '850px' }}
-              initial={{ opacity: 0, scale: 0.95 }}
+              className={`admin-modal${isNotesModalExpanded ? ' admin-modal-expanded' : ''}`}
+              initial={{ opacity: 0, scale: 0.96 }}
               animate={{ opacity: 1, scale: 1 }}
-              exit={{ opacity: 0, scale: 0.95 }}
+              exit={{ opacity: 0, scale: 0.96 }}
             >
-              <div className="admin-modal-header">
-                <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+              <div className="admin-modal-header" style={{ flexWrap: 'wrap', gap: '0.75rem' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem' }}>
                   <FileText size={20} style={{ color: 'var(--gold-primary)' }} />
-                  <h3 className="admin-modal-title">
-                    {editingNote.id ? `Edit Study Note #${editingNote.id}` : 'Add New Study Note'}
-                  </h3>
+                  <h2 className="admin-modal-title">
+                    {editingNote.id ? `Edit Study Note #${editingNote.id}` : 'Add Study Notes'}
+                  </h2>
                 </div>
-                <button
-                  className="admin-modal-close"
-                  onClick={() => {
-                    setIsNotesEditModalOpen(false)
-                    setEditingNote(null)
-                  }}
-                >
-                  <X size={18} />
-                </button>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                  <button
+                    type="button"
+                    className="admin-btn admin-btn-secondary"
+                    style={{ padding: '0.32rem 0.65rem', fontSize: '0.75rem' }}
+                    onClick={() => setIsNotesModalExpanded((v) => !v)}
+                    title={isNotesModalExpanded ? 'Collapse modal width' : 'Expand to full workspace'}
+                  >
+                    {isNotesModalExpanded ? 'Collapse' : 'Expand Workspace'}
+                  </button>
+                  <button
+                    type="button"
+                    className="admin-modal-close"
+                    onClick={() => {
+                      setIsNotesEditModalOpen(false)
+                      setEditingNote(null)
+                      setNotesPdfFile(null)
+                      setNotesRemoveExistingPdf(false)
+                      setShowNotesPdfPreview(false)
+                    }}
+                  >
+                    <X size={18} />
+                  </button>
+                </div>
               </div>
 
-              <div className="admin-modal-body" style={{ maxHeight: '75vh', overflowY: 'auto' }}>
-                {/* Dynamic 5-Tier Syllabus Selector for Study Note */}
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault()
+                  handleSaveNote()
+                }}
+                className="admin-modal-workspace"
+              >
+                <div className="admin-modal-body">
+                {/* Same 6-Tier Syllabus Cascade Layout as Question Bank → Add Question */}
                 {(() => {
-                  const currentCat = (editingNote.category as any) || 'group2'
+                  const currentCat = (editingNote.category as any) || 'group1'
                   const currentClassId = editingNote.classId || 6
                   const subjects = getSubjectsForGroup(currentCat)
                   const currentSubj = subjects.find((s: any) => s.name === editingNote.subject || s.id === editingNote.subject) || subjects[0]
                   const currentSubjId = currentSubj?.id || 'general-studies'
-                  const units = getUnitsForSubjectStandard(currentCat, currentSubjId, currentClassId)
-                  const currentUnitObj = units.find((u: any) => u.id === editingNote.unitId) || units[0]
+                  const canonicalUnits = getUnitsForSubjectStandard(currentCat, currentSubjId, currentClassId)
+                  const mergedUnits = notesModalUnits.length > 0
+                    ? [
+                        ...notesModalUnits.map((u: any) => ({
+                          id: u.unit_number || u.id,
+                          unitNumber: u.unit_code || u.unitNumber || `Unit ${u.unit_number || u.id}`,
+                          title: u.title,
+                        })),
+                        ...canonicalUnits.filter((c: any) => !notesModalUnits.some((u: any) => (u.unit_number || u.id) === c.id)),
+                      ]
+                    : canonicalUnits
+                  const currentUnitObj = mergedUnits.find((u: any) => u.id === editingNote.unitId) || mergedUnits[0]
                   const currentUnitId = currentUnitObj?.id || 1
+
+                  const canonicalLessons = getLessonsForSelection(currentCat, currentSubjId, currentClassId, currentUnitId)
+                  const availableLessons = (notesModalLessons.length > 0
+                    ? notesModalLessons.map((l: any) => ({
+                        id: l.id,
+                        lessonNumber: l.lesson_number || l.lessonNumber,
+                        title: l.title,
+                      }))
+                    : canonicalLessons).slice().sort(compareLessons)
+
+                  const canonicalTopics = getTopicsForSelection(
+                    currentCat,
+                    currentSubjId,
+                    currentClassId,
+                    currentUnitId,
+                    editingNote.lessonTitle || ''
+                  )
+                  const availableTopics = notesModalTopics.length > 0
+                    ? notesModalTopics.map((t: any) => ({
+                        id: t.id,
+                        name: t.topic_name || t.name,
+                      }))
+                    : canonicalTopics
 
                   return (
                     <>
-                      <div className="form-grid-3" style={{ marginBottom: '0.75rem' }}>
-                        <div className="ai-field">
-                          <label>1. TNPSC Group *</label>
+                      {/* Row 1: TNPSC Examination Group & Subject Selection */}
+                      <div className="form-grid-2" style={{ marginBottom: '0.75rem' }}>
+                        <div className="form-field">
+                          <label>1. TNPSC Examination Group *</label>
                           <select
-                            className="ai-select"
+                            className="filter-select"
+                            style={{ width: '100%', padding: '0.65rem' }}
                             value={currentCat}
                             onChange={(e) => {
                               const newCat = e.target.value as any
                               const newSubjects = getSubjectsForGroup(newCat)
                               const newSubj = newSubjects[0]
-                              const newUnits = getUnitsForSubjectStandard(newCat, newSubj?.id || 'general-studies', currentClassId)
+                              const newSubjId = newSubj?.id || 'general-studies'
+                              const newUnits = getUnitsForSubjectStandard(newCat, newSubjId, currentClassId)
                               const newUnit = newUnits[0]
-                              const newLessons = getLessonsForSelection(newCat, newSubj?.id || 'general-studies', currentClassId, newUnit?.id || 1)
+                              const newUnitId = newUnit?.id || 1
+                              const newLessons = getLessonsForSelection(newCat, newSubjId, currentClassId, newUnitId)
                               const newLesson = newLessons[0]
+                              const newTopics = newLesson ? getTopicsForSelection(newCat, newSubjId, currentClassId, newUnitId, newLesson.title) : []
+                              setNotesModalUnits([])
+                              setNotesModalLessons([])
+                              setNotesModalTopics([])
                               setEditingNote({
                                 ...editingNote,
                                 category: newCat,
-                                subject: newSubj?.name || 'General Studies',
-                                unitId: newUnit?.id || 1,
+                                subject: newSubj?.name || newUnit?.subjectName || 'General Studies',
+                                unitId: newUnitId,
                                 lessonId: newLesson?.id || '',
                                 lessonNumber: newLesson?.lessonNumber || '',
                                 lessonTitle: newLesson?.title || '',
+                                topic: newTopics[0]?.name || '',
+                                topicId: newTopics[0]?.id || null,
                               })
                             }}
+                            required
                           >
                             {TNPSC_GROUPS.map((g) => (
                               <option key={g.id} value={g.id}>
@@ -10678,27 +12293,37 @@ const Admin = () => {
                           </select>
                         </div>
 
-                        <div className="ai-field">
-                          <label>2. Subject *</label>
+                        <div className="form-field">
+                          <label>2. Subject Selection *</label>
                           <select
-                            className="ai-select"
-                            value={currentSubj?.name || editingNote.subject}
+                            className="filter-select"
+                            style={{ width: '100%', padding: '0.65rem' }}
+                            value={currentSubj?.name || editingNote.subject || ''}
                             onChange={(e) => {
                               const selectedSubjName = e.target.value
                               const matchedSubj = subjects.find((s: any) => s.name === selectedSubjName) || subjects[0]
-                              const newUnits = getUnitsForSubjectStandard(currentCat, matchedSubj?.id || 'general-studies', currentClassId)
+                              const newSubjId = matchedSubj?.id || 'general-studies'
+                              const newUnits = getUnitsForSubjectStandard(currentCat, newSubjId, currentClassId)
                               const newUnit = newUnits[0]
-                              const newLessons = getLessonsForSelection(currentCat, matchedSubj?.id || 'general-studies', currentClassId, newUnit?.id || 1)
+                              const newUnitId = newUnit?.id || 1
+                              const newLessons = getLessonsForSelection(currentCat, newSubjId, currentClassId, newUnitId)
                               const newLesson = newLessons[0]
+                              const newTopics = newLesson ? getTopicsForSelection(currentCat, newSubjId, currentClassId, newUnitId, newLesson.title) : []
+                              setNotesModalUnits([])
+                              setNotesModalLessons([])
+                              setNotesModalTopics([])
                               setEditingNote({
                                 ...editingNote,
                                 subject: matchedSubj?.name || selectedSubjName,
-                                unitId: newUnit?.id || 1,
+                                unitId: newUnitId,
                                 lessonId: newLesson?.id || '',
                                 lessonNumber: newLesson?.lessonNumber || '',
                                 lessonTitle: newLesson?.title || '',
+                                topic: newTopics[0]?.name || '',
+                                topicId: newTopics[0]?.id || null,
                               })
                             }}
+                            required
                           >
                             {subjects.map((s: any) => (
                               <option key={s.id} value={s.name}>
@@ -10707,184 +12332,199 @@ const Admin = () => {
                             ))}
                           </select>
                         </div>
+                      </div>
 
-                        <div className="ai-field">
-                          <label>3. Standard / Class *</label>
+                      {/* Row 2: Standard & Unit */}
+                      <div className="form-grid-2" style={{ marginBottom: '0.75rem' }}>
+                        <div className="form-field">
+                          <label>3. Standard (6th to 12th) *</label>
                           <select
-                            className="ai-select"
+                            className="filter-select"
+                            style={{ width: '100%', padding: '0.65rem' }}
                             value={currentClassId}
                             onChange={(e) => {
-                              const newClassId = Number(e.target.value) || 6
+                              const newClassId = parseInt(e.target.value, 10) || 6
                               const newUnits = getUnitsForSubjectStandard(currentCat, currentSubjId, newClassId)
                               const newUnit = newUnits[0]
-                              const newLessons = getLessonsForSelection(currentCat, currentSubjId, newClassId, newUnit?.id || 1)
+                              const newUnitId = newUnit?.id || 1
+                              const newLessons = getLessonsForSelection(currentCat, currentSubjId, newClassId, newUnitId)
                               const newLesson = newLessons[0]
+                              const newTopics = newLesson ? getTopicsForSelection(currentCat, currentSubjId, newClassId, newUnitId, newLesson.title) : []
+                              setNotesModalUnits([])
+                              setNotesModalLessons([])
+                              setNotesModalTopics([])
                               setEditingNote({
                                 ...editingNote,
                                 classId: newClassId,
-                                unitId: newUnit?.id || 1,
+                                unitId: newUnitId,
                                 lessonId: newLesson?.id || '',
                                 lessonNumber: newLesson?.lessonNumber || '',
                                 lessonTitle: newLesson?.title || '',
+                                topic: newTopics[0]?.name || '',
+                                topicId: newTopics[0]?.id || null,
+                                sourceReference: `Samacheer Kalvi Class ${newClassId}`,
                               })
                             }}
+                            required
                           >
-                            {[6, 7, 8, 9, 10, 11, 12].map((std) => (
-                              <option key={std} value={std}>{std}th Standard</option>
+                            {STANDARDS.map((s) => (
+                              <option key={s.id} value={s.id}>
+                                {s.label}
+                              </option>
                             ))}
                           </select>
                         </div>
-                      </div>
 
-                      <div className="form-grid-3" style={{ marginBottom: '0.75rem' }}>
-                        <div className="ai-field">
+                        <div className="form-field">
                           <label>4. Unit *</label>
                           <select
-                            className="ai-select"
+                            className="filter-select"
+                            style={{ width: '100%', padding: '0.65rem' }}
                             value={currentUnitId}
                             onChange={(e) => {
-                              const newUnitId = Number(e.target.value) || 1
-                              setNotesModalLessons([])
-                              setNotesModalTopics([])
+                              const newUnitId = parseInt(e.target.value, 10) || 1
                               const newLessons = getLessonsForSelection(currentCat, currentSubjId, currentClassId, newUnitId)
                               const newLesson = newLessons[0]
+                              const newTopics = newLesson ? getTopicsForSelection(currentCat, currentSubjId, currentClassId, newUnitId, newLesson.title) : []
+                              setNotesModalLessons([])
+                              setNotesModalTopics([])
                               setEditingNote({
                                 ...editingNote,
                                 unitId: newUnitId,
                                 lessonId: newLesson?.id || '',
                                 lessonNumber: newLesson?.lessonNumber || '',
                                 lessonTitle: newLesson?.title || '',
-                                topic: '',
-                                topicId: null,
+                                topic: newTopics[0]?.name || '',
+                                topicId: newTopics[0]?.id || null,
                               })
                             }}
+                            required
                           >
-                            {(() => {
-                              const canonicalUnits = getUnitsForSubjectStandard(currentCat, currentSubjId, currentClassId)
-                              const mergedUnits = notesModalUnits.length > 0
-                                ? [
-                                    ...notesModalUnits.map((u: any) => ({
-                                      id: u.unit_number || u.id,
-                                      unitNumber: u.unit_code || u.unitNumber || `Unit ${u.unit_number || u.id}`,
-                                      title: u.title,
-                                    })),
-                                    ...canonicalUnits.filter((c: any) => !notesModalUnits.some((u: any) => (u.unit_number || u.id) === c.id)),
-                                  ]
-                                : canonicalUnits
-                              return mergedUnits.map((u: any) => (
-                                <option key={u.id} value={u.id}>
-                                  {u.unitNumber ? `Unit ${u.unitNumber}: ` : ''}{u.title}
-                                </option>
-                              ))
-                            })()}
-                          </select>
-                        </div>
-
-                        <div className="ai-field">
-                          <label>5. Lesson Selection (Exact Lesson) *</label>
-                          {(() => {
-                            const canonicalLessons = getLessonsForSelection(currentCat, currentSubjId, currentClassId, currentUnitId)
-                            const activeLessons = (notesModalLessons.length > 0
-                              ? notesModalLessons.map((l: any) => ({
-                                  id: l.id,
-                                  lessonNumber: l.lesson_number || l.lessonNumber,
-                                  title: l.title,
-                                }))
-                              : canonicalLessons).slice().sort(compareLessons)
-                            return (
-                              <select
-                                className="ai-select"
-                                value={editingNote.lessonId || editingNote.lessonTitle || ''}
-                                onChange={(e) => {
-                                  const chosen = e.target.value
-                                  const matched = activeLessons.find((l: any) => l.id === chosen) || activeLessons.find((l: any) => l.title === chosen)
-                                  setNotesModalTopics([])
-                                  setEditingNote({
-                                    ...editingNote,
-                                    lessonId: matched?.id || (chosen.startsWith('gt-') || chosen.startsWith('gs-') ? chosen : ''),
-                                    lessonNumber: matched?.lessonNumber || '',
-                                    lessonTitle: matched?.title || chosen,
-                                    topic: '',
-                                    topicId: null,
-                                  })
-                                }}
-                              >
-                                <option value="" disabled>-- Select Lesson ({activeLessons.length} available) --</option>
-                                {activeLessons.map((l: any) => (
-                                  <option key={l.id} value={l.id}>
-                                    {l.lessonNumber ? `Lesson ${l.lessonNumber} – ` : ''}{l.title}
-                                  </option>
-                                ))}
-                                {editingNote.lessonTitle && !activeLessons.some((l: any) => l.id === editingNote.lessonId || l.title === editingNote.lessonTitle) && (
-                                  <option value={editingNote.lessonTitle}>
-                                    {editingNote.lessonNumber ? `Lesson ${editingNote.lessonNumber} – ` : ''}{editingNote.lessonTitle}
-                                  </option>
-                                )}
-                              </select>
-                            )
-                          })()}
-                        </div>
-
-                        <div className="ai-field">
-                          <label>Language *</label>
-                          <select
-                            className="ai-select"
-                            value={editingNote.language || 'tamil'}
-                            onChange={(e) => setEditingNote({ ...editingNote, language: e.target.value })}
-                          >
-                            <option value="tamil">Tamil (தமிழ்)</option>
-                            <option value="english">English</option>
-                          </select>
-                        </div>
-                      </div>
-
-                      {/* 6. Specific Syllabus Topic (when available) */}
-                      {notesModalTopics && notesModalTopics.length > 0 && (
-                        <div className="ai-field" style={{ marginBottom: '0.75rem' }}>
-                          <label>6. Specific Topic Selection</label>
-                          <select
-                            className="ai-select"
-                            value={editingNote.topic || ''}
-                            onChange={(e) => {
-                              const val = e.target.value
-                              const matchedTopic = notesModalTopics.find((t: any) => t.topic_name === val)
-                              setEditingNote({
-                                ...editingNote,
-                                topic: val,
-                                topicId: matchedTopic?.id || null,
-                                title: editingNote.title || val,
-                              })
-                            }}
-                          >
-                            <option value="">Entire Lesson / All Topics</option>
-                            {notesModalTopics.map((t: any) => (
-                              <option key={t.id} value={t.topic_name}>
-                                {t.topic_name}
+                            {mergedUnits.map((u: any) => (
+                              <option key={u.id} value={u.id}>
+                                {u.unitNumber ? `${u.unitNumber}: ` : ''}{u.title}
                               </option>
                             ))}
                           </select>
                         </div>
-                      )}
+                      </div>
+
+                      {/* Row 3: Lesson Title & Specific Syllabus Topic */}
+                      <div className="form-grid-2" style={{ marginBottom: '0.75rem' }}>
+                        <div className="form-field">
+                          <label>5. Lesson Title (Filtered by Std & Unit) *</label>
+                          <select
+                            className="filter-select"
+                            style={{ width: '100%', padding: '0.65rem' }}
+                            value={editingNote.lessonTitle || ''}
+                            onChange={(e) => {
+                              const val = e.target.value
+                              const matchedLesson = availableLessons.find((l: any) => l.title === val)
+                              const topics = getTopicsForSelection(currentCat, currentSubjId, currentClassId, currentUnitId, val)
+                              setNotesModalTopics([])
+                              setEditingNote({
+                                ...editingNote,
+                                lessonTitle: val,
+                                lessonId: matchedLesson?.id || '',
+                                lessonNumber: matchedLesson?.lessonNumber || '',
+                                topic: topics[0]?.name || '',
+                                topicId: topics[0]?.id || null,
+                              })
+                            }}
+                            required
+                          >
+                            <option value="" disabled>-- Select Lesson ({availableLessons.length} available) --</option>
+                            {availableLessons.map((l: any) => (
+                              <option key={l.id} value={l.title}>
+                                {l.lessonNumber ? `${l.lessonNumber} ` : ''}{l.title}
+                              </option>
+                            ))}
+                            {editingNote.lessonTitle &&
+                              !availableLessons.some((l: any) => l.title === editingNote.lessonTitle) && (
+                                <option value={editingNote.lessonTitle}>
+                                  {editingNote.lessonTitle}
+                                </option>
+                              )}
+                          </select>
+                        </div>
+
+                        <div className="form-field">
+                          <label>6. Specific Syllabus Topic *</label>
+                          {availableTopics.length > 0 ? (
+                            <select
+                              className="filter-select"
+                              style={{ width: '100%', padding: '0.65rem' }}
+                              value={editingNote.topic || ''}
+                              onChange={(e) => {
+                                const val = e.target.value
+                                const matchedTopic = availableTopics.find((t: any) => t.name === val)
+                                setEditingNote({
+                                  ...editingNote,
+                                  topic: val,
+                                  topicId: matchedTopic?.id || null,
+                                })
+                              }}
+                              required
+                            >
+                              <option value="" disabled>-- Select Topic ({availableTopics.length} available) --</option>
+                              {availableTopics.map((t: any) => (
+                                <option key={t.id} value={t.name}>
+                                  {t.name}
+                                </option>
+                              ))}
+                              {editingNote.topic &&
+                                !availableTopics.some((t: any) => t.name === editingNote.topic) && (
+                                  <option value={editingNote.topic}>{editingNote.topic}</option>
+                                )}
+                            </select>
+                          ) : (
+                            <input
+                              type="text"
+                              className="admin-auth-input"
+                              value={editingNote.topic || ''}
+                              onChange={(e) => setEditingNote({ ...editingNote, topic: e.target.value })}
+                              placeholder="Select or type exact topic"
+                            />
+                          )}
+                        </div>
+                      </div>
                     </>
                   )
                 })()}
 
                 <div className="form-grid-2" style={{ marginBottom: '0.75rem' }}>
-                  <div className="ai-field">
-                    <label>Note Title *</label>
+                  <div className="form-field">
+                    <label>Study Notes Title *</label>
                     <input
                       type="text"
                       className="admin-auth-input"
                       value={editingNote.title || ''}
                       onChange={(e) => setEditingNote({ ...editingNote, title: e.target.value })}
-                      placeholder="Chapter / Topic Title"
+                      placeholder="e.g. Measurements & SI Units – Quick Revision Notes"
+                      required
                     />
                   </div>
 
-                  <div className="ai-field">
+                  <div className="form-field">
+                    <label>Language *</label>
+                    <select
+                      className="filter-select"
+                      style={{ width: '100%', padding: '0.65rem' }}
+                      value={editingNote.language || 'tamil'}
+                      onChange={(e) => setEditingNote({ ...editingNote, language: e.target.value })}
+                    >
+                      <option value="tamil">Tamil (தமிழ்)</option>
+                      <option value="english">English</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div className="form-grid-2" style={{ marginBottom: '0.75rem' }}>
+                  <div className="form-field">
                     <label>Publication Status</label>
                     <select
-                      className="ai-select"
+                      className="filter-select"
+                      style={{ width: '100%', padding: '0.65rem' }}
                       value={editingNote.status || 'staging'}
                       onChange={(e) => setEditingNote({ ...editingNote, status: e.target.value })}
                     >
@@ -10892,17 +12532,132 @@ const Admin = () => {
                       <option value="published">Published (Live on Website)</option>
                     </select>
                   </div>
+
+                  <div className="form-field">
+                    <label>Textbook Source Reference</label>
+                    <input
+                      type="text"
+                      className="admin-auth-input"
+                      value={editingNote.sourceReference || ''}
+                      onChange={(e) => setEditingNote({ ...editingNote, sourceReference: e.target.value })}
+                      placeholder="e.g. Samacheer Kalvi 6th Standard, Pages 9–26"
+                    />
+                  </div>
                 </div>
 
-                <div className="ai-field" style={{ marginBottom: '0.75rem' }}>
-                  <label>Textbook Source Reference</label>
-                  <input
-                    type="text"
-                    className="admin-auth-input"
-                    value={editingNote.sourceReference || ''}
-                    onChange={(e) => setEditingNote({ ...editingNote, sourceReference: e.target.value })}
-                    placeholder="e.g. Samacheer Kalvi 6th Standard Tamil, Pages 9–26"
+                {/* Study Notes Description */}
+                <div className="form-field" style={{ marginBottom: '0.75rem' }}>
+                  <label>Study Notes Description</label>
+                  <textarea
+                    className="ai-textarea"
+                    rows={2}
+                    value={editingNote.description || ''}
+                    onChange={(e) => setEditingNote({ ...editingNote, description: e.target.value })}
+                    placeholder="Brief summary of what these study notes cover (key concepts, formulas, dates)..."
                   />
+                </div>
+
+                {/* PDF Upload & Inline File Preview */}
+                <div
+                  className="form-field"
+                  style={{
+                    marginBottom: '0.85rem',
+                    padding: '0.85rem',
+                    borderRadius: '10px',
+                    background: 'rgba(15, 23, 42, 0.55)',
+                    border: '1px solid rgba(148, 163, 184, 0.2)',
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem', marginBottom: '0.5rem' }}>
+                    <label style={{ margin: 0, display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
+                      <UploadCloud size={15} style={{ color: 'var(--gold-primary)' }} />
+                      <span>Study Notes PDF Upload (Optional if text notes entered)</span>
+                    </label>
+                    {(notesPdfFile || (editingNote.hasPdf && !notesRemoveExistingPdf)) && (
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
+                        <button
+                          type="button"
+                          className="admin-btn admin-btn-secondary"
+                          style={{ padding: '0.25rem 0.6rem', fontSize: '0.75rem' }}
+                          onClick={() => setShowNotesPdfPreview((v) => !v)}
+                        >
+                          <Eye size={13} />
+                          <span>{showNotesPdfPreview ? 'Hide PDF Preview' : 'Preview PDF'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="admin-btn admin-btn-secondary"
+                          style={{ padding: '0.25rem 0.6rem', fontSize: '0.75rem', color: '#f87171' }}
+                          onClick={() => {
+                            setNotesPdfFile(null)
+                            if (editingNote.hasPdf) setNotesRemoveExistingPdf(true)
+                            setShowNotesPdfPreview(false)
+                          }}
+                        >
+                          <Trash2 size={13} />
+                          <span>Remove PDF</span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  <input
+                    type="file"
+                    accept=".pdf,application/pdf"
+                    className="admin-auth-input"
+                    style={{ padding: '0.45rem', cursor: 'pointer' }}
+                    onChange={(e) => {
+                      const file = e.target.files?.[0] || null
+                      if (!file) return
+                      if (file.type !== 'application/pdf' && !file.name.toLowerCase().endsWith('.pdf')) {
+                        showToast('error', 'Only PDF files (.pdf) are supported')
+                        return
+                      }
+                      if (file.size > 50 * 1024 * 1024) {
+                        showToast('error', 'PDF file must be 50 MB or smaller')
+                        return
+                      }
+                      setNotesPdfFile(file)
+                      setNotesRemoveExistingPdf(false)
+                      setShowNotesPdfPreview(true)
+                      if (!editingNote.title) {
+                        setEditingNote({ ...editingNote, title: file.name.replace(/\.pdf$/i, '') })
+                      }
+                    }}
+                  />
+
+                  {(notesPdfFile || (editingNote.hasPdf && !notesRemoveExistingPdf)) && (
+                    <div style={{ marginTop: '0.45rem', fontSize: '0.78rem', color: '#cbd5e1', display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                      <FileCheck size={14} style={{ color: '#4ade80' }} />
+                      <span>
+                        {notesPdfFile
+                          ? `Selected: ${notesPdfFile.name} (${(notesPdfFile.size / (1024 * 1024)).toFixed(2)} MB)`
+                          : `Attached PDF: ${editingNote.pdfFilename || 'study-note.pdf'}${editingNote.pdfSizeBytes ? ` (${(editingNote.pdfSizeBytes / (1024 * 1024)).toFixed(2)} MB)` : ''}`}
+                      </span>
+                    </div>
+                  )}
+
+                  {isSavingNote && notesPdfFile && (
+                    <div style={{ marginTop: '0.55rem' }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.74rem', color: '#fbbf24', marginBottom: '0.2rem' }}>
+                        <span>Uploading PDF...</span>
+                        <span>{notesUploadProgress}%</span>
+                      </div>
+                      <div style={{ width: '100%', height: '6px', background: 'rgba(255,255,255,0.1)', borderRadius: '999px', overflow: 'hidden' }}>
+                        <div style={{ width: `${notesUploadProgress}%`, height: '100%', background: 'var(--gold-primary)', transition: 'width 150ms ease' }} />
+                      </div>
+                    </div>
+                  )}
+
+                  {showNotesPdfPreview && notesPdfPreviewUrl && (
+                    <div style={{ marginTop: '0.65rem', borderRadius: '8px', overflow: 'hidden', border: '1px solid rgba(255,255,255,0.14)' }}>
+                      <iframe
+                        title="Study Notes PDF Preview"
+                        src={notesPdfPreviewUrl}
+                        style={{ width: '100%', height: '320px', border: 'none', background: '#0f172a' }}
+                      />
+                    </div>
+                  )}
                 </div>
 
                 <div className="ai-field">
@@ -10982,22 +12737,27 @@ const Admin = () => {
                 <button
                   type="button"
                   className="admin-btn admin-btn-secondary"
+                  disabled={isSavingNote}
                   onClick={() => {
                     setIsNotesEditModalOpen(false)
                     setEditingNote(null)
+                    setNotesPdfFile(null)
+                    setNotesRemoveExistingPdf(false)
+                    setShowNotesPdfPreview(false)
                   }}
                 >
                   Cancel
                 </button>
                 <button
-                  type="button"
+                  type="submit"
                   className="admin-btn admin-btn-primary"
-                  onClick={handleSaveNote}
+                  disabled={isSavingNote}
                 >
-                  <Check size={16} />
-                  <span>{editingNote.id ? 'Save Changes' : 'Create Study Note'}</span>
+                  {isSavingNote ? <RefreshCw size={16} className="spin-icon" /> : <Check size={16} />}
+                  <span>{isSavingNote ? 'Saving Study Notes...' : editingNote.id ? 'Save Changes' : 'Save Study Notes'}</span>
                 </button>
               </div>
+              </form>
             </motion.div>
           </div>
         )}

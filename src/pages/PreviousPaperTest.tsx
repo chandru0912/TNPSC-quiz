@@ -515,7 +515,12 @@ const PreviousPaperTest = () => {
 
           {showReviewAll && (
             <div className="pyp-review-list">
-              {reviewQuestions.map((rq) => (
+              {reviewQuestions.map((rq) => {
+                const rqTr = questionLang === 'ta' ? pypTranslations[rq.id] : undefined
+                const rqText = rqTr?.question || rq.questionText
+                const rqOpts = rqTr?.options && rqTr.options.length === rq.options.length ? rqTr.options : rq.options
+                const rqExplanation = rqTr?.explanation || rq.explanation
+                return (
                 <div key={rq.id} className="pyp-review-item glass">
                   <div className="pyp-review-item-head">
                     <span className="pyp-q-badge">Q{rq.questionNumber} • {rq.subject}</span>
@@ -535,9 +540,9 @@ const PreviousPaperTest = () => {
                         : 'Incorrect'}
                     </span>
                   </div>
-                  <p className="pyp-review-qtext">{rq.questionText}</p>
-                  <div className="pyp-review-opts">
-                    {rq.options.map((opt, idx) => {
+                  <p className="pyp-review-qtext" data-no-translate="true">{rqText}</p>
+                  <div className="pyp-review-opts" data-no-translate="true">
+                    {rqOpts.map((opt, idx) => {
                       const isCorrectOpt = idx === rq.correctAnswer
                       const isStudentOpt = idx === rq.selectedOption
                       let cls = 'pyp-review-opt'
@@ -553,10 +558,10 @@ const PreviousPaperTest = () => {
                       )
                     })}
                   </div>
-                  {rq.explanation && (
-                    <div className="pyp-review-explanation">
+                  {rqExplanation && (
+                    <div className="pyp-review-explanation" data-no-translate="true">
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.4rem', marginBottom: '0.3rem' }}>
-                        <strong>Explanation:</strong>
+                        <strong>{questionLang === 'ta' ? 'விளக்கம்:' : 'Explanation:'}</strong>
                         {rq.explanationSource === 'ai_generated' && (
                           <span
                             style={{
@@ -573,11 +578,12 @@ const PreviousPaperTest = () => {
                           </span>
                         )}
                       </div>
-                      <span>{rq.explanation}</span>
+                      <span>{rqExplanation}</span>
                     </div>
                   )}
                 </div>
-              ))}
+                )
+              })}
             </div>
           )}
         </div>
@@ -622,7 +628,7 @@ const PreviousPaperTest = () => {
             <span>Total Marks</span>
             <strong>{paper?.totalMarks || 300}</strong>
           </div>
-          <div className="mcq-lang-switch glass" role="group" aria-label="Question language">
+          <div className="mcq-lang-switch glass" role="group" aria-label="Question language" data-no-translate="true">
             <Languages size={14} className="mcq-lang-icon" />
             <button
               type="button"
@@ -695,9 +701,9 @@ const PreviousPaperTest = () => {
                 const displayedOpts = activeTr?.options || currentQuestion.options
                 return (
                   <>
-                    <h2 className="pyp-q-text">{displayedText}</h2>
+                    <h2 className="pyp-q-text" data-no-translate="true">{displayedText}</h2>
 
-                    <div className="pyp-options-list" role="radiogroup" aria-label={`Question ${currentQuestion.questionNumber} options`}>
+                    <div className="pyp-options-list" role="radiogroup" aria-label={`Question ${currentQuestion.questionNumber} options`} data-no-translate="true">
                       {displayedOpts.map((opt, idx) => {
                         const isSelected = currentAnswerState.selectedOption === idx
                         return (

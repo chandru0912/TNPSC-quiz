@@ -641,7 +641,18 @@ export class McqJobService {
               JSON.stringify(q.options),
               q.correctAnswer,
               q.explanation,
-              job.textbook_name || `${provider === 'gemini' ? 'Gemini AI' : 'Claude AI'} background job`,
+              job.textbook_name ||
+                `${
+                  provider === 'gemini'
+                    ? 'Gemini AI'
+                    : provider === 'nemotron'
+                    ? 'NVIDIA Nemotron'
+                    : provider === 'ollama'
+                    ? 'Ollama Local AI'
+                    : provider === 'openai'
+                    ? 'OpenAI'
+                    : 'Claude AI'
+                } background job`,
               q.language || job.language || 'english',
               q.optionA || q.options[0] || '',
               q.optionB || q.options[1] || '',
@@ -677,7 +688,7 @@ export class McqJobService {
               normalized_question_hash, concept_fingerprint, duplicate_check_status, generation_batch_id,
               quality_score, quality_breakdown, question_type, model_id, validation_status
             ) VALUES ${valuesClauses.join(', ')}
-            ON CONFLICT (lesson_title, question_text) DO NOTHING
+            ON CONFLICT (lesson_title, question_text) WHERE COALESCE(source_type, '') <> 'bulk_unit_json' DO NOTHING
             RETURNING id`,
             flatParams
           );

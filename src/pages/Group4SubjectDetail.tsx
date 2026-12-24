@@ -26,6 +26,7 @@ import {
 } from '../data/group4SyllabusData'
 import { standardClasses } from '../data/group4ClassSyllabusData'
 import { dynamicSyllabusService } from '../services/dynamicSyllabusService'
+import { subscribeStudentSync } from '../utils/studentSync'
 import './Group1GeneralStudies.css'
 import './StudyMaterials.css'
 
@@ -46,12 +47,25 @@ const Group4SubjectDetail = () => {
   const activeSubjectId = (subjectId as 'general-studies' | 'aptitude' | 'general-tamil' | 'general-english') || 'general-studies'
   const subject = getGroup4SubjectById(activeSubjectId)
   const [units, setUnits] = useState<Group4Unit[]>(subject ? subject.units : [])
+  const [liveSubjectCounts, setLiveSubjectCounts] = useState<Record<string, number>>({})
 
   useEffect(() => {
     if (!subject) return
     let isCancelled = false
 
     const loadUnits = () => {
+      fetch(`/api/questions/syllabus-facets?category=group4_vao`)
+        .then((res) => (res.ok ? res.json() : null))
+        .then((fData) => {
+          if (isCancelled || fData?.status !== 'success' || !Array.isArray(fData.subjects)) return
+          const map: Record<string, number> = {}
+          for (const s of fData.subjects) {
+            if (s?.id) map[String(s.id)] = Number(s.questionCount || 0)
+          }
+          setLiveSubjectCounts(map)
+        })
+        .catch(() => {})
+
       fetch(`/api/study-management/units?examId=group4&subjectId=${activeSubjectId}`)
         .then((res) => res.json())
         .then((data) => {
@@ -72,7 +86,7 @@ const Group4SubjectDetail = () => {
                 unitNumber: exactCode,
                 title: exactTitle,
                 tamilTitle: exactTitle,
-                questionCount: u.question_count || existing?.questionCount || 10,
+                questionCount: Number(u.live_question_count ?? u.question_count ?? 0),
                 officialTopics: u.description
                   ? [u.description]
                   : existing?.officialTopics || [`Syllabus outline for ${exactTitle}`],
@@ -81,7 +95,7 @@ const Group4SubjectDetail = () => {
             })
             setUnits(mapped)
           } else {
-            setUnits(subject.units)
+            setUnits(subject.units.map((u) => ({ ...u, questionCount: 0 })))
           }
         })
         .catch(() => {})
@@ -91,10 +105,14 @@ const Group4SubjectDetail = () => {
     const unsubscribe = dynamicSyllabusService.subscribe(() => {
       loadUnits()
     })
+    const unsubscribeSync = subscribeStudentSync(() => {
+      loadUnits()
+    })
 
     return () => {
       isCancelled = true
       unsubscribe()
+      unsubscribeSync()
     }
   }, [activeSubjectId, subject])
 
@@ -115,7 +133,8 @@ const Group4SubjectDetail = () => {
     )
   }
 
-  const totalQuestions = subject.questionCount
+  const totalQuestions =
+    liveSubjectCounts[subject.id] ?? units.reduce((acc, u) => acc + Number(u.questionCount ?? 0), 0)
   const totalChapters = getTotalGroup4SubjectChapters(subject)
 
   return (
@@ -148,7 +167,7 @@ const Group4SubjectDetail = () => {
               className={`group-tab ${sub.id === subject.id ? 'active' : ''}`}
               onClick={() => navigate(`/materials/group4/${sub.id}`)}
             >
-              {sub.title} ({sub.questionCount} {'Qs'})
+              {sub.title} ({liveSubjectCounts[sub.id] ?? 0} {'Qs'})
             </button>
           ))}
         </div>

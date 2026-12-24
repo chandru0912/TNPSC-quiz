@@ -1,6 +1,7 @@
 import { EventEmitter } from 'events';
 import { Request, Response, NextFunction } from 'express';
 import pool from '../db';
+import { QuestionCountService, registerQuestionCountUpdateListener } from './questionCountService';
 
 const studentDashboardEmitter = new EventEmitter();
 studentDashboardEmitter.setMaxListeners(200);
@@ -27,6 +28,10 @@ export function subscribeStudentDashboardUpdates(
 export function notifyPlatformContentUpdate(): void {
   studentDashboardEmitter.emit('platform:content-updated');
 }
+
+registerQuestionCountUpdateListener(() => {
+  notifyPlatformContentUpdate();
+});
 
 export function platformContentSyncMiddleware(req: Request, res: Response, next: NextFunction): void {
   const method = req.method.toUpperCase();
@@ -79,28 +84,21 @@ export interface PlatformStats {
 }
 
 export async function getPlatformStats(): Promise<PlatformStats> {
-  const res = await pool.query(`
-    SELECT
-      (SELECT COUNT(*)::int FROM questions WHERE status = 'published' AND COALESCE(verification_status, 'verified') <> 'rejected') AS total_questions,
-      (SELECT COUNT(*)::int FROM study_notes WHERE status = 'published') AS total_materials,
-      (SELECT COUNT(*)::int FROM mock_tests WHERE status = 'published') AS total_mock_tests,
-      (SELECT COUNT(*)::int FROM (
-        SELECT DISTINCT LOWER(TRIM(lesson_title)) AS lesson_key
-        FROM study_notes
-        WHERE status = 'published' AND lesson_title IS NOT NULL AND TRIM(lesson_title) <> ''
-        UNION
-        SELECT DISTINCT LOWER(TRIM(lesson_title)) AS lesson_key
-        FROM questions
-        WHERE status = 'published' AND COALESCE(verification_status, 'verified') <> 'rejected' AND lesson_title IS NOT NULL AND TRIM(lesson_title) <> ''
-      ) published_lessons) AS total_topics
-  `);
+  const [questionCounts, extraRes] = await Promise.all([
+    QuestionCountService.getPlatformQuestionCounts(),
+    pool.query(`
+      SELECT
+        (SELECT COUNT(*)::int FROM study_notes WHERE status = 'published') AS total_materials,
+        (SELECT COUNT(*)::int FROM mock_tests WHERE status = 'published') AS total_mock_tests
+    `),
+  ]);
 
-  const row = res.rows[0] || {};
+  const row = extraRes.rows[0] || {};
   return {
-    totalAvailableQuestions: Number(row.total_questions || 0),
+    totalAvailableQuestions: questionCounts.totalPublishedQuestions,
     totalPublishedMaterials: Number(row.total_materials || 0),
     totalPublishedMockTests: Number(row.total_mock_tests || 0),
-    totalSyllabusTopics: Number(row.total_topics || 0),
+    totalSyllabusTopics: questionCounts.totalPublishedTopics,
   };
 }
 

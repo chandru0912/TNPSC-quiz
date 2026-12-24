@@ -24,6 +24,7 @@ import {
 } from './questionValidator';
 import { invalidateCachePrefix } from '../utils/cache';
 import { cacheService } from './cacheService';
+import { invalidateQuestionCountCaches } from './questionCountService';
 
 const pool = (dbMod as any).default || dbMod;
 
@@ -223,6 +224,7 @@ class AiAutoPublishAgentService {
     clauses.push(`COALESCE(target_system, 'main_practice') = $${params.length}`);
 
     // Exclude archived/deleted rows
+    clauses.push(`deleted_at IS NULL`);
     clauses.push(`status IN ('staging', 'published')`);
 
     const group = normalizeGroup(filters.tnpscGroup);
@@ -337,7 +339,8 @@ class AiAutoPublishAgentService {
     const pubRes = await pool.query(
       `SELECT id, question_text, options, option_a, option_b, option_c, option_d, correct_answer, normalized_question_hash
        FROM questions
-       WHERE status = 'published'
+       WHERE deleted_at IS NULL
+         AND status = 'published'
          AND COALESCE(target_system, 'main_practice') = $1
          AND LOWER(REPLACE(COALESCE(exam_group_id, category, ''), ' ', '')) = $2`,
       [targetSystem, group]
@@ -631,7 +634,7 @@ class AiAutoPublishAgentService {
     logs.push(...publishLogs);
 
     if (publishedIds.length > 0) {
-      invalidateCachePrefix('metrics:questions:');
+      invalidateQuestionCountCaches();
       void cacheService.invalidatePrefix('questions:').catch(() => {});
       log(
         'A5_PUBLISHING',
@@ -821,7 +824,7 @@ class AiAutoPublishAgentService {
 
     const mergedPublished = Array.from(new Set([...existingPublished, ...newlyPublished]));
     if (newlyPublished.length > 0) {
-      invalidateCachePrefix('metrics:questions:');
+      invalidateQuestionCountCaches();
       void cacheService.invalidatePrefix('questions:').catch(() => {});
       logs.push({
         ts: new Date().toISOString(),

@@ -24,6 +24,7 @@ export interface OcrResult {
 
 let visionClientInstance: ImageAnnotatorClient | null = null;
 let visionClientInitialized = false;
+let claudeAuthFailed = false;
 
 /**
  * Initializes Google Cloud Vision client securely from environment variables.
@@ -193,7 +194,7 @@ export async function runClaudeVisionOcr(
   medium: string = 'Tamil'
 ): Promise<OcrResult | null> {
   const apiKey = process.env.ANTHROPIC_API_KEY;
-  if (!apiKey) return null;
+  if (!apiKey || claudeAuthFailed) return null;
 
   try {
     const anthropic = new Anthropic({ apiKey });
@@ -237,25 +238,46 @@ export async function runClaudeVisionOcr(
       };
     }
   } catch (claudeErr: any) {
+    if (Number(claudeErr?.status) === 401 || /authentication_error|invalid bearer token/i.test(String(claudeErr?.message || ''))) {
+      claudeAuthFailed = true;
+    }
     console.warn('[OCR Service] Claude Vision OCR notice:', claudeErr.message);
   }
 
   return null;
 }
 
+const MAX_TESSERACT_POOL_PER_LANG = 3;
+const tesseractWorkerPools = new Map<string, Array<{ workerPromise: Promise<any>; lock: Promise<any> }>>();
+const tesseractRrIndex = new Map<string, number>();
+
 /**
- * Performs local OCR using Tesseract.js (tam+eng).
+ * Performs local OCR using a round-robin pool of Tesseract.js workers (tam+eng), thread-safe per worker.
  */
 export async function runTesseractOcr(
   imageBuffer: Buffer,
   medium: string = 'Tamil'
 ): Promise<OcrResult | null> {
   try {
-    const { createWorker } = await import('tesseract.js');
     const lang = medium.toLowerCase() === 'tamil' ? 'tam+eng' : 'eng';
-    const worker = await createWorker(lang);
-    const ret = await worker.recognize(imageBuffer);
-    await worker.terminate();
+    let workers = tesseractWorkerPools.get(lang);
+    if (!workers) {
+      workers = Array.from({ length: MAX_TESSERACT_POOL_PER_LANG }, () => ({
+        workerPromise: import('tesseract.js').then(({ createWorker }) => createWorker(lang)),
+        lock: Promise.resolve(),
+      }));
+      tesseractWorkerPools.set(lang, workers);
+    }
+    const idx = (tesseractRrIndex.get(lang) || 0) % workers.length;
+    tesseractRrIndex.set(lang, idx + 1);
+    const entry = workers[idx];
+
+    const runTask = entry.lock.catch(() => {}).then(async () => {
+      const worker = await entry.workerPromise;
+      return worker.recognize(imageBuffer);
+    });
+    entry.lock = runTask.catch(() => {});
+    const ret = await runTask;
 
     const text = repairInDesignPdfArtifacts(cleanTamilUnicodeText(ret.data.text || '')).trim();
     const confidence = Math.round(ret.data.confidence || 75);

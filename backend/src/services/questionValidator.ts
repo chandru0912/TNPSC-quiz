@@ -26,8 +26,10 @@ export interface TextbookContext {
 }
 
 export interface ExistingDbQuestionRecord {
+  id?: number | string;
   question: string;
   correctAnswerText?: string;
+  options?: string[];
 }
 
 export interface VerificationDetails {
@@ -66,7 +68,7 @@ const QUESTION_STOP_WORDS = new Set([
   'the', 'and', 'for', 'with', 'from', 'which', 'what', 'who', 'where', 'when', 'how',
   'following', 'correct', 'statement', 'choose', 'identify', 'according', 'lesson', 'unit',
   'standard', 'term', 'tnpsc', 'question', 'are', 'was', 'were', 'that', 'this', 'these',
-  'those', 'into', 'about', 'known', 'called', 'defined', 'refers', 'measured', 'used',
+  'those', 'into', 'about', 'known', 'called', 'defined', 'refers', 'measured', 'used', 'using',
   'physical', 'quantity', 'type', 'example', 'below', 'given', 'true', 'false', 'among',
   'என்ன', 'யாது', 'யார்', 'எது', 'எவை', 'எங்கு', 'எப்போது', 'எவ்வாறு', 'எத்தனை',
   'என்ற', 'என்னும்', 'பின்வரும்', 'பின்வருவனவற்றுள்', 'சரியான', 'விடையை', 'தேர்ந்தெடு',
@@ -170,12 +172,27 @@ export type DuplicateReason =
   | 'CROSS_LANGUAGE_DUPLICATE';
 export type DuplicateDecision = 'UNIQUE' | 'POSSIBLE_DUPLICATE' | 'DUPLICATE';
 
+export type DuplicateDetectionMethod =
+  | 'EXACT_HASH'
+  | 'EXACT_NORMALIZED'
+  | 'REVERSE_INVERSION'
+  | 'SEMANTIC_JACCARD'
+  | 'SEMANTIC_DICE'
+  | 'SAME_FACT_NUMERIC'
+  | 'SAME_FACT_ANSWER'
+  | 'CONCEPT_FINGERPRINT'
+  | 'OPTION_REARRANGED'
+  | 'CROSS_LANGUAGE';
+
 export interface DuplicateCheckResult {
   isDuplicate: boolean;
   decision?: DuplicateDecision;
   similarityScore?: number;
   reason?: DuplicateReason;
+  detectionMethod?: DuplicateDetectionMethod;
+  duplicateQuestionId?: number | string | null;
   matchedQuestion?: string;
+  matchedAnswerText?: string;
 }
 
 /**
@@ -417,6 +434,18 @@ export interface StrictMcqValidationResult {
  * Rejects incomplete questions, missing/duplicate/placeholder options, invalid correctAnswer,
  * empty/corrupted explanations, forbidden meta-phrases, and answer-explanation mismatches.
  */
+/**
+ * Normalizes an option string for uniqueness comparison while preserving mathematical signs/operators
+ * (+, -, *, /, ^, =, %, <, >) so distinct Physics/Math choices like "+4 D" vs "-4 D" are never merged.
+ */
+export function normalizeOptionForComparison(opt: string): string {
+  return String(opt || '')
+    .toLowerCase()
+    .replace(/[.,;:!?'"()[\]{}]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 export function validateMcqCompletenessAndConsistency(item: {
   question?: unknown;
   options?: unknown;
@@ -454,7 +483,7 @@ export function validateMcqCompletenessAndConsistency(item: {
   if (cleanedOptions.some((o) => placeholderOptionPattern.test(o) || /\uFFFD|\[object Object\]/.test(o))) {
     reasons.push('One or more options contain placeholder or corrupted text.');
   }
-  const normOpts = cleanedOptions.map((o) => normalizeText(o)).filter(Boolean);
+  const normOpts = cleanedOptions.map((o) => normalizeOptionForComparison(o)).filter(Boolean);
   if (cleanedOptions.length === 4 && new Set(normOpts).size < 4) {
     reasons.push('Options contain duplicate or identical choices.');
   }
@@ -598,28 +627,35 @@ export function isReverseQuestionPair(
 
   if (candATokens.size === 0 || existATokens.size === 0) return false;
 
-  // Check if existing answer tokens appear inside candidate question stem
+  // Exclude shared topic suffixes (e.g., "Chola", "unit", "pole", "balance") when both answers share them,
+  // so two distinct questions like "Rajaraja Chola I" vs "Rajendra Chola I" never false-positive as inversions.
+  const candDistinctAns = [...candATokens].filter((t) => !existATokens.has(t));
+  const existDistinctAns = [...existATokens].filter((t) => !candATokens.has(t));
+  const effectiveExistATokens = existDistinctAns.length > 0 ? existDistinctAns : [...existATokens];
+  const effectiveCandATokens = candDistinctAns.length > 0 ? candDistinctAns : [...candATokens];
+
+  // Check if existing answer's distinguishing tokens appear inside candidate question stem
   let existAnsInCandQ = 0;
-  for (const t of existATokens) {
+  for (const t of effectiveExistATokens) {
     if (candQTokens.has(t)) existAnsInCandQ++;
   }
-  const existAnsRatio = existAnsInCandQ / existATokens.size;
+  const existAnsRatio = existAnsInCandQ / effectiveExistATokens.length;
 
-  // Check if candidate answer tokens appear inside existing question stem
+  // Check if candidate answer's distinguishing tokens appear inside existing question stem
   let candAnsInExistQ = 0;
-  for (const t of candATokens) {
+  for (const t of effectiveCandATokens) {
     if (existQTokens.has(t)) candAnsInExistQ++;
   }
-  const candAnsRatio = candAnsInExistQ / candATokens.size;
+  const candAnsRatio = candAnsInExistQ / effectiveCandATokens.length;
 
-  // Classic direct inversion: A1 is in Q2 AND A2 is in Q1
-  if (existAnsRatio >= 0.5 && candAnsRatio >= 0.5) {
+  // Classic direct inversion: A1 is in Q2 AND A2 is in Q1 (strict >= 0.75 to avoid 1-of-2 topic false positives)
+  if (existAnsRatio >= 0.75 && candAnsRatio >= 0.75) {
     return true;
   }
 
   // Symmetric concept-pair overlap: (Q1 U A1) vs (Q2 U A2)
-  // If A1 appears in Q2 (or A2 appears in Q1) AND the combined fact-pair tokens strongly overlap
-  if (existAnsRatio >= 0.65 || candAnsRatio >= 0.65) {
+  // If A1 appears strongly in Q2 (or A2 in Q1) AND the combined fact-pair tokens strongly overlap
+  if (existAnsRatio >= 0.75 || candAnsRatio >= 0.75) {
     const candFact = new Set([...candQTokens, ...candATokens]);
     const existFact = new Set([...existQTokens, ...existATokens]);
     let shared = 0;
@@ -627,12 +663,54 @@ export function isReverseQuestionPair(
       if (existFact.has(t)) shared++;
     }
     const factSim = jaccard(candFact, existFact);
-    if (shared >= 2 && factSim >= 0.52) {
+    if (shared >= 2 && factSim >= 0.60) {
       return true;
     }
   }
 
+  // Cross-language reverse question detection (strictly when one is Tamil and the other is English)
+  const candIsTamil = hasTamilScript(candidateQuestion) || hasTamilScript(candidateAnswer);
+  const existIsTamil = hasTamilScript(existingQuestion) || hasTamilScript(existingAnswer);
+  if (candIsTamil !== existIsTamil) {
+    const candBilingualQ = canonicalizeBilingualConceptTokens(candidateQuestion);
+    const candBilingualA = canonicalizeBilingualConceptTokens(candidateAnswer);
+    const existBilingualQ = canonicalizeBilingualConceptTokens(existingQuestion);
+    const existBilingualA = canonicalizeBilingualConceptTokens(existingAnswer);
+    const candBilingualDistinctA = [...candBilingualA].filter((t) => !existBilingualA.has(t));
+    const existBilingualDistinctA = [...existBilingualA].filter((t) => !candBilingualA.has(t));
+    const effCandBA = candBilingualDistinctA.length > 0 ? candBilingualDistinctA : [...candBilingualA];
+    const effExistBA = existBilingualDistinctA.length > 0 ? existBilingualDistinctA : [...existBilingualA];
+    if (effCandBA.length >= 1 && effExistBA.length >= 1 && candBilingualQ.size >= 2 && existBilingualQ.size >= 2) {
+      let eAInCQ = 0;
+      for (const t of effExistBA) if (candBilingualQ.has(t)) eAInCQ++;
+      let cAInEQ = 0;
+      for (const t of effCandBA) if (existBilingualQ.has(t)) cAInEQ++;
+      if (eAInCQ / effExistBA.length >= 0.75 && cAInEQ / effCandBA.length >= 0.75) {
+        return true;
+      }
+    }
+  }
+
   return false;
+}
+
+function isStandardTemplateOptionSet(options?: string[]): boolean {
+  if (!Array.isArray(options) || options.length !== 4) return false;
+  const joined = options.map((o) => normalizeText(cleanOption(o))).join('|');
+  // Statement I & II / numbered statement templates / Assertion-Reason / True-False
+  if (
+    /both.*i.*and.*ii|neither.*i.*nor.*ii|both.*1.*and.*2|neither.*1.*nor.*2|both a and r|a is true.*r is false|i only.*ii only/i.test(
+      joined
+    )
+  ) {
+    return true;
+  }
+  const allShortTemplate = options.every((o) =>
+    /^(?:i|ii|iii|iv|1|2|3|4|only\s+[i1-4]+|[i1-4]+\s+only|both.*|neither.*|all.*|none.*|true|false)$/i.test(
+      cleanOption(o).trim()
+    )
+  );
+  return allShortTemplate;
 }
 
 /**
@@ -640,91 +718,194 @@ export function isReverseQuestionPair(
  */
 export function checkQuestionDuplicate(
   candidateQuestion: string,
-  existingBatch: Array<{ question: string; options?: string[]; correctAnswer?: number; correctAnswerText?: string }>,
+  existingBatch: Array<{ id?: number | string; question: string; options?: string[]; correctAnswer?: number; correctAnswerText?: string }>,
   existingDbQuestions: Array<string | ExistingDbQuestionRecord> = [],
   candidateCorrectAnswerText?: string,
   candidateOptions?: string[]
 ): DuplicateCheckResult {
   const candidateText = normalizeText(candidateQuestion);
-  if (!candidateText) return { isDuplicate: true, reason: 'EXACT' };
+  if (!candidateText) return { isDuplicate: true, decision: 'DUPLICATE', similarityScore: 1, reason: 'EXACT', detectionMethod: 'EXACT_NORMALIZED' };
 
+  const cleanedCandAns = candidateCorrectAnswerText ? cleanOption(candidateCorrectAnswerText) : '';
   const candidateTokens = tokenSet(candidateQuestion);
   const candidateNumbers = numericSignature(candidateQuestion);
-  const normCandidateAns = candidateCorrectAnswerText ? normalizeText(candidateCorrectAnswerText) : '';
+  const normCandidateAns = cleanedCandAns ? normalizeText(cleanedCandAns) : '';
   const candidateConceptFp = normCandidateAns
-    ? computeConceptFingerprint(candidateQuestion, candidateCorrectAnswerText)
+    ? computeConceptFingerprint(candidateQuestion, cleanedCandAns)
     : '';
   const candidateHasTamil = hasTamilScript(candidateQuestion);
   const candidateHasLatin = hasLatinScript(candidateQuestion);
   const candidateBilingualTokens = canonicalizeBilingualConceptTokens(candidateQuestion);
-  const candidateAnsBilingualTokens = candidateCorrectAnswerText
-    ? canonicalizeBilingualConceptTokens(candidateCorrectAnswerText)
+  const candidateAnsBilingualTokens = cleanedCandAns
+    ? canonicalizeBilingualConceptTokens(cleanedCandAns)
     : new Set<string>();
   const candidateNormOptionsKey =
     Array.isArray(candidateOptions) && candidateOptions.length === 4
-      ? candidateOptions.map((o) => normalizeText(o)).filter(Boolean).sort().join('|')
+      ? candidateOptions.map((o) => normalizeText(cleanOption(o))).filter(Boolean).sort().join('|')
       : '';
 
   const checkAgainst = (
     otherQuestion: string,
     otherAnswerText?: string,
-    otherOptions?: string[]
+    otherOptions?: string[],
+    otherId?: number | string | null
   ): DuplicateCheckResult => {
     const otherText = normalizeText(otherQuestion);
     if (!otherText) return { isDuplicate: false, decision: 'UNIQUE', similarityScore: 0 };
+    const cleanedOtherAns = otherAnswerText ? cleanOption(otherAnswerText) : undefined;
     if (candidateText === otherText) {
-      return { isDuplicate: true, decision: 'DUPLICATE', similarityScore: 1, reason: 'EXACT', matchedQuestion: otherQuestion };
-    }
-
-    // Check reverse question inversion first
-    if (isReverseQuestionPair(candidateQuestion, candidateCorrectAnswerText, otherQuestion, otherAnswerText)) {
-      return { isDuplicate: true, decision: 'DUPLICATE', similarityScore: 0.92, reason: 'REVERSE_QUESTION', matchedQuestion: otherQuestion };
+      return {
+        isDuplicate: true,
+        decision: 'DUPLICATE',
+        similarityScore: 1,
+        reason: 'EXACT',
+        detectionMethod: 'EXACT_NORMALIZED',
+        duplicateQuestionId: otherId ?? null,
+        matchedQuestion: otherQuestion,
+        matchedAnswerText: cleanedOtherAns,
+      };
     }
 
     const otherTokens = tokenSet(otherQuestion);
     const tokSim = jaccard(candidateTokens, otherTokens);
     if (tokSim >= 0.62) {
-      return { isDuplicate: true, decision: 'DUPLICATE', similarityScore: tokSim, reason: 'SEMANTIC', matchedQuestion: otherQuestion };
+      return {
+        isDuplicate: true,
+        decision: 'DUPLICATE',
+        similarityScore: tokSim,
+        reason: 'SEMANTIC',
+        detectionMethod: 'SEMANTIC_JACCARD',
+        duplicateQuestionId: otherId ?? null,
+        matchedQuestion: otherQuestion,
+        matchedAnswerText: cleanedOtherAns,
+      };
     }
 
+    // Check reverse question inversion when not already an exact/direct paraphrase
+    if (isReverseQuestionPair(candidateQuestion, cleanedCandAns, otherQuestion, cleanedOtherAns)) {
+      return {
+        isDuplicate: true,
+        decision: 'DUPLICATE',
+        similarityScore: 0.92,
+        reason: 'REVERSE_QUESTION',
+        detectionMethod: 'REVERSE_INVERSION',
+        duplicateQuestionId: otherId ?? null,
+        matchedQuestion: otherQuestion,
+        matchedAnswerText: cleanedOtherAns,
+      };
+    }
+
+    // Guard character-bigram Dice similarity with token overlap >= 0.45 so shared boilerplate stems
+    // ("Which of the following is an example of a...") with different concepts ("mixture" vs "pure substance",
+    // "solid" vs "liquid") are never falsely rejected as semantic duplicates.
     const diceSim = diceSimilarity(candidateText, otherText);
-    if (diceSim >= 0.80) {
-      return { isDuplicate: true, decision: 'DUPLICATE', similarityScore: diceSim, reason: 'SEMANTIC', matchedQuestion: otherQuestion };
+    if (diceSim >= 0.82 && tokSim >= 0.45) {
+      return {
+        isDuplicate: true,
+        decision: 'DUPLICATE',
+        similarityScore: diceSim,
+        reason: 'SEMANTIC',
+        detectionMethod: 'SEMANTIC_DICE',
+        duplicateQuestionId: otherId ?? null,
+        matchedQuestion: otherQuestion,
+        matchedAnswerText: cleanedOtherAns,
+      };
     }
 
-    if (candidateNumbers && candidateNumbers === numericSignature(otherQuestion) && tokSim >= 0.40) {
-      return { isDuplicate: true, decision: 'DUPLICATE', similarityScore: tokSim, reason: 'SAME_FACT', matchedQuestion: otherQuestion };
+    if (candidateNumbers && candidateNumbers === numericSignature(otherQuestion) && tokSim >= 0.45) {
+      return {
+        isDuplicate: true,
+        decision: 'DUPLICATE',
+        similarityScore: tokSim,
+        reason: 'SAME_FACT',
+        detectionMethod: 'SAME_FACT_NUMERIC',
+        duplicateQuestionId: otherId ?? null,
+        matchedQuestion: otherQuestion,
+        matchedAnswerText: cleanedOtherAns,
+      };
     }
 
-    const normOtherAns = otherAnswerText ? normalizeText(otherAnswerText) : '';
+    const normOtherAns = cleanedOtherAns ? normalizeText(cleanedOtherAns) : '';
     if (
       normCandidateAns &&
       normOtherAns &&
       (normCandidateAns === normOtherAns || stemToken(normCandidateAns) === stemToken(normOtherAns)) &&
       normCandidateAns.length >= 3 &&
-      tokSim >= 0.34
+      tokSim >= 0.46
     ) {
-      return { isDuplicate: true, decision: 'DUPLICATE', similarityScore: tokSim, reason: 'SAME_FACT', matchedQuestion: otherQuestion };
+      return {
+        isDuplicate: true,
+        decision: 'DUPLICATE',
+        similarityScore: tokSim,
+        reason: 'SAME_FACT',
+        detectionMethod: 'SAME_FACT_ANSWER',
+        duplicateQuestionId: otherId ?? null,
+        matchedQuestion: otherQuestion,
+        matchedAnswerText: cleanedOtherAns,
+      };
     }
 
-    // Concept fingerprint equality (catches reordered stems with the same core concept+answer)
+    // Concept fingerprint equality or high joint (Q+A) overlap (catches paraphrased stems or explanation-to-question flips sharing the same underlying textbook fact)
     if (
       candidateConceptFp &&
       normOtherAns &&
-      tokSim >= 0.35 &&
-      computeConceptFingerprint(otherQuestion, otherAnswerText) === candidateConceptFp
+      tokSim >= 0.40 &&
+      computeConceptFingerprint(otherQuestion, cleanedOtherAns) === candidateConceptFp
     ) {
-      return { isDuplicate: true, decision: 'DUPLICATE', similarityScore: Math.max(tokSim, 0.88), reason: 'SAME_FACT', matchedQuestion: otherQuestion };
+      return {
+        isDuplicate: true,
+        decision: 'DUPLICATE',
+        similarityScore: Math.max(tokSim, 0.88),
+        reason: 'SAME_FACT',
+        detectionMethod: 'CONCEPT_FINGERPRINT',
+        duplicateQuestionId: otherId ?? null,
+        matchedQuestion: otherQuestion,
+        matchedAnswerText: cleanedOtherAns,
+      };
     }
 
-    // Check option-rearranged duplicate (same normalized 4-option set + moderate stem overlap)
-    if (Array.isArray(otherOptions) && otherOptions.length === 4) {
-      const otherNormOptionsKey = otherOptions.map((o) => normalizeText(o)).filter(Boolean).sort().join('|');
-      if (candidateNormOptionsKey && otherNormOptionsKey && candidateNormOptionsKey === otherNormOptionsKey && tokSim >= 0.25) {
-        return { isDuplicate: true, decision: 'DUPLICATE', similarityScore: Math.max(tokSim, 0.86), reason: 'OPTION_REARRANGED', matchedQuestion: otherQuestion };
+    if (cleanedCandAns && cleanedOtherAns) {
+      const candFactTokens = tokenSet(`${candidateQuestion} ${cleanedCandAns}`);
+      const otherFactTokens = tokenSet(`${otherQuestion} ${cleanedOtherAns}`);
+      const jointSim = jaccard(candFactTokens, otherFactTokens);
+      let sharedFactTokens = 0;
+      for (const ft of candFactTokens) if (otherFactTokens.has(ft)) sharedFactTokens++;
+      if (sharedFactTokens >= 4 && jointSim >= 0.68) {
+        return {
+          isDuplicate: true,
+          decision: 'DUPLICATE',
+          similarityScore: Math.max(tokSim, jointSim),
+          reason: 'SAME_FACT',
+          detectionMethod: 'CONCEPT_FINGERPRINT',
+          duplicateQuestionId: otherId ?? null,
+          matchedQuestion: otherQuestion,
+          matchedAnswerText: cleanedOtherAns,
+        };
       }
-      if (normCandidateAns && normOtherAns === normCandidateAns && tokSim >= 0.28) {
-        return { isDuplicate: true, decision: 'DUPLICATE', similarityScore: tokSim, reason: 'OPTION_REARRANGED', matchedQuestion: otherQuestion };
+    }
+
+    // Check option-rearranged duplicate (same normalized 4-option set + stem overlap)
+    if (Array.isArray(otherOptions) && otherOptions.length === 4) {
+      const otherNormOptionsKey = otherOptions.map((o) => normalizeText(cleanOption(o))).filter(Boolean).sort().join('|');
+      const optionSetIsTemplate =
+        isStandardTemplateOptionSet(candidateOptions) || isStandardTemplateOptionSet(otherOptions);
+      const minOptionDupTokSim = optionSetIsTemplate ? 0.58 : 0.30;
+      if (
+        candidateNormOptionsKey &&
+        otherNormOptionsKey &&
+        candidateNormOptionsKey === otherNormOptionsKey &&
+        tokSim >= minOptionDupTokSim
+      ) {
+        return {
+          isDuplicate: true,
+          decision: 'DUPLICATE',
+          similarityScore: Math.max(tokSim, 0.86),
+          reason: 'OPTION_REARRANGED',
+          detectionMethod: 'OPTION_REARRANGED',
+          duplicateQuestionId: otherId ?? null,
+          matchedQuestion: otherQuestion,
+          matchedAnswerText: cleanedOtherAns,
+        };
       }
     }
 
@@ -740,8 +921,8 @@ export function checkQuestionDuplicate(
       const otherBilingualTokens = canonicalizeBilingualConceptTokens(otherQuestion);
       if (otherBilingualTokens.size >= 2) {
         const crossQSim = jaccard(candidateBilingualTokens, otherBilingualTokens);
-        const otherAnsBilingual = otherAnswerText
-          ? canonicalizeBilingualConceptTokens(otherAnswerText)
+        const otherAnsBilingual = cleanedOtherAns
+          ? canonicalizeBilingualConceptTokens(cleanedOtherAns)
           : new Set<string>();
         const crossAnsSim =
           candidateAnsBilingualTokens.size > 0 && otherAnsBilingual.size > 0
@@ -764,14 +945,24 @@ export function checkQuestionDuplicate(
             decision: 'DUPLICATE',
             similarityScore: Math.max(crossQSim, combinedSim, 0.85),
             reason: 'CROSS_LANGUAGE_DUPLICATE',
+            detectionMethod: 'CROSS_LANGUAGE',
+            duplicateQuestionId: otherId ?? null,
             matchedQuestion: otherQuestion,
+            matchedAnswerText: cleanedOtherAns,
           };
         }
       }
     }
 
     if (tokSim >= 0.52 || diceSim >= 0.72) {
-      return { isDuplicate: false, decision: 'POSSIBLE_DUPLICATE', similarityScore: Math.max(tokSim, diceSim), matchedQuestion: otherQuestion };
+      return {
+        isDuplicate: false,
+        decision: 'POSSIBLE_DUPLICATE',
+        similarityScore: Math.max(tokSim, diceSim),
+        duplicateQuestionId: otherId ?? null,
+        matchedQuestion: otherQuestion,
+        matchedAnswerText: cleanedOtherAns,
+      };
     }
 
     return { isDuplicate: false, decision: 'UNIQUE', similarityScore: Math.max(tokSim, diceSim) };
@@ -783,7 +974,7 @@ export function checkQuestionDuplicate(
     const ansText =
       item.correctAnswerText ||
       (item.options && typeof item.correctAnswer === 'number' ? item.options[item.correctAnswer] : undefined);
-    const hit = checkAgainst(item.question, ansText, item.options);
+    const hit = checkAgainst(item.question, ansText, item.options, item.id ?? null);
     if (hit.isDuplicate) return hit;
     if (hit.decision === 'POSSIBLE_DUPLICATE' && (!bestPossible || (hit.similarityScore || 0) > (bestPossible.similarityScore || 0))) {
       bestPossible = hit;
@@ -793,7 +984,9 @@ export function checkQuestionDuplicate(
   for (const record of existingDbQuestions) {
     const qStr = typeof record === 'string' ? record : record.question;
     const ansStr = typeof record === 'string' ? undefined : record.correctAnswerText;
-    const hit = checkAgainst(qStr, ansStr);
+    const opts = typeof record === 'string' ? undefined : record.options;
+    const recId = typeof record === 'string' ? null : (record.id ?? null);
+    const hit = checkAgainst(qStr, ansStr, opts, recId);
     if (hit.isDuplicate) return hit;
     if (hit.decision === 'POSSIBLE_DUPLICATE' && (!bestPossible || (hit.similarityScore || 0) > (bestPossible.similarityScore || 0))) {
       bestPossible = hit;
@@ -944,8 +1137,12 @@ export function verifyQuestionAgainstSourcePdf(params: {
     }
   }
 
-  // 2. Verify key answer terms (or explanation terms if answer is short/composite like "Both A and B")
-  const isCompositeOption = /^(?:both|all of the above|none of the above|இரண்டும்|அனைத்தும்|ஏதுமில்லை)/i.test(correctAns);
+  // 2. Verify key answer terms (skip answer-token check on structural tuple/combination choices such as "(i) and (ii) only", "Both A and R are true", "a-2, b-1, c-4, d-3", since Step 3 verifies all statement terms in Q+explanation)
+  const isCompositeOption =
+    /^(?:both|neither|all of the above|none of the above|இரண்டும்|அனைத்தும்|ஏதுமில்லை)/i.test(correctAns) ||
+    /(?:\bonly\b|\bstatements?\s+(?:i|ii|iii|iv|1|2|3|4)\b|\([a-d]\)\s*(?:and|is|are)\b|[a-d]\s*[-–]\s*\d+\s*,\s*[a-d]\s*[-–]\s*\d+|மட்டுமே|கூற்றும்\s+காரணமும்|சரியான\s+விளக்கம்)/i.test(
+      correctAns
+    );
   if (!isCompositeOption && ansTokens.length > 0) {
     let ansHits = 0;
     for (const t of ansTokens) {

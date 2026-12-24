@@ -1,6 +1,6 @@
 import crypto from 'crypto';
 import path from 'path';
-import type { Readable } from 'stream';
+import { Readable } from 'stream';
 import dotenv from 'dotenv';
 import { google } from 'googleapis';
 import type { OAuth2Client } from 'google-auth-library';
@@ -28,11 +28,16 @@ export const DRIVE_OAUTH_SCOPES = [
 
 export type DriveUiStatus =
   | 'NOT_CONNECTED'
+  | 'DISCONNECTED'
   | 'CONNECTING'
   | 'CONNECTED'
   | 'VERIFIED'
   | 'TOKEN_EXPIRED'
   | 'REAUTHORIZATION_REQUIRED'
+  | 'REFRESH_FAILED'
+  | 'DRIVE_PERMISSION_ERROR'
+  | 'QUOTA_EXCEEDED'
+  | 'DRIVE_API_UNAVAILABLE'
   | 'CONNECTION_FAILED';
 
 export type ReviewStatus =
@@ -61,11 +66,18 @@ export interface DriveOAuthConfigValidation {
 
 export interface DriveConnectionSummary {
   status: DriveUiStatus;
+  oauthStatus: DriveUiStatus;
   connected: boolean;
+  driveConnected: boolean;
+  driveApiVerified: boolean;
+  countsVisible: boolean;
   verified: boolean;
+  oauthRequired: boolean;
   configured: boolean;
   accountEmail: string | null;
+  accountId: string | null;
   accountName: string | null;
+  disconnectedMessage: string | null;
   adminId: number | null;
   adminUsername: string | null;
   oauthVerified: boolean;
@@ -79,7 +91,26 @@ export interface DriveConnectionSummary {
   connectedAt: string | null;
   lastVerifiedAt: string | null;
   lastSyncAt: string | null;
+  lastSuccessfulSyncAt: string | null;
+  lastPdfTestAt: string | null;
+  liveDriveScannedAt: string | null;
+  liveDrivePdfCount: number;
+  liveDrivePdfCountAvailable: boolean;
+  liveDriveStorageBytes: number | null;
+  accessiblePdfsCount: number;
+  inaccessiblePdfsCount: number;
+  accessibleFilesCount: number;
+  inaccessibleFilesCount: number;
   lastError: string | null;
+  cachedMetadata: {
+    totalRecords: number;
+    publishedRecords: number;
+    pendingReviewRecords: number;
+    approvedRecords: number;
+    rejectedRecords: number;
+    unavailableRecords: number;
+    cachedStorageBytes: number;
+  };
   counts: {
     drivePdfsDiscovered: number;
     synchronizedBooks: number;
@@ -90,17 +121,30 @@ export interface DriveConnectionSummary {
     failedSync: number;
     unavailableFiles: number;
   };
+  verifiedCounts: {
+    actualDrivePdfCount: number;
+    validMetadataCount: number;
+    pendingReviewCount: number;
+    publishedCount: number;
+    duplicateFilesCount: number;
+    missingDriveFilesCount: number;
+    invalidPdfCount: number;
+    standardsCoveredCount: number;
+  };
 }
 
 export interface DriveSyncResult {
   logId: number;
   status: 'SYNC_COMPLETED' | 'SYNC_FAILED';
+  accountEmail?: string | null;
   folderId: string;
   folderName: string;
   discoveredCount: number;
   insertedCount: number;
   updatedCount: number;
   unchangedCount: number;
+  duplicateCount: number;
+  invalidPdfCount: number;
   missingCount: number;
   failedCount: number;
   errors: string[];
@@ -473,11 +517,24 @@ export async function ensureDriveOAuthSchema(): Promise<void> {
     ALTER TABLE google_drive_connections ADD COLUMN IF NOT EXISTS drive_api_accessible BOOLEAN DEFAULT false;
     ALTER TABLE google_drive_connections ADD COLUMN IF NOT EXISTS folder_accessible BOOLEAN DEFAULT false;
     ALTER TABLE google_drive_connections ADD COLUMN IF NOT EXISTS last_verified_at TIMESTAMP WITH TIME ZONE;
+    ALTER TABLE google_drive_connections ADD COLUMN IF NOT EXISTS last_pdf_test_at TIMESTAMP WITH TIME ZONE;
+    ALTER TABLE google_drive_connections ADD COLUMN IF NOT EXISTS accessible_pdfs_count INTEGER DEFAULT 0;
+    ALTER TABLE google_drive_connections ADD COLUMN IF NOT EXISTS inaccessible_pdfs_count INTEGER DEFAULT 0;
+    ALTER TABLE google_drive_connections ADD COLUMN IF NOT EXISTS last_audit_summary JSONB;
+    ALTER TABLE google_drive_connections ADD COLUMN IF NOT EXISTS live_drive_pdf_count INTEGER;
+    ALTER TABLE google_drive_connections ADD COLUMN IF NOT EXISTS live_drive_storage_bytes BIGINT;
+    ALTER TABLE google_drive_connections ADD COLUMN IF NOT EXISTS live_drive_scanned_at TIMESTAMP WITH TIME ZONE;
+    ALTER TABLE google_drive_connections ADD COLUMN IF NOT EXISTS account_id VARCHAR(255);
+    ALTER TABLE google_drive_connections ADD COLUMN IF NOT EXISTS duplicate_files_count INTEGER DEFAULT 0;
+    ALTER TABLE google_drive_connections ADD COLUMN IF NOT EXISTS invalid_pdf_count INTEGER DEFAULT 0;
+    ALTER TABLE google_drive_connections ADD COLUMN IF NOT EXISTS missing_files_count INTEGER DEFAULT 0;
 
     CREATE TABLE IF NOT EXISTS google_drive_textbook_sync_logs (
       id SERIAL PRIMARY KEY,
       admin_id INTEGER,
       admin_username VARCHAR(150),
+      account_email VARCHAR(320),
+      account_id VARCHAR(255),
       folder_id VARCHAR(255),
       folder_name VARCHAR(255),
       status VARCHAR(40) NOT NULL DEFAULT 'SYNCING',
@@ -485,6 +542,8 @@ export async function ensureDriveOAuthSchema(): Promise<void> {
       inserted_count INTEGER NOT NULL DEFAULT 0,
       updated_count INTEGER NOT NULL DEFAULT 0,
       unchanged_count INTEGER NOT NULL DEFAULT 0,
+      duplicate_count INTEGER NOT NULL DEFAULT 0,
+      invalid_pdf_count INTEGER NOT NULL DEFAULT 0,
       missing_count INTEGER NOT NULL DEFAULT 0,
       failed_count INTEGER NOT NULL DEFAULT 0,
       error_details TEXT,
@@ -492,8 +551,18 @@ export async function ensureDriveOAuthSchema(): Promise<void> {
       completed_at TIMESTAMP WITH TIME ZONE
     );
 
+    ALTER TABLE google_drive_textbook_sync_logs ADD COLUMN IF NOT EXISTS account_email VARCHAR(320);
+    ALTER TABLE google_drive_textbook_sync_logs ADD COLUMN IF NOT EXISTS account_id VARCHAR(255);
+    ALTER TABLE google_drive_textbook_sync_logs ADD COLUMN IF NOT EXISTS duplicate_count INTEGER DEFAULT 0;
+    ALTER TABLE google_drive_textbook_sync_logs ADD COLUMN IF NOT EXISTS invalid_pdf_count INTEGER DEFAULT 0;
+
     ALTER TABLE textbooks ADD COLUMN IF NOT EXISTS google_drive_file_id VARCHAR(255);
     ALTER TABLE textbooks ADD COLUMN IF NOT EXISTS google_drive_parent_folder_id VARCHAR(255);
+    ALTER TABLE textbooks ADD COLUMN IF NOT EXISTS drive_account_email VARCHAR(320);
+    ALTER TABLE textbooks ADD COLUMN IF NOT EXISTS drive_account_id VARCHAR(255);
+    ALTER TABLE textbooks ADD COLUMN IF NOT EXISTS is_invalid_pdf BOOLEAN DEFAULT false;
+    ALTER TABLE textbooks ADD COLUMN IF NOT EXISTS cleanup_reason TEXT;
+    ALTER TABLE textbooks ADD COLUMN IF NOT EXISTS archived_at TIMESTAMP WITH TIME ZONE;
     ALTER TABLE textbooks ADD COLUMN IF NOT EXISTS volume VARCHAR(50);
     ALTER TABLE textbooks ADD COLUMN IF NOT EXISTS file_name TEXT;
     ALTER TABLE textbooks ADD COLUMN IF NOT EXISTS mime_type VARCHAR(120) DEFAULT 'application/pdf';
@@ -522,9 +591,14 @@ export async function ensureDriveOAuthSchema(): Promise<void> {
       created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
     );
 
-    CREATE UNIQUE INDEX IF NOT EXISTS idx_textbooks_drive_file_id_unique
-      ON textbooks (google_drive_file_id)
-      WHERE google_drive_file_id IS NOT NULL;
+    DROP INDEX IF EXISTS uq_textbooks_google_drive_file_id;
+    DROP INDEX IF EXISTS idx_textbooks_drive_file_id_unique;
+    CREATE UNIQUE INDEX IF NOT EXISTS uq_textbooks_account_drive_file_id
+      ON textbooks (LOWER(COALESCE(drive_account_email, '')), google_drive_file_id)
+      WHERE google_drive_file_id IS NOT NULL AND deleted_at IS NULL;
+    CREATE INDEX IF NOT EXISTS idx_textbooks_drive_account_email
+      ON textbooks (LOWER(drive_account_email))
+      WHERE deleted_at IS NULL;
   `);
 
   driveSchemaReady = true;
@@ -711,6 +785,7 @@ export async function handleDriveOAuthCallback(params: {
   const oauth2 = google.oauth2({ version: 'v2', auth: oauth2Client });
   const profileRes = await oauth2.userinfo.get();
   const email = cleanEnvValue(profileRes.data.email).toLowerCase();
+  const accountId = cleanEnvValue(profileRes.data.id) || email;
   const name = cleanEnvValue(profileRes.data.name) || null;
 
   if (!email) {
@@ -760,17 +835,18 @@ export async function handleDriveOAuthCallback(params: {
     await client.query('DELETE FROM google_drive_connections');
     await client.query(
       `INSERT INTO google_drive_connections (
-         admin_id, admin_username, account_email, account_name,
+         admin_id, admin_username, account_email, account_id, account_name,
          encrypted_refresh_token, refresh_token_iv, refresh_token_auth_tag,
          encrypted_access_token, access_token_iv, access_token_auth_tag,
          token_expiry, scope, folder_id, folder_name, connection_status,
          drive_api_accessible, folder_accessible, last_error,
          connected_at, updated_at
-       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,'CONNECTED',false,false,NULL,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`,
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,'CONNECTED',false,false,NULL,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`,
       [
         adminId,
         adminUsername,
         email,
+        accountId,
         name,
         encRefresh.ciphertext,
         encRefresh.iv,
@@ -804,9 +880,13 @@ export async function handleDriveOAuthCallback(params: {
   return { email, name, frontendOrigin, verified };
 }
 
+// Single in-flight token refresh promise so concurrent PDF requests coalesce cleanly
+let inFlightDriveRefresh: Promise<{ accessToken: string | undefined; credentials: any }> | null = null;
+
 export async function getAuthenticatedDriveClient(options?: {
   oauthClientFactory?: (redirectUri: string) => OAuth2Client;
-}): Promise<{ client: OAuth2Client; connection: any }> {
+  forceRefresh?: boolean;
+}): Promise<{ client: OAuth2Client; connection: any; accessToken?: string }> {
   await ensureDriveOAuthSchema();
 
   const res = await pool.query(
@@ -815,7 +895,7 @@ export async function getAuthenticatedDriveClient(options?: {
   if (res.rows.length === 0) {
     const err: any = new Error('Google Drive is not connected. Click "Connect Google Drive" to authorize.');
     err.statusCode = 401;
-    err.uiStatus = 'NOT_CONNECTED';
+    err.uiStatus = 'REAUTHORIZATION_REQUIRED';
     throw err;
   }
 
@@ -830,6 +910,9 @@ export async function getAuthenticatedDriveClient(options?: {
       conn.refresh_token_auth_tag
     );
     refreshToken = decryptedRefresh.plaintext;
+    if (!refreshToken || !refreshToken.trim()) {
+      throw new Error('Refresh token missing.');
+    }
     // If GOOGLE_TOKEN_ENCRYPTION_KEY is explicitly configured, migrate to it;
     // otherwise preserve the matched key so shared DB stays readable across environments.
     persistEncryptionKey = cleanEnvValue(process.env.GOOGLE_TOKEN_ENCRYPTION_KEY)
@@ -846,7 +929,7 @@ export async function getAuthenticatedDriveClient(options?: {
         : undefined;
   } catch {
     const err: any = new Error(
-      'Google Drive authorization needs to be renewed (stored token encryption key mismatch). Click "Connect Google Drive" in Admin Panel → Google Drive to reconnect.'
+      'Google Drive authorization needs to be renewed (stored token invalid or encryption key mismatch). Click "Connect Google Drive" in Admin Panel → Google Drive to reconnect.'
     );
     err.statusCode = 401;
     err.uiStatus = 'REAUTHORIZATION_REQUIRED';
@@ -854,90 +937,570 @@ export async function getAuthenticatedDriveClient(options?: {
   }
 
   const cfg = validateDriveOAuthConfig();
+  if (!cfg.valid) {
+    const err: any = new Error(`Google Drive OAuth configuration invalid: ${cfg.errors.join(' ')}`);
+    err.statusCode = 500;
+    err.uiStatus = 'REFRESH_FAILED';
+    throw err;
+  }
+
   const oauth2Client = options?.oauthClientFactory
     ? options.oauthClientFactory(cfg.redirectUri)
     : createDriveOAuth2Client(cfg.redirectUri);
 
   oauth2Client.setCredentials({
     refresh_token: refreshToken,
-    access_token: accessToken,
-    expiry_date: conn.token_expiry ? Number(conn.token_expiry) : undefined,
+    access_token: options?.forceRefresh ? undefined : accessToken,
+    expiry_date: options?.forceRefresh ? undefined : conn.token_expiry ? Number(conn.token_expiry) : undefined,
   });
 
   const expiryMs = conn.token_expiry ? Number(conn.token_expiry) : 0;
-  const needsRefresh = !accessToken || !expiryMs || expiryMs <= Date.now() + 2 * 60 * 1000;
+  const needsRefresh =
+    Boolean(options?.forceRefresh) ||
+    !accessToken ||
+    !expiryMs ||
+    expiryMs <= Date.now() + 2 * 60 * 1000;
 
   if (needsRefresh) {
-    try {
-      const refreshed = await oauth2Client.refreshAccessToken();
-      const newCreds = refreshed.credentials;
-      const newAccess = newCreds.access_token
-        ? encryptTokenValue(newCreds.access_token, persistEncryptionKey)
-        : null;
-      const newRefresh = newCreds.refresh_token
-        ? encryptTokenValue(newCreds.refresh_token, persistEncryptionKey)
-        : encryptTokenValue(refreshToken, persistEncryptionKey);
+    const runRefresh = async () => {
+      try {
+        const refreshed = await oauth2Client.refreshAccessToken();
+        const newCreds = refreshed.credentials;
+        if (!newCreds.access_token) {
+          throw new Error('Google OAuth refresh returned no access_token.');
+        }
+        const newAccess = encryptTokenValue(newCreds.access_token, persistEncryptionKey);
+        const newRefresh = newCreds.refresh_token
+          ? encryptTokenValue(newCreds.refresh_token, persistEncryptionKey)
+          : encryptTokenValue(refreshToken, persistEncryptionKey);
 
-      await pool.query(
+        await pool.query(
+          `UPDATE google_drive_connections
+           SET encrypted_access_token = COALESCE($1, encrypted_access_token),
+               access_token_iv = COALESCE($2, access_token_iv),
+               access_token_auth_tag = COALESCE($3, access_token_auth_tag),
+               encrypted_refresh_token = COALESCE($4, encrypted_refresh_token),
+               refresh_token_iv = COALESCE($5, refresh_token_iv),
+               refresh_token_auth_tag = COALESCE($6, refresh_token_auth_tag),
+               token_expiry = COALESCE($7, token_expiry),
+               connection_status = CASE WHEN drive_api_accessible THEN 'VERIFIED' ELSE 'CONNECTED' END,
+               last_error = NULL,
+               updated_at = CURRENT_TIMESTAMP
+           WHERE id = $8`,
+          [
+            newAccess.ciphertext,
+            newAccess.iv,
+            newAccess.authTag,
+            newRefresh.ciphertext,
+            newRefresh.iv,
+            newRefresh.authTag,
+            newCreds.expiry_date || Date.now() + 55 * 60 * 1000,
+            conn.id,
+          ]
+        );
+        return { accessToken: newCreds.access_token, credentials: newCreds };
+      } catch (refreshErr: any) {
+        const msg = String(
+          refreshErr?.response?.data?.error_description ||
+            refreshErr?.response?.data?.error ||
+            refreshErr?.message ||
+            'Token refresh failed'
+        );
+        const isRevoked = /invalid_grant|revoked|unauthorized_client|deleted_client/i.test(msg);
+        const isExpired = /expired/i.test(msg);
+        const nextStatus: DriveUiStatus = isRevoked
+          ? 'REAUTHORIZATION_REQUIRED'
+          : isExpired
+          ? 'TOKEN_EXPIRED'
+          : 'REFRESH_FAILED';
+
+        await pool.query(
+          `UPDATE google_drive_connections
+           SET connection_status = $1,
+               drive_api_accessible = false,
+               last_error = $2,
+               updated_at = CURRENT_TIMESTAMP
+           WHERE id = $3`,
+          [nextStatus, mapGoogleOAuthErrorToDiagnostic(msg, cfg.redirectUri), conn.id]
+        );
+
+        const err: any = new Error(mapGoogleOAuthErrorToDiagnostic(msg, cfg.redirectUri));
+        err.statusCode = 401;
+        err.uiStatus = nextStatus;
+        throw err;
+      }
+    };
+
+    // Coalesce concurrent refresh requests when using standard client factory
+    let refreshedResult: { accessToken: string | undefined; credentials: any };
+    if (!options?.oauthClientFactory) {
+      if (!inFlightDriveRefresh) {
+        inFlightDriveRefresh = runRefresh().finally(() => {
+          inFlightDriveRefresh = null;
+        });
+      }
+      refreshedResult = await inFlightDriveRefresh;
+    } else {
+      refreshedResult = await runRefresh();
+    }
+
+    oauth2Client.setCredentials({
+      refresh_token: refreshedResult.credentials.refresh_token || refreshToken,
+      access_token: refreshedResult.accessToken,
+      expiry_date: refreshedResult.credentials.expiry_date,
+    });
+    accessToken = refreshedResult.accessToken;
+  }
+
+  return { client: oauth2Client, connection: conn, accessToken };
+}
+
+/**
+ * Executes a Drive API operation with automatic single-retry on HTTP 401 (expired/revoked access token)
+ * and prevents infinite retry loops.
+ */
+export async function executeWithDriveAuthRetry<T>(
+  operation: (ctx: { client: OAuth2Client; accessToken: string; connection: any }) => Promise<T>,
+  options?: { oauthClientFactory?: (redirectUri: string) => OAuth2Client }
+): Promise<T> {
+  const firstCtx = await getAuthenticatedDriveClient(options);
+  const firstToken =
+    firstCtx.accessToken ||
+    (await firstCtx.client.getAccessToken().catch(() => ({ token: null })))?.token ||
+    '';
+
+  try {
+    return await operation({ client: firstCtx.client, accessToken: firstToken, connection: firstCtx.connection });
+  } catch (err: any) {
+    const httpStatus = Number(err?.response?.status || err?.statusCode || err?.status || err?.code || 0);
+    const errMsg = String(err?.message || '').toLowerCase();
+    const isUnauthorized =
+      httpStatus === 401 ||
+      /invalid_token|invalid credentials|unauthorized|token expired|unauthenticated/i.test(errMsg);
+
+    if (!isUnauthorized) {
+      throw err;
+    }
+
+    // Retry ONCE after forcing a clean token refresh (no infinite loops)
+    const refreshedCtx = await getAuthenticatedDriveClient({
+      ...options,
+      forceRefresh: true,
+    });
+    const refreshedToken =
+      refreshedCtx.accessToken ||
+      (await refreshedCtx.client.getAccessToken().catch(() => ({ token: null })))?.token ||
+      '';
+    return await operation({
+      client: refreshedCtx.client,
+      accessToken: refreshedToken,
+      connection: refreshedCtx.connection,
+    });
+  }
+}
+
+export async function getConnectedDriveAccountIdentity(): Promise<{
+  connected: boolean;
+  driveApiVerified: boolean;
+  folderAccessible: boolean;
+  accountEmail: string | null;
+  accountId: string | null;
+  connectionStatus: DriveUiStatus;
+}> {
+  await ensureDriveOAuthSchema();
+  const res = await pool.query(
+    `SELECT account_email, account_id, connection_status,
+            COALESCE(drive_api_accessible, false) AS drive_api_accessible,
+            COALESCE(folder_accessible, false) AS folder_accessible
+     FROM google_drive_connections
+     ORDER BY updated_at DESC LIMIT 1`
+  );
+  if (res.rows.length === 0) {
+    return {
+      connected: false,
+      driveApiVerified: false,
+      folderAccessible: false,
+      accountEmail: null,
+      accountId: null,
+      connectionStatus: 'NOT_CONNECTED',
+    };
+  }
+  const row = res.rows[0];
+  const st = String(row.connection_status || 'CONNECTED').toUpperCase() as DriveUiStatus;
+  const oauthActive = ['CONNECTED', 'VERIFIED'].includes(st);
+  const folderAccessible = Boolean(row.folder_accessible);
+  const driveApiVerified = Boolean(oauthActive && row.drive_api_accessible && folderAccessible);
+  return {
+    connected: driveApiVerified,
+    driveApiVerified,
+    folderAccessible,
+    accountEmail: row.account_email ? String(row.account_email).trim().toLowerCase() : null,
+    accountId: row.account_id ? String(row.account_id).trim() : null,
+    connectionStatus: oauthActive && row.drive_api_accessible && !folderAccessible ? 'DRIVE_PERMISSION_ERROR' : st,
+  };
+}
+
+export async function withDriveApiRetry<T>(
+  operation: () => Promise<T>,
+  options?: {
+    maxAttempts?: number;
+    baseDelayMs?: number;
+    maxDelayMs?: number;
+    sleepFn?: (ms: number) => Promise<void>;
+  }
+): Promise<T> {
+  const maxAttempts = Math.max(1, options?.maxAttempts ?? 4);
+  const baseDelayMs = Math.max(10, options?.baseDelayMs ?? 400);
+  const maxDelayMs = Math.max(baseDelayMs, options?.maxDelayMs ?? 10_000);
+  const sleep = options?.sleepFn ?? ((ms: number) => new Promise((r) => setTimeout(r, ms)));
+
+  let lastErr: any;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return await operation();
+    } catch (err: any) {
+      lastErr = err;
+      const status = Number(err?.response?.status || err?.statusCode || err?.status || 0);
+      const reason = String(err?.response?.data?.error?.errors?.[0]?.reason || '').toLowerCase();
+      const msg = String(err?.response?.data?.error?.message || err?.message || '').toLowerCase();
+
+      const isQuotaOrRateLimit =
+        status === 429 ||
+        (status === 403 && /ratelimit|quota|userratelimit/i.test(`${reason} ${msg}`)) ||
+        /rate\s*limit|too many requests|quota exceeded/i.test(msg);
+      const isTransient =
+        isQuotaOrRateLimit ||
+        [500, 502, 503, 504].includes(status) ||
+        /econnreset|etimedout|econnrefused|socket hang up|fetch failed|timeout|temporarily unavailable/i.test(msg);
+
+      if (!isTransient || attempt >= maxAttempts) {
+        throw err;
+      }
+
+      const retryAfterRaw = err?.response?.headers?.['retry-after'];
+      const retryAfterSec = retryAfterRaw ? Number(retryAfterRaw) : NaN;
+      const expDelay = Math.min(maxDelayMs, baseDelayMs * Math.pow(2, attempt - 1));
+      const jitter = Math.floor(Math.random() * Math.min(250, Math.max(10, Math.floor(expDelay * 0.25))));
+      const waitMs = Number.isFinite(retryAfterSec) && retryAfterSec > 0
+        ? Math.min(maxDelayMs, retryAfterSec * 1000)
+        : expDelay + jitter;
+
+      await sleep(waitMs);
+    }
+  }
+  throw lastErr;
+}
+
+export function classifyDriveApiErrorForHttp(err: any): {
+  statusCode: number;
+  uiStatus: DriveUiStatus;
+  errorCategory: string;
+  message: string;
+  transient?: boolean;
+} {
+  if (err?.uiStatus && err?.statusCode) {
+    return {
+      statusCode: Number(err.statusCode),
+      uiStatus: err.uiStatus as DriveUiStatus,
+      errorCategory: String(err.uiStatus),
+      message: String(err.message || 'Google Drive error.'),
+      transient: ['QUOTA_EXCEEDED', 'DRIVE_API_UNAVAILABLE'].includes(String(err.uiStatus)),
+    };
+  }
+  const status = Number(err?.response?.status || err?.statusCode || err?.status || 0);
+  const reason = String(err?.response?.data?.error?.errors?.[0]?.reason || '').toLowerCase();
+  const rawMsg = String(
+    err?.response?.data?.error?.message ||
+      err?.response?.data?.error_description ||
+      (typeof err?.response?.data?.error === 'string' ? err.response.data.error : '') ||
+      err?.message ||
+      'Google Drive request failed.'
+  );
+  const lower = rawMsg.toLowerCase();
+
+  if (status === 429 || (status === 403 && /ratelimit|quota|userratelimit/i.test(`${reason} ${lower}`)) || /quota exceeded|rate limit|too many requests/i.test(lower)) {
+    return {
+      statusCode: 429,
+      uiStatus: 'QUOTA_EXCEEDED',
+      errorCategory: 'QUOTA_EXCEEDED',
+      message: `Google Drive API quota exceeded: ${rawMsg}`,
+      transient: true,
+    };
+  }
+  if (status === 401 || /invalid_grant|token has been expired or revoked|unauthorized/i.test(lower)) {
+    const isRevoked = /invalid_grant|revoked/i.test(lower);
+    return {
+      statusCode: 401,
+      uiStatus: isRevoked ? 'REAUTHORIZATION_REQUIRED' : 'TOKEN_EXPIRED',
+      errorCategory: isRevoked ? 'REAUTHORIZATION_REQUIRED' : 'TOKEN_EXPIRED',
+      message: rawMsg,
+      transient: false,
+    };
+  }
+  if (status === 403 || /insufficientpermissions|cannotdownloadfile|forbidden|permission/i.test(lower)) {
+    return {
+      statusCode: 403,
+      uiStatus: 'DRIVE_PERMISSION_ERROR',
+      errorCategory: 'PERMISSION_DENIED',
+      message: `Google Drive permission denied: ${rawMsg}`,
+      transient: false,
+    };
+  }
+  if (status === 404 || /file not found|notfound/i.test(lower)) {
+    return {
+      statusCode: 404,
+      uiStatus: 'CONNECTION_FAILED',
+      errorCategory: 'MISSING_FILE',
+      message: `PDF file not found in Google Drive: ${rawMsg}`,
+      transient: false,
+    };
+  }
+  if ([500, 502, 503, 504].includes(status) || /timeout|timedout|etimedout|aborted|econn|enotfound|fetch failed/i.test(lower)) {
+    return {
+      statusCode: 503,
+      uiStatus: 'DRIVE_API_UNAVAILABLE',
+      errorCategory: 'DRIVE_API_UNAVAILABLE',
+      message: `Google Drive API temporarily unavailable: ${rawMsg}`,
+      transient: true,
+    };
+  }
+  return {
+    statusCode: status >= 400 && status < 600 ? status : 502,
+    uiStatus: 'CONNECTION_FAILED',
+    errorCategory: 'API_ERROR',
+    message: rawMsg,
+    transient: false,
+  };
+}
+
+export interface LiveDrivePdfScanResult {
+  folderId: string;
+  folderName: string;
+  accountEmail: string | null;
+  accountId: string | null;
+  foldersScanned: number;
+  liveDrivePdfCount: number;
+  duplicateFilesCount: number;
+  invalidPdfCount: number;
+  liveDriveStorageBytes: number;
+  accessibleFilesCount: number;
+  inaccessibleFilesCount: number;
+  files: DiscoveredDrivePdf[];
+  scannedAt: string;
+}
+
+/**
+ * Queries the real Google Drive API v3 (recursive BFS with full nextPageToken pagination)
+ * to discover ONLY non-trashed PDF files (`mimeType = 'application/pdf'`), deduplicated by `file.id`.
+ * Never includes folders, Google Docs/Sheets/Slides, non-PDF files, or trashed files.
+ */
+export async function listLiveDriveFolderPdfs(options?: {
+  folderId?: string;
+  folderName?: string;
+  discoveredPdfsOverride?: DiscoveredDrivePdf[];
+  accountEmailOverride?: string;
+  persistStats?: boolean;
+}): Promise<LiveDrivePdfScanResult> {
+  await ensureDriveOAuthSchema();
+
+  const targetFolderName =
+    cleanEnvValue(options?.folderName) ||
+    cleanEnvValue(process.env.GOOGLE_DRIVE_TEXTBOOKS_FOLDER_NAME) ||
+    DEFAULT_TEXTBOOKS_FOLDER_NAME;
+
+  let folderId =
+    cleanEnvValue(options?.folderId) ||
+    cleanEnvValue(process.env.GOOGLE_DRIVE_TEXTBOOKS_FOLDER_ID) ||
+    '';
+
+  const seenFileIds = new Set<string>();
+  const files: DiscoveredDrivePdf[] = [];
+  let foldersScanned = 1;
+  let liveDriveStorageBytes = 0;
+  let accessibleFilesCount = 0;
+  let inaccessibleFilesCount = 0;
+  let duplicateFilesCount = 0;
+  let invalidPdfCount = 0;
+
+  if (options?.discoveredPdfsOverride) {
+    const connIdent = await getConnectedDriveAccountIdentity();
+    const effectiveEmail =
+      cleanEnvValue(options.accountEmailOverride).toLowerCase() || connIdent.accountEmail || null;
+    for (const f of options.discoveredPdfsOverride) {
+      if (!f?.id || !f?.name) continue;
+      if (seenFileIds.has(f.id)) {
+        duplicateFilesCount += 1;
+        continue;
+      }
+      const isPdf = f.mimeType === 'application/pdf' && f.name.toLowerCase().endsWith('.pdf');
+      if (!isPdf) {
+        invalidPdfCount += 1;
+        continue;
+      }
+      seenFileIds.add(f.id);
+      const size = Math.max(0, Number(f.size || 0));
+      files.push({
+        id: f.id,
+        name: f.name,
+        mimeType: 'application/pdf',
+        size,
+        modifiedTime: f.modifiedTime || null,
+        parentFolderId: f.parentFolderId || null,
+        folderSegments: f.folderSegments || [targetFolderName],
+      });
+      liveDriveStorageBytes += size;
+      accessibleFilesCount += 1;
+    }
+    return {
+      folderId: folderId || 'mock_root_folder',
+      folderName: targetFolderName,
+      accountEmail: effectiveEmail,
+      accountId: connIdent.accountId || effectiveEmail,
+      foldersScanned,
+      liveDrivePdfCount: files.length,
+      duplicateFilesCount,
+      invalidPdfCount,
+      liveDriveStorageBytes,
+      accessibleFilesCount,
+      inaccessibleFilesCount,
+      files,
+      scannedAt: new Date().toISOString(),
+    };
+  }
+
+  const { client, connection } = await getAuthenticatedDriveClient();
+  const drive = google.drive({ version: 'v3', auth: client });
+
+  if (!folderId && connection.folder_id && (!options?.folderName || options.folderName === connection.folder_name)) {
+    folderId = connection.folder_id;
+  }
+  if (!folderId) {
+    const escaped = targetFolderName.replace(/'/g, "\\'");
+    const folderRes = await withDriveApiRetry(() =>
+      drive.files.list({
+        q: `name = '${escaped}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false`,
+        fields: 'files(id, name)',
+        pageSize: 10,
+        supportsAllDrives: true,
+        includeItemsFromAllDrives: true,
+      })
+    );
+    const match = folderRes.data.files?.[0];
+    if (!match?.id) {
+      throw new Error(
+        `Google Drive folder "${targetFolderName}" was not found. Select a folder from the folder picker or create/share "${targetFolderName}" in ${connection.account_email}.`
+      );
+    }
+    folderId = match.id;
+  }
+
+  const queue: Array<{ id: string; segments: string[] }> = [{ id: folderId, segments: [targetFolderName] }];
+  const visitedFolders = new Set<string>([folderId]);
+  foldersScanned = 0;
+
+  while (queue.length > 0) {
+    const current = queue.shift()!;
+    foldersScanned += 1;
+    let pageToken: string | undefined;
+    do {
+      const listRes = await withDriveApiRetry(() =>
+        drive.files.list({
+          q: `'${current.id}' in parents and trashed = false`,
+          fields: 'nextPageToken, files(id, name, mimeType, size, modifiedTime, parents, trashed, capabilities(canDownload))',
+          pageSize: 1000,
+          pageToken,
+          supportsAllDrives: true,
+          includeItemsFromAllDrives: true,
+        })
+      );
+      for (const f of listRes.data.files || []) {
+        if (!f.id || !f.name || f.trashed) continue;
+        if (f.mimeType === 'application/vnd.google-apps.folder') {
+          if (!visitedFolders.has(f.id)) {
+            visitedFolders.add(f.id);
+            queue.push({ id: f.id, segments: [...current.segments, f.name] });
+          }
+        } else if (f.mimeType === 'application/pdf') {
+          if (seenFileIds.has(f.id)) {
+            duplicateFilesCount += 1;
+            continue;
+          }
+          seenFileIds.add(f.id);
+          const size = Math.max(0, Number(f.size || 0));
+          const canDownload = f.capabilities?.canDownload !== false;
+          if (canDownload) accessibleFilesCount += 1;
+          else inaccessibleFilesCount += 1;
+          liveDriveStorageBytes += size;
+          files.push({
+            id: f.id,
+            name: f.name,
+            mimeType: 'application/pdf',
+            size,
+            modifiedTime: f.modifiedTime || null,
+            parentFolderId: f.parents?.[0] || current.id,
+            folderSegments: current.segments,
+          });
+        } else {
+          invalidPdfCount += 1;
+        }
+      }
+      pageToken = listRes.data.nextPageToken || undefined;
+    } while (pageToken);
+  }
+
+  const scannedAt = new Date().toISOString();
+  if (options?.persistStats !== false && connection?.id) {
+    await pool
+      .query(
         `UPDATE google_drive_connections
-         SET encrypted_access_token = COALESCE($1, encrypted_access_token),
-             access_token_iv = COALESCE($2, access_token_iv),
-             access_token_auth_tag = COALESCE($3, access_token_auth_tag),
-             encrypted_refresh_token = COALESCE($4, encrypted_refresh_token),
-             refresh_token_iv = COALESCE($5, refresh_token_iv),
-             refresh_token_auth_tag = COALESCE($6, refresh_token_auth_tag),
-             token_expiry = COALESCE($7, token_expiry),
-             connection_status = CASE WHEN drive_api_accessible THEN 'VERIFIED' ELSE 'CONNECTED' END,
-             last_error = NULL,
+         SET folder_id = COALESCE($1, folder_id),
+             folder_accessible = true,
+             live_drive_pdf_count = $2,
+             live_drive_storage_bytes = $3,
+             accessible_pdfs_count = $4,
+             inaccessible_pdfs_count = $5,
+             duplicate_files_count = $6,
+             invalid_pdf_count = $7,
+             live_drive_scanned_at = CURRENT_TIMESTAMP,
              updated_at = CURRENT_TIMESTAMP
          WHERE id = $8`,
         [
-          newAccess?.ciphertext || null,
-          newAccess?.iv || null,
-          newAccess?.authTag || null,
-          newRefresh?.ciphertext || null,
-          newRefresh?.iv || null,
-          newRefresh?.authTag || null,
-          newCreds.expiry_date || null,
-          conn.id,
+          folderId,
+          files.length,
+          liveDriveStorageBytes,
+          accessibleFilesCount,
+          inaccessibleFilesCount,
+          duplicateFilesCount,
+          invalidPdfCount,
+          connection.id,
         ]
-      );
-      oauth2Client.setCredentials(newCreds);
-    } catch (refreshErr: any) {
-      const msg = String(
-        refreshErr?.response?.data?.error_description ||
-          refreshErr?.response?.data?.error ||
-          refreshErr?.message ||
-          'Token refresh failed'
-      );
-      const isRevoked = /invalid_grant|revoked|expired/i.test(msg);
-      const nextStatus: DriveUiStatus = isRevoked ? 'REAUTHORIZATION_REQUIRED' : 'TOKEN_EXPIRED';
-
-      await pool.query(
-        `UPDATE google_drive_connections
-         SET connection_status = $1,
-             drive_api_accessible = false,
-             last_error = $2,
-             updated_at = CURRENT_TIMESTAMP
-         WHERE id = $3`,
-        [nextStatus, mapGoogleOAuthErrorToDiagnostic(msg, cfg.redirectUri), conn.id]
-      );
-
-      const err: any = new Error(mapGoogleOAuthErrorToDiagnostic(msg, cfg.redirectUri));
-      err.statusCode = 401;
-      err.uiStatus = nextStatus;
-      throw err;
-    }
+      )
+      .catch(() => {});
   }
 
-  return { client: oauth2Client, connection: conn };
+  return {
+    folderId,
+    folderName: targetFolderName,
+    accountEmail: connection?.account_email ? String(connection.account_email).toLowerCase() : null,
+    accountId: connection?.account_id || connection?.account_email || null,
+    foldersScanned,
+    liveDrivePdfCount: files.length,
+    duplicateFilesCount,
+    invalidPdfCount,
+    liveDriveStorageBytes,
+    accessibleFilesCount,
+    inaccessibleFilesCount,
+    files,
+    scannedAt,
+  };
 }
 
 /**
  * Performs a real authenticated Google Drive API v3 verification request:
  * 1) Confirms Drive API is accessible and checks authenticated email
  * 2) Checks whether the configured textbook folder is accessible
- * 3) Marks connection_status = 'VERIFIED' only when live Drive API call succeeds.
+ * 3) Counts live PDFs and storage bytes when folder is accessible
+ * 4) Marks connection_status = 'VERIFIED' only when live Drive API call succeeds.
  */
 export async function verifyLiveDriveConnection(reqHostHint?: string): Promise<DriveConnectionSummary> {
   await ensureDriveOAuthSchema();
@@ -946,9 +1509,10 @@ export async function verifyLiveDriveConnection(reqHostHint?: string): Promise<D
   const drive = google.drive({ version: 'v3', auth: client });
 
   try {
-    const aboutRes = await drive.about.get({ fields: 'user(emailAddress,displayName)' });
+    const aboutRes = await withDriveApiRetry(() => drive.about.get({ fields: 'user(emailAddress,displayName)' }));
     const driveEmail = cleanEnvValue(aboutRes.data.user?.emailAddress).toLowerCase() || connection.account_email;
     const driveName = cleanEnvValue(aboutRes.data.user?.displayName) || connection.account_name;
+    const driveAccountId = cleanEnvValue((aboutRes.data.user as any)?.permissionId) || connection.account_id || driveEmail;
 
     let folderId: string | null = connection.folder_id || cleanEnvValue(process.env.GOOGLE_DRIVE_TEXTBOOKS_FOLDER_ID) || null;
     const folderName: string = connection.folder_name || cleanEnvValue(process.env.GOOGLE_DRIVE_TEXTBOOKS_FOLDER_NAME) || DEFAULT_TEXTBOOKS_FOLDER_NAME;
@@ -956,24 +1520,28 @@ export async function verifyLiveDriveConnection(reqHostHint?: string): Promise<D
 
     if (folderId) {
       try {
-        const fMeta = await drive.files.get({
-          fileId: folderId,
-          fields: 'id, name, trashed',
-          supportsAllDrives: true,
-        });
+        const fMeta = await withDriveApiRetry(() =>
+          drive.files.get({
+            fileId: folderId!,
+            fields: 'id, name, trashed',
+            supportsAllDrives: true,
+          })
+        );
         folderAccessible = Boolean(fMeta.data.id && !fMeta.data.trashed);
       } catch {
         folderAccessible = false;
       }
     } else {
       const escaped = folderName.replace(/'/g, "\\'");
-      const folderSearch = await drive.files.list({
-        q: `name = '${escaped}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false`,
-        fields: 'files(id, name)',
-        pageSize: 5,
-        supportsAllDrives: true,
-        includeItemsFromAllDrives: true,
-      });
+      const folderSearch = await withDriveApiRetry(() =>
+        drive.files.list({
+          q: `name = '${escaped}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false`,
+          fields: 'files(id, name)',
+          pageSize: 5,
+          supportsAllDrives: true,
+          includeItemsFromAllDrives: true,
+        })
+      );
       const found = folderSearch.data.files?.[0];
       if (found?.id) {
         folderId = found.id;
@@ -984,27 +1552,47 @@ export async function verifyLiveDriveConnection(reqHostHint?: string): Promise<D
     await pool.query(
       `UPDATE google_drive_connections
        SET account_email = $1,
-           account_name = $2,
-           folder_id = COALESCE($3, folder_id),
+           account_id = COALESCE($2, account_id),
+           account_name = $3,
+           folder_id = COALESCE($4, folder_id),
            connection_status = 'VERIFIED',
            drive_api_accessible = true,
-           folder_accessible = $4,
+           folder_accessible = $5,
            last_verified_at = CURRENT_TIMESTAMP,
            last_error = NULL,
            updated_at = CURRENT_TIMESTAMP
-       WHERE id = $5`,
-      [driveEmail, driveName, folderId, folderAccessible, connection.id]
+       WHERE id = $6`,
+      [driveEmail, driveAccountId, driveName, folderId, folderAccessible, connection.id]
     );
+
+    if (folderAccessible && folderId) {
+      await listLiveDriveFolderPdfs({ folderId, folderName, persistStats: true }).catch(() => {});
+    } else {
+      await pool
+        .query(
+          `UPDATE google_drive_connections
+           SET live_drive_pdf_count = 0,
+               live_drive_storage_bytes = NULL,
+               live_drive_scanned_at = NULL,
+               updated_at = CURRENT_TIMESTAMP
+           WHERE id = $1`,
+          [connection.id]
+        )
+        .catch(() => {});
+    }
   } catch (verifyErr: any) {
-    const errMsg = verifyErr?.response?.data?.error?.message || verifyErr?.message || 'Drive API verification failed.';
+    const classified = classifyDriveApiErrorForHttp(verifyErr);
     await pool.query(
       `UPDATE google_drive_connections
-       SET connection_status = 'CONNECTION_FAILED',
+       SET connection_status = $1,
            drive_api_accessible = false,
-           last_error = $1,
+           live_drive_pdf_count = 0,
+           live_drive_storage_bytes = NULL,
+           live_drive_scanned_at = NULL,
+           last_error = $2,
            updated_at = CURRENT_TIMESTAMP
-       WHERE id = $2`,
-      [errMsg, connection.id]
+       WHERE id = $3`,
+      [classified.uiStatus, classified.message, connection.id]
     );
   }
 
@@ -1136,7 +1724,10 @@ export async function syncDriveTextbooksMetadata(params: {
   folderId?: string;
   folderName?: string;
   discoveredPdfsOverride?: DiscoveredDrivePdf[];
+  accountEmailOverride?: string;
+  accountIdOverride?: string;
   folderIdOverride?: string;
+  reconcileMissingPrefix?: string;
 }): Promise<DriveSyncResult> {
   await ensureDriveOAuthSchema();
 
@@ -1145,11 +1736,17 @@ export async function syncDriveTextbooksMetadata(params: {
     cleanEnvValue(process.env.GOOGLE_DRIVE_TEXTBOOKS_FOLDER_NAME) ||
     DEFAULT_TEXTBOOKS_FOLDER_NAME;
 
+  const connIdent = await getConnectedDriveAccountIdentity();
+  const activeAccountEmail =
+    cleanEnvValue(params.accountEmailOverride).toLowerCase() || connIdent.accountEmail || null;
+  const activeAccountId =
+    cleanEnvValue(params.accountIdOverride) || connIdent.accountId || activeAccountEmail || null;
+
   const logIns = await pool.query(
-    `INSERT INTO google_drive_textbook_sync_logs (admin_id, admin_username, folder_name, status)
-     VALUES ($1, $2, $3, 'SYNCING')
+    `INSERT INTO google_drive_textbook_sync_logs (admin_id, admin_username, account_email, account_id, folder_name, status)
+     VALUES ($1, $2, $3, $4, $5, 'SYNCING')
      RETURNING id`,
-    [params.adminId, params.adminUsername, targetFolderName]
+    [params.adminId, params.adminUsername, activeAccountEmail, activeAccountId, targetFolderName]
   );
   const logId = Number(logIns.rows[0].id);
 
@@ -1162,76 +1759,43 @@ export async function syncDriveTextbooksMetadata(params: {
 
   try {
     let discovered: DiscoveredDrivePdf[] = [];
+    let resolvedEmail = activeAccountEmail;
+    let resolvedAccountId = activeAccountId;
+    let duplicateCount = 0;
+    let invalidPdfCount = 0;
 
     if (params.discoveredPdfsOverride) {
-      discovered = params.discoveredPdfsOverride.filter(
-        (f) => f.mimeType === 'application/pdf' || f.name.toLowerCase().endsWith('.pdf')
-      );
+      const scanSeen = new Set<string>();
+      for (const f of params.discoveredPdfsOverride) {
+        if (!f?.id || !f?.name) {
+          invalidPdfCount += 1;
+          continue;
+        }
+        if (scanSeen.has(f.id)) {
+          duplicateCount += 1;
+          continue;
+        }
+        const isPdf = f.mimeType === 'application/pdf' && f.name.toLowerCase().endsWith('.pdf');
+        if (!isPdf) {
+          invalidPdfCount += 1;
+          continue;
+        }
+        scanSeen.add(f.id);
+        discovered.push(f);
+      }
       folderId = folderId || 'mock_root_folder';
     } else {
-      const { client, connection } = await getAuthenticatedDriveClient();
-      const drive = google.drive({ version: 'v3', auth: client });
-
-      // 1. Resolve target root folder
-      if (!folderId && connection.folder_id && (!params.folderName || params.folderName === connection.folder_name)) {
-        folderId = connection.folder_id;
-      }
-      if (!folderId) {
-        const escaped = targetFolderName.replace(/'/g, "\\'");
-        const folderRes = await drive.files.list({
-          q: `name = '${escaped}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false`,
-          fields: 'files(id, name)',
-          pageSize: 10,
-          supportsAllDrives: true,
-          includeItemsFromAllDrives: true,
-        });
-        const match = folderRes.data.files?.[0];
-        if (!match?.id) {
-          throw new Error(
-            `Google Drive folder "${targetFolderName}" was not found. Select a folder from the folder picker or create/share "${targetFolderName}" in ${connection.account_email}.`
-          );
-        }
-        folderId = match.id;
-      }
-
-      // 2. Recursive BFS metadata scan with full nextPageToken pagination (supports 1000+ PDFs)
-      const queue: Array<{ id: string; segments: string[] }> = [{ id: folderId, segments: [targetFolderName] }];
-      const visitedFolders = new Set<string>([folderId]);
-
-      while (queue.length > 0) {
-        const current = queue.shift()!;
-        let pageToken: string | undefined;
-        do {
-          const listRes = await drive.files.list({
-            q: `'${current.id}' in parents and trashed = false`,
-            fields: 'nextPageToken, files(id, name, mimeType, size, modifiedTime, parents)',
-            pageSize: 1000,
-            pageToken,
-            supportsAllDrives: true,
-            includeItemsFromAllDrives: true,
-          });
-          for (const f of listRes.data.files || []) {
-            if (!f.id || !f.name) continue;
-            if (f.mimeType === 'application/vnd.google-apps.folder') {
-              if (!visitedFolders.has(f.id)) {
-                visitedFolders.add(f.id);
-                queue.push({ id: f.id, segments: [...current.segments, f.name] });
-              }
-            } else if (f.mimeType === 'application/pdf') {
-              discovered.push({
-                id: f.id,
-                name: f.name,
-                mimeType: 'application/pdf',
-                size: Number(f.size || 0),
-                modifiedTime: f.modifiedTime || null,
-                parentFolderId: f.parents?.[0] || current.id,
-                folderSegments: current.segments,
-              });
-            }
-          }
-          pageToken = listRes.data.nextPageToken || undefined;
-        } while (pageToken);
-      }
+      const liveScan = await listLiveDriveFolderPdfs({
+        folderId: folderId || undefined,
+        folderName: targetFolderName,
+        persistStats: true,
+      });
+      discovered = liveScan.files;
+      folderId = liveScan.folderId;
+      resolvedEmail = liveScan.accountEmail || resolvedEmail;
+      resolvedAccountId = liveScan.accountId || resolvedAccountId;
+      duplicateCount = liveScan.duplicateFilesCount;
+      invalidPdfCount = liveScan.invalidPdfCount;
 
       await pool.query(
         `UPDATE google_drive_connections
@@ -1247,14 +1811,26 @@ export async function syncDriveTextbooksMetadata(params: {
       );
     }
 
+    // Scope strictly to the active connected Google account (+ adopt untagged legacy rows on match).
+    // NEVER modify or mark missing rows belonging to another Google account!
     const existingRes = await pool.query(
-      `SELECT id, google_drive_file_id, file_size, drive_modified_time, drive_available
+      `SELECT id, google_drive_file_id, drive_account_email, file_size, drive_modified_time, drive_available, deleted_at
        FROM textbooks
-       WHERE google_drive_file_id IS NOT NULL`
+       WHERE google_drive_file_id IS NOT NULL
+         AND deleted_at IS NULL
+         AND (
+           LOWER(COALESCE(drive_account_email, '')) = LOWER(COALESCE($1, ''))
+           OR drive_account_email IS NULL
+         )`,
+      [resolvedEmail || '']
     );
     const existingByDriveId = new Map<string, any>();
     for (const row of existingRes.rows) {
-      existingByDriveId.set(row.google_drive_file_id, row);
+      // Prefer row already explicitly owned by resolvedEmail if somehow both exist
+      const prev = existingByDriveId.get(row.google_drive_file_id);
+      if (!prev || (row.drive_account_email && !prev.drive_account_email)) {
+        existingByDriveId.set(row.google_drive_file_id, row);
+      }
     }
 
     const seenDriveIds = new Set<string>();
@@ -1264,7 +1840,10 @@ export async function syncDriveTextbooksMetadata(params: {
     let failedCount = 0;
 
     for (const pdf of discovered) {
-      if (seenDriveIds.has(pdf.id)) continue;
+      if (seenDriveIds.has(pdf.id)) {
+        duplicateCount += 1;
+        continue;
+      }
       seenDriveIds.add(pdf.id);
 
       try {
@@ -1278,7 +1857,8 @@ export async function syncDriveTextbooksMetadata(params: {
           existing &&
           Number(existing.file_size || 0) === Number(pdf.size || 0) &&
           localModIso === remoteModIso &&
-          existing.drive_available === true
+          existing.drive_available === true &&
+          (existing.drive_account_email || '') === (resolvedEmail || '')
         ) {
           unchangedCount += 1;
           await pool.query(`UPDATE textbooks SET last_synced_at = CURRENT_TIMESTAMP WHERE id = $1`, [existing.id]);
@@ -1298,28 +1878,46 @@ export async function syncDriveTextbooksMetadata(params: {
                  drive_modified_time = $5,
                  drive_folder_path = $6,
                  drive_available = true,
+                 is_invalid_pdf = false,
+                 drive_account_email = COALESCE($7, drive_account_email),
+                 drive_account_id = COALESCE($8, drive_account_id),
                  last_synced_at = CURRENT_TIMESTAMP,
                  updated_at = CURRENT_TIMESTAMP
-             WHERE id = $7`,
-            [pdf.name, pdf.mimeType, pdf.size, pdf.parentFolderId, remoteModIso, folderPath, existing.id]
+             WHERE id = $9`,
+            [
+              pdf.name,
+              pdf.mimeType,
+              pdf.size,
+              pdf.parentFolderId,
+              remoteModIso,
+              folderPath,
+              resolvedEmail,
+              resolvedAccountId,
+              existing.id,
+            ]
           );
           updatedCount += 1;
         } else {
-          await pool.query(
+          const insRes = await pool.query(
             `INSERT INTO textbooks (
                group_id, standard, subject, medium, term, volume, unit, book_name,
                file_path, file_name, mime_type, file_size,
                google_drive_file_id, google_drive_parent_folder_id,
+               drive_account_email, drive_account_id, is_invalid_pdf,
                drive_modified_time, drive_folder_path, drive_available,
                review_status, publication_status, status, last_synced_at, updated_at
              ) VALUES (
                'group1', $1, $2, $3, $4, $5, $6, $7,
                $8, $9, $10, $11,
                $12, $13,
-               $14, $15, true,
-               $16, 'PENDING_REVIEW', 'uploaded', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
+               $14, $15, false,
+               $16, $17, true,
+               $18, 'PENDING_REVIEW', 'uploaded', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
              )
-             ON CONFLICT (google_drive_file_id) WHERE google_drive_file_id IS NOT NULL DO NOTHING`,
+             ON CONFLICT (LOWER(COALESCE(drive_account_email, '')), google_drive_file_id)
+               WHERE google_drive_file_id IS NOT NULL AND deleted_at IS NULL
+             DO NOTHING
+             RETURNING id`,
             [
               meta.standard,
               meta.subject,
@@ -1334,12 +1932,18 @@ export async function syncDriveTextbooksMetadata(params: {
               pdf.size,
               pdf.id,
               pdf.parentFolderId,
+              resolvedEmail,
+              resolvedAccountId,
               remoteModIso,
               folderPath,
               meta.reviewStatus,
             ]
           );
-          insertedCount += 1;
+          if (insRes.rowCount && insRes.rowCount > 0) {
+            insertedCount += 1;
+          } else {
+            unchangedCount += 1;
+          }
         }
       } catch (itemErr: any) {
         failedCount += 1;
@@ -1348,13 +1952,23 @@ export async function syncDriveTextbooksMetadata(params: {
     }
 
     let missingCount = 0;
-    // Never mark unrelated real Drive records as unavailable during mock/override test runs
-    if (!params.discoveredPdfsOverride) {
+    // Never mark unrelated accounts' books or non-matching prefixes unavailable during overrides
+    if (!params.discoveredPdfsOverride || params.reconcileMissingPrefix) {
       for (const [driveId, row] of existingByDriveId.entries()) {
+        if (params.reconcileMissingPrefix && !driveId.startsWith(params.reconcileMissingPrefix)) continue;
+        // Strict account check before marking missing
+        if (resolvedEmail && row.drive_account_email && row.drive_account_email.toLowerCase() !== resolvedEmail.toLowerCase()) {
+          continue;
+        }
+        if (!row.drive_account_email && !params.reconcileMissingPrefix) {
+          // Do not mark untagged legacy rows missing unless explicitly owned or prefixed
+          continue;
+        }
         if (!seenDriveIds.has(driveId) && row.drive_available !== false) {
           await pool.query(
             `UPDATE textbooks
              SET drive_available = false,
+                 cleanup_reason = 'MISSING_OR_DELETED_IN_DRIVE',
                  publication_status = CASE WHEN UPPER(publication_status) = 'PUBLISHED' THEN 'UNAVAILABLE' ELSE publication_status END,
                  updated_at = CURRENT_TIMESTAMP
              WHERE id = $1`,
@@ -1365,25 +1979,45 @@ export async function syncDriveTextbooksMetadata(params: {
       }
     }
 
+    await pool
+      .query(
+        `UPDATE google_drive_connections
+         SET missing_files_count = $1,
+             duplicate_files_count = $2,
+             invalid_pdf_count = $3,
+             updated_at = CURRENT_TIMESTAMP
+         WHERE LOWER(account_email) = LOWER(COALESCE($4, account_email))`,
+        [missingCount, duplicateCount, invalidPdfCount, resolvedEmail]
+      )
+      .catch(() => {});
+
     await pool.query(
       `UPDATE google_drive_textbook_sync_logs
        SET folder_id = $1,
+           account_email = COALESCE($2, account_email),
+           account_id = COALESCE($3, account_id),
            status = 'SYNC_COMPLETED',
-           discovered_count = $2,
-           inserted_count = $3,
-           updated_count = $4,
-           unchanged_count = $5,
-           missing_count = $6,
-           failed_count = $7,
-           error_details = $8,
+           discovered_count = $4,
+           inserted_count = $5,
+           updated_count = $6,
+           unchanged_count = $7,
+           duplicate_count = $8,
+           invalid_pdf_count = $9,
+           missing_count = $10,
+           failed_count = $11,
+           error_details = $12,
            completed_at = CURRENT_TIMESTAMP
-       WHERE id = $9`,
+       WHERE id = $13`,
       [
         folderId,
+        resolvedEmail,
+        resolvedAccountId,
         discovered.length,
         insertedCount,
         updatedCount,
         unchangedCount,
+        duplicateCount,
+        invalidPdfCount,
         missingCount,
         failedCount,
         errors.length > 0 ? errors.join('\n') : null,
@@ -1394,12 +2028,15 @@ export async function syncDriveTextbooksMetadata(params: {
     return {
       logId,
       status: 'SYNC_COMPLETED',
+      accountEmail: resolvedEmail,
       folderId,
       folderName: targetFolderName,
       discoveredCount: discovered.length,
       insertedCount,
       updatedCount,
       unchangedCount,
+      duplicateCount,
+      invalidPdfCount,
       missingCount,
       failedCount,
       errors,
@@ -1459,9 +2096,18 @@ export async function listDriveTextbooksForAdmin(filters?: {
 }): Promise<DriveTextbookRow[]> {
   await ensureDriveOAuthSchema();
 
-  const clauses = ['google_drive_file_id IS NOT NULL'];
-  const params: any[] = [];
-  let idx = 1;
+  const identity = await getConnectedDriveAccountIdentity();
+  if (!identity.connected || !identity.accountEmail) {
+    return [];
+  }
+
+  const clauses = [
+    'google_drive_file_id IS NOT NULL',
+    'deleted_at IS NULL',
+    `LOWER(COALESCE(drive_account_email, '')) = LOWER($1)`,
+  ];
+  const params: any[] = [identity.accountEmail];
+  let idx = 2;
 
   if (filters?.standard && filters.standard !== 'all') {
     clauses.push(`standard = $${idx++}`);
@@ -1998,6 +2644,137 @@ export async function getPublishedStudentTextbookById(id: number): Promise<Drive
   return res.rows.length > 0 ? mapTextbookRow(res.rows[0]) : null;
 }
 
+export interface DrivePdfStreamResult {
+  stream: Readable;
+  fileName: string;
+  fileSize: number;
+  contentLength?: number;
+  contentRange?: string;
+  mimeType: string;
+  statusCode: number;
+}
+
+/**
+ * Verifies Google Drive file metadata & streams binary media via Bearer token with HTTP Range support
+ * and single automatic retry on HTTP 401 after forced token refresh.
+ */
+export async function streamDriveFileById(params: {
+  fileId: string;
+  fallbackFileName?: string;
+  fallbackFileSize?: number;
+  rangeHeader?: string;
+  oauthClientFactory?: (redirectUri: string) => OAuth2Client;
+}): Promise<DrivePdfStreamResult> {
+  const fileId = String(params.fileId || '').trim();
+  if (!fileId) {
+    const err: any = new Error('Google Drive file ID is missing.');
+    err.statusCode = 404;
+    throw err;
+  }
+
+  try {
+    return await executeWithDriveAuthRetry(
+      async ({ client, accessToken }) => {
+        const drive = google.drive({ version: 'v3', auth: client });
+        const meta = await drive.files.get({
+          fileId,
+          fields: 'id, name, mimeType, size, trashed, capabilities(canDownload)',
+          supportsAllDrives: true,
+        });
+
+        if (!meta.data?.id || meta.data.trashed) {
+          const err: any = new Error('PDF file does not exist or has been trashed in Google Drive.');
+          err.statusCode = 404;
+          err.uiStatus = 'CONNECTION_FAILED';
+          throw err;
+        }
+
+        const driveMime = String(meta.data.mimeType || 'application/pdf').toLowerCase();
+        const driveName = String(meta.data.name || params.fallbackFileName || 'textbook.pdf').trim();
+        if (driveMime !== 'application/pdf' && !driveName.toLowerCase().endsWith('.pdf')) {
+          const err: any = new Error(`Expected PDF file in Google Drive, found MIME type "${driveMime}".`);
+          err.statusCode = 422;
+          throw err;
+        }
+
+        const totalSize = meta.data.size ? Number(meta.data.size) : Number(params.fallbackFileSize || 0);
+        const safeName = driveName.toLowerCase().endsWith('.pdf') ? driveName : `${driveName}.pdf`;
+
+        const bearerToken =
+          accessToken || (await client.getAccessToken().catch(() => ({ token: null })))?.token || '';
+        if (!bearerToken) {
+          const err: any = new Error('Failed to acquire Google Drive OAuth access token.');
+          err.statusCode = 401;
+          err.uiStatus = 'TOKEN_EXPIRED';
+          throw err;
+        }
+
+        const requestHeaders: Record<string, string> = {
+          Authorization: `Bearer ${bearerToken}`,
+        };
+        if (params.rangeHeader) {
+          requestHeaders['Range'] = params.rangeHeader;
+        }
+
+        const mediaUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media&supportsAllDrives=true`;
+        const driveRes = await fetch(mediaUrl, {
+          method: 'GET',
+          headers: requestHeaders,
+          signal: AbortSignal.timeout(45_000),
+        });
+
+        if (driveRes.status === 401) {
+          const err: any = new Error('Google Drive returned 401 Unauthorized on media stream.');
+          err.statusCode = 401;
+          throw err;
+        }
+
+        if (!driveRes.ok && driveRes.status !== 206) {
+          const errText = await driveRes.text().catch(() => '');
+          const err: any = new Error(
+            `Google Drive media stream failed (HTTP ${driveRes.status}): ${errText.slice(0, 200)}`
+          );
+          err.statusCode = driveRes.status;
+          throw err;
+        }
+
+        if (!driveRes.body) {
+          const err: any = new Error('Google Drive returned an empty PDF response body.');
+          err.statusCode = 502;
+          throw err;
+        }
+
+        const contentRange = driveRes.headers.get('content-range') || undefined;
+        const contentLengthHeader = driveRes.headers.get('content-length');
+        const contentLength = contentLengthHeader
+          ? parseInt(contentLengthHeader, 10)
+          : totalSize > 0
+          ? totalSize
+          : undefined;
+        const statusCode = driveRes.status === 206 && contentRange ? 206 : 200;
+
+        return {
+          stream: Readable.fromWeb(driveRes.body as any),
+          fileName: safeName,
+          fileSize: totalSize,
+          contentLength,
+          contentRange,
+          mimeType: 'application/pdf',
+          statusCode,
+        };
+      },
+      { oauthClientFactory: params.oauthClientFactory }
+    );
+  } catch (err: any) {
+    const classified = classifyDriveApiErrorForHttp(err);
+    const outErr: any = new Error(classified.message);
+    outErr.statusCode = classified.statusCode;
+    outErr.uiStatus = classified.uiStatus;
+    outErr.errorCategory = classified.errorCategory;
+    throw outErr;
+  }
+}
+
 /**
  * Streams a Google Drive PDF directly as a Node Readable stream (zero full-file buffering in RAM).
  * Enforces publication_status = 'PUBLISHED' for student requests!
@@ -2005,8 +2782,9 @@ export async function getPublishedStudentTextbookById(id: number): Promise<Drive
 export async function openDriveTextbookPdfStream(params: {
   textbookId: number;
   isAdmin: boolean;
+  rangeHeader?: string;
   incrementDownloadCount?: boolean;
-}): Promise<{ stream: Readable; fileName: string; fileSize: number; mimeType: string }> {
+}): Promise<DrivePdfStreamResult> {
   await ensureDriveOAuthSchema();
 
   const res = await pool.query(
@@ -2034,13 +2812,15 @@ export async function openDriveTextbookPdfStream(params: {
     throw err;
   }
 
-  const { client } = await getAuthenticatedDriveClient();
-  const drive = google.drive({ version: 'v3', auth: client });
+  const rawName = String(row.file_name || `${row.book_name || 'textbook'}.pdf`).trim();
+  const safeName = rawName.toLowerCase().endsWith('.pdf') ? rawName : `${rawName}.pdf`;
 
-  const mediaRes = await drive.files.get(
-    { fileId: row.google_drive_file_id, alt: 'media', supportsAllDrives: true },
-    { responseType: 'stream' }
-  );
+  const streamed = await streamDriveFileById({
+    fileId: row.google_drive_file_id,
+    fallbackFileName: safeName,
+    fallbackFileSize: Number(row.file_size || 0),
+    rangeHeader: params.rangeHeader,
+  });
 
   if (params.incrementDownloadCount) {
     pool
@@ -2048,14 +2828,233 @@ export async function openDriveTextbookPdfStream(params: {
       .catch(() => {});
   }
 
-  const rawName = String(row.file_name || `${row.book_name || 'textbook'}.pdf`).trim();
-  const safeName = rawName.toLowerCase().endsWith('.pdf') ? rawName : `${rawName}.pdf`;
+  return streamed;
+}
+
+/**
+ * Shared Express HTTP streamer for PDF preview (`inline`) and download (`attachment`).
+ * Supports HTTP Range (`206 Partial Content`), safe filenames, Content-Length, Accept-Ranges,
+ * private caching for preview streams, and safe stream teardown on client disconnect.
+ */
+export function sendDrivePdfHttpResponse(
+  req: { on: (event: string, listener: () => void) => void },
+  res: {
+    status: (code: number) => any;
+    setHeader: (name: string, value: string) => void;
+    headersSent: boolean;
+    json: (body: any) => any;
+    end: () => void;
+  },
+  streamed: DrivePdfStreamResult,
+  isDownload: boolean
+): void {
+  const safeAscii = streamed.fileName.replace(/["\\\r\n]/g, '_');
+  const effectiveLength = streamed.contentLength ?? (streamed.fileSize > 0 ? streamed.fileSize : undefined);
+
+  res.status(streamed.statusCode === 206 && streamed.contentRange ? 206 : 200);
+  res.setHeader('Content-Type', streamed.mimeType || 'application/pdf');
+  res.setHeader(
+    'Content-Disposition',
+    `${isDownload ? 'attachment' : 'inline'}; filename="${safeAscii}"; filename*=UTF-8''${encodeURIComponent(streamed.fileName)}`
+  );
+  res.setHeader('Accept-Ranges', 'bytes');
+  res.setHeader(
+    'Cache-Control',
+    isDownload ? 'private, no-store' : 'private, max-age=300'
+  );
+  if (effectiveLength && effectiveLength > 0) {
+    res.setHeader('Content-Length', String(effectiveLength));
+  }
+  if (streamed.contentRange) {
+    res.setHeader('Content-Range', streamed.contentRange);
+  }
+
+  req.on('close', () => {
+    if (typeof (streamed.stream as any).destroy === 'function') {
+      (streamed.stream as any).destroy();
+    }
+  });
+  streamed.stream.on('error', () => {
+    if (!res.headersSent) {
+      res.status(502).json({ status: 'error', message: 'Failed to stream PDF from Google Drive.' });
+    } else {
+      res.end();
+    }
+  });
+  streamed.stream.pipe(res as any);
+}
+
+export interface TextbookDriveAuditItem {
+  id: number;
+  bookName: string;
+  standard: number;
+  subject: string;
+  medium: string;
+  publicationStatus: string;
+  googleDriveFileId: string;
+  accessible: boolean;
+  mimeType: string | null;
+  fileSize: number;
+  trashed: boolean;
+  canDownload: boolean;
+  failureCategory: string | null;
+  errorMessage: string | null;
+}
+
+export interface TextbookDriveAuditReport {
+  testedAt: string;
+  accountEmail: string | null;
+  totalChecked: number;
+  accessibleCount: number;
+  inaccessibleCount: number;
+  failureBreakdown: Record<string, number>;
+  items: TextbookDriveAuditItem[];
+}
+
+/**
+ * Lightweight batch verification of all active textbook records in PostgreSQL against Google Drive
+ * (verifies existence, read permission, MIME type = application/pdf, trashed = false, canDownload, and size)
+ * without downloading all full PDF payloads. Persists summary metrics to google_drive_connections.
+ */
+export async function auditAllDriveTextbooksAccess(options?: {
+  onlyAvailable?: boolean;
+  sampleStreamBytesCheckCount?: number;
+}): Promise<TextbookDriveAuditReport> {
+  await ensureDriveOAuthSchema();
+
+  const whereExtra = options?.onlyAvailable ? 'AND COALESCE(drive_available, true) = true' : '';
+  const rowsRes = await pool.query(
+    `SELECT id, book_name, standard, subject, medium, publication_status, google_drive_file_id, file_size, drive_available
+     FROM textbooks
+     WHERE google_drive_file_id IS NOT NULL AND deleted_at IS NULL ${whereExtra}
+     ORDER BY standard ASC, medium ASC, subject ASC, id ASC`
+  );
+
+  const { client, connection } = await getAuthenticatedDriveClient();
+  const drive = google.drive({ version: 'v3', auth: client });
+
+  const items: TextbookDriveAuditItem[] = [];
+  const failureBreakdown: Record<string, number> = {};
+  let accessibleCount = 0;
+  let inaccessibleCount = 0;
+
+  const CONCURRENCY = 6;
+  const rows = rowsRes.rows;
+
+  for (let i = 0; i < rows.length; i += CONCURRENCY) {
+    const chunk = rows.slice(i, i + CONCURRENCY);
+    const results = await Promise.all(
+      chunk.map(async (row: any): Promise<TextbookDriveAuditItem> => {
+        const fileId = String(row.google_drive_file_id || '');
+        try {
+          const meta = await drive.files.get({
+            fileId,
+            fields: 'id, name, mimeType, size, trashed, capabilities(canDownload)',
+            supportsAllDrives: true,
+          });
+          const mimeType = String(meta.data?.mimeType || '');
+          const trashed = Boolean(meta.data?.trashed);
+          const canDownload = meta.data?.capabilities?.canDownload !== false;
+          const fileSize = Number(meta.data?.size || row.file_size || 0);
+
+          let failureCategory: string | null = null;
+          let errorMessage: string | null = null;
+
+          if (trashed) {
+            failureCategory = 'TRASHED';
+            errorMessage = 'File is in Google Drive Trash.';
+          } else if (mimeType !== 'application/pdf') {
+            failureCategory = 'INVALID_MIME_TYPE';
+            errorMessage = `Unexpected MIME type: ${mimeType || 'unknown'}`;
+          } else if (!canDownload) {
+            failureCategory = 'DOWNLOAD_DISABLED';
+            errorMessage = 'Google Drive file capabilities forbid download.';
+          }
+
+          const accessible = !failureCategory;
+          if (accessible && fileSize > 0 && Number(row.file_size || 0) !== fileSize) {
+            pool
+              .query(`UPDATE textbooks SET file_size = $1 WHERE id = $2`, [fileSize, row.id])
+              .catch(() => {});
+          }
+
+          return {
+            id: Number(row.id),
+            bookName: String(row.book_name || ''),
+            standard: Number(row.standard || 6),
+            subject: String(row.subject || ''),
+            medium: String(row.medium || 'English'),
+            publicationStatus: String(row.publication_status || 'PENDING_REVIEW'),
+            googleDriveFileId: fileId,
+            accessible,
+            mimeType,
+            fileSize,
+            trashed,
+            canDownload,
+            failureCategory,
+            errorMessage,
+          };
+        } catch (err: any) {
+          const classified = classifyDriveApiErrorForHttp(err);
+          return {
+            id: Number(row.id),
+            bookName: String(row.book_name || ''),
+            standard: Number(row.standard || 6),
+            subject: String(row.subject || ''),
+            medium: String(row.medium || 'English'),
+            publicationStatus: String(row.publication_status || 'PENDING_REVIEW'),
+            googleDriveFileId: fileId,
+            accessible: false,
+            mimeType: null,
+            fileSize: Number(row.file_size || 0),
+            trashed: false,
+            canDownload: false,
+            failureCategory: classified.errorCategory,
+            errorMessage: classified.message,
+          };
+        }
+      })
+    );
+
+    for (const item of results) {
+      items.push(item);
+      if (item.accessible) {
+        accessibleCount += 1;
+      } else {
+        inaccessibleCount += 1;
+        const cat = item.failureCategory || 'UNKNOWN';
+        failureBreakdown[cat] = (failureBreakdown[cat] || 0) + 1;
+      }
+    }
+  }
+
+  const testedAt = new Date().toISOString();
+  await pool
+    .query(
+      `UPDATE google_drive_connections
+       SET last_pdf_test_at = CURRENT_TIMESTAMP,
+           accessible_pdfs_count = $1,
+           inaccessible_pdfs_count = $2,
+           last_audit_summary = $3::jsonb,
+           updated_at = CURRENT_TIMESTAMP
+       WHERE id = $4`,
+      [
+        accessibleCount,
+        inaccessibleCount,
+        JSON.stringify({ testedAt, totalChecked: items.length, accessibleCount, inaccessibleCount, failureBreakdown }),
+        connection.id,
+      ]
+    )
+    .catch(() => {});
 
   return {
-    stream: mediaRes.data as unknown as Readable,
-    fileName: safeName,
-    fileSize: Number(row.file_size || 0),
-    mimeType: 'application/pdf',
+    testedAt,
+    accountEmail: connection?.account_email || null,
+    totalChecked: items.length,
+    accessibleCount,
+    inaccessibleCount,
+    failureBreakdown,
+    items,
   };
 }
 
@@ -2063,22 +3062,45 @@ export async function getDriveConnectionSummary(reqHostHint?: string): Promise<D
   await ensureDriveOAuthSchema();
   const cfg = validateDriveOAuthConfig(reqHostHint);
 
-  const [connRes, countsRes, lastLogRes, failedLogsRes] = await Promise.all([
-    pool.query(`SELECT * FROM google_drive_connections ORDER BY updated_at DESC LIMIT 1`),
-    pool.query(`
+  const connRes = await pool.query(`SELECT * FROM google_drive_connections ORDER BY updated_at DESC LIMIT 1`);
+  const conn = connRes.rows[0] || null;
+  const connEmail = conn?.account_email ? String(conn.account_email).trim().toLowerCase() : null;
+
+  const [countsRes, lastLogRes, lastSuccessRes, failedLogsRes] = await Promise.all([
+    pool.query(
+      `
       SELECT
-        COUNT(*) FILTER (WHERE google_drive_file_id IS NOT NULL)::int AS synced_total,
-        COUNT(*) FILTER (WHERE google_drive_file_id IS NOT NULL AND UPPER(COALESCE(publication_status, 'PENDING_REVIEW')) = 'PENDING_REVIEW')::int AS pending_review,
-        COUNT(*) FILTER (WHERE google_drive_file_id IS NOT NULL AND UPPER(COALESCE(review_status, '')) = 'APPROVED')::int AS approved,
-        COUNT(*) FILTER (WHERE google_drive_file_id IS NOT NULL AND UPPER(COALESCE(publication_status, '')) = 'PUBLISHED')::int AS published,
-        COUNT(*) FILTER (WHERE google_drive_file_id IS NOT NULL AND UPPER(COALESCE(publication_status, '')) = 'REJECTED')::int AS rejected,
-        COUNT(*) FILTER (WHERE google_drive_file_id IS NOT NULL AND drive_available = false)::int AS unavailable_files
+        COUNT(*) FILTER (WHERE google_drive_file_id IS NOT NULL AND deleted_at IS NULL)::int AS synced_total,
+        COUNT(*) FILTER (WHERE google_drive_file_id IS NOT NULL AND deleted_at IS NULL AND COALESCE(drive_available, true) = true AND COALESCE(is_invalid_pdf, false) = false)::int AS valid_metadata_total,
+        COUNT(*) FILTER (WHERE google_drive_file_id IS NOT NULL AND deleted_at IS NULL AND UPPER(COALESCE(publication_status, 'PENDING_REVIEW')) = 'PENDING_REVIEW')::int AS pending_review,
+        COUNT(*) FILTER (WHERE google_drive_file_id IS NOT NULL AND deleted_at IS NULL AND UPPER(COALESCE(review_status, '')) = 'APPROVED')::int AS approved,
+        COUNT(*) FILTER (WHERE google_drive_file_id IS NOT NULL AND deleted_at IS NULL AND UPPER(COALESCE(publication_status, '')) = 'PUBLISHED' AND COALESCE(drive_available, true) = true AND COALESCE(is_invalid_pdf, false) = false)::int AS published,
+        COUNT(*) FILTER (WHERE google_drive_file_id IS NOT NULL AND deleted_at IS NULL AND UPPER(COALESCE(publication_status, '')) = 'REJECTED')::int AS rejected,
+        COUNT(*) FILTER (WHERE google_drive_file_id IS NOT NULL AND deleted_at IS NULL AND (drive_available = false OR UPPER(COALESCE(publication_status, '')) = 'UNAVAILABLE'))::int AS unavailable_files,
+        COUNT(*) FILTER (WHERE google_drive_file_id IS NOT NULL AND deleted_at IS NULL AND COALESCE(is_invalid_pdf, false) = true)::int AS invalid_pdf_count,
+        COUNT(DISTINCT standard) FILTER (WHERE google_drive_file_id IS NOT NULL AND deleted_at IS NULL AND COALESCE(drive_available, true) = true)::int AS standards_covered,
+        COALESCE(SUM(file_size) FILTER (WHERE google_drive_file_id IS NOT NULL AND deleted_at IS NULL), 0)::bigint AS cached_storage_bytes,
+        COUNT(*) FILTER (WHERE google_drive_file_id IS NOT NULL AND deleted_at IS NULL AND $1::text IS NOT NULL AND LOWER(COALESCE(drive_account_email, '')) = LOWER($1))::int AS acct_total,
+        COUNT(*) FILTER (WHERE google_drive_file_id IS NOT NULL AND deleted_at IS NULL AND $1::text IS NOT NULL AND LOWER(COALESCE(drive_account_email, '')) = LOWER($1) AND COALESCE(drive_available, true) = true AND COALESCE(is_invalid_pdf, false) = false)::int AS acct_valid,
+        COUNT(*) FILTER (WHERE google_drive_file_id IS NOT NULL AND deleted_at IS NULL AND $1::text IS NOT NULL AND LOWER(COALESCE(drive_account_email, '')) = LOWER($1) AND COALESCE(drive_available, true) = true AND UPPER(COALESCE(publication_status, 'PENDING_REVIEW')) = 'PENDING_REVIEW')::int AS acct_pending,
+        COUNT(*) FILTER (WHERE google_drive_file_id IS NOT NULL AND deleted_at IS NULL AND $1::text IS NOT NULL AND LOWER(COALESCE(drive_account_email, '')) = LOWER($1) AND COALESCE(drive_available, true) = true AND UPPER(COALESCE(publication_status, '')) = 'PUBLISHED' AND COALESCE(is_invalid_pdf, false) = false)::int AS acct_published,
+        COUNT(*) FILTER (WHERE google_drive_file_id IS NOT NULL AND $1::text IS NOT NULL AND LOWER(COALESCE(drive_account_email, '')) = LOWER($1) AND ((deleted_at IS NULL AND (drive_available = false OR UPPER(COALESCE(publication_status, '')) = 'UNAVAILABLE')) OR cleanup_reason = 'MISSING_OR_DELETED_IN_DRIVE'))::int AS acct_missing,
+        COUNT(*) FILTER (WHERE google_drive_file_id IS NOT NULL AND $1::text IS NOT NULL AND LOWER(COALESCE(drive_account_email, '')) = LOWER($1) AND (COALESCE(is_invalid_pdf, false) = true OR cleanup_reason = 'INVALID_OR_UNSUPPORTED_FILE_TYPE'))::int AS acct_invalid_pdf,
+        COUNT(DISTINCT standard) FILTER (WHERE google_drive_file_id IS NOT NULL AND deleted_at IS NULL AND $1::text IS NOT NULL AND LOWER(COALESCE(drive_account_email, '')) = LOWER($1) AND COALESCE(drive_available, true) = true)::int AS acct_standards
       FROM textbooks
-    `),
+      `,
+      [connEmail]
+    ),
     pool.query(`
-      SELECT status, discovered_count, completed_at, started_at, error_details
+      SELECT status, discovered_count, duplicate_count, invalid_pdf_count, completed_at, started_at, error_details
       FROM google_drive_textbook_sync_logs
       ORDER BY started_at DESC LIMIT 1
+    `),
+    pool.query(`
+      SELECT completed_at, started_at, discovered_count
+      FROM google_drive_textbook_sync_logs
+      WHERE status = 'SYNC_COMPLETED'
+      ORDER BY completed_at DESC NULLS LAST, started_at DESC LIMIT 1
     `),
     pool.query(`
       SELECT COUNT(*)::int AS failed_runs
@@ -2089,47 +3111,114 @@ export async function getDriveConnectionSummary(reqHostHint?: string): Promise<D
 
   const countsRow = countsRes.rows[0] || {};
   const lastLog = lastLogRes.rows[0] || null;
-  const conn = connRes.rows[0] || null;
+  const lastSuccess = lastSuccessRes.rows[0] || null;
 
   let uiStatus: DriveUiStatus = 'NOT_CONNECTED';
+  let oauthStatus: DriveUiStatus = 'DISCONNECTED';
   let tokenStatus: 'VALID' | 'EXPIRED' | 'REVOKED' | 'MISSING' = 'MISSING';
 
   if (!conn) {
     uiStatus = 'NOT_CONNECTED';
+    oauthStatus = 'DISCONNECTED';
     tokenStatus = 'MISSING';
   } else if (conn.connection_status === 'REAUTHORIZATION_REQUIRED') {
     uiStatus = 'REAUTHORIZATION_REQUIRED';
+    oauthStatus = 'REAUTHORIZATION_REQUIRED';
     tokenStatus = 'REVOKED';
   } else if (conn.connection_status === 'TOKEN_EXPIRED') {
     uiStatus = 'TOKEN_EXPIRED';
+    oauthStatus = 'TOKEN_EXPIRED';
     tokenStatus = 'EXPIRED';
+  } else if (
+    conn.connection_status === 'REFRESH_FAILED' ||
+    conn.connection_status === 'DRIVE_PERMISSION_ERROR' ||
+    conn.connection_status === 'QUOTA_EXCEEDED' ||
+    conn.connection_status === 'DRIVE_API_UNAVAILABLE'
+  ) {
+    uiStatus = conn.connection_status as DriveUiStatus;
+    oauthStatus = uiStatus;
+    tokenStatus = conn.connection_status === 'REFRESH_FAILED' ? 'EXPIRED' : 'VALID';
   } else if (conn.connection_status === 'CONNECTION_FAILED') {
     uiStatus = 'CONNECTION_FAILED';
+    oauthStatus = 'CONNECTION_FAILED';
     tokenStatus = 'VALID';
   } else if (conn.connection_status === 'VERIFIED' && conn.drive_api_accessible) {
     uiStatus = 'VERIFIED';
+    oauthStatus = 'VERIFIED';
     tokenStatus = 'VALID';
   } else {
     uiStatus = 'CONNECTED';
+    oauthStatus = 'CONNECTED';
     tokenStatus = 'VALID';
   }
 
+  const isOAuthConnected = Boolean(conn && ['CONNECTED', 'VERIFIED'].includes(uiStatus));
+  const folderAccessible = Boolean(conn?.folder_accessible);
+  const driveApiAccessible = Boolean(conn?.drive_api_accessible);
+  const driveApiVerified = Boolean(isOAuthConnected && driveApiAccessible && folderAccessible);
+  const isConnected = driveApiVerified;
+
+  if (isOAuthConnected && driveApiAccessible && !folderAccessible) {
+    uiStatus = 'DRIVE_PERMISSION_ERROR';
+    oauthStatus = 'DRIVE_PERMISSION_ERROR';
+  }
+
   const syncedTotal = Number(countsRow.synced_total || 0);
-  const lastDiscovered = Math.max(syncedTotal, Number(lastLog?.discovered_count || 0));
+  const cachedStorageBytes = Number(countsRow.cached_storage_bytes || 0);
+
+  // Strictly separate live Drive counts/bytes from cached PostgreSQL metadata!
+  // Never report cached DB rows (e.g. 256) as live Google Drive counts when disconnected or unverified.
+  const hasLiveScan = Boolean(isConnected && conn?.live_drive_scanned_at);
+  const liveDrivePdfCount = hasLiveScan ? Number(conn?.live_drive_pdf_count ?? 0) : 0;
+  const liveDriveStorageBytes = hasLiveScan
+    ? conn?.live_drive_storage_bytes != null
+      ? Number(conn.live_drive_storage_bytes)
+      : 0
+    : null;
+  const accessibleFilesCount = isConnected ? Number(conn?.accessible_pdfs_count ?? 0) : 0;
+  const inaccessibleFilesCount = isConnected ? Number(conn?.inaccessible_pdfs_count ?? 0) : 0;
+
+  const lastSuccessTs = lastSuccess?.completed_at || lastSuccess?.started_at || null;
+  const folderNameResolved =
+    conn?.folder_name || cleanEnvValue(process.env.GOOGLE_DRIVE_TEXTBOOKS_FOLDER_NAME) || DEFAULT_TEXTBOOKS_FOLDER_NAME;
+  const disconnectedMessage = isConnected
+    ? null
+    : uiStatus === 'DRIVE_PERMISSION_ERROR'
+    ? `Google Drive Folder Inaccessible — Target folder "${folderNameResolved}" is inaccessible or lacks read permission. Check folder sharing/permissions and retry.`
+    : uiStatus === 'TOKEN_EXPIRED' || uiStatus === 'REAUTHORIZATION_REQUIRED' || uiStatus === 'REFRESH_FAILED'
+    ? 'Google Drive Authorization Expired — Reauthorize your Google Drive account to view and manage your PDF textbooks.'
+    : 'Google Drive Not Connected — Connect your Google Drive account to view and manage your PDF textbooks.';
+
+  const duplicateFilesCount = isConnected
+    ? Number(conn?.duplicate_files_count ?? lastLog?.duplicate_count ?? 0)
+    : 0;
+  const missingDriveFilesCount = isConnected
+    ? Math.max(Number(countsRow.acct_missing || 0), Number(conn?.missing_files_count ?? 0))
+    : 0;
+  const invalidPdfCount = isConnected
+    ? Number(countsRow.acct_invalid_pdf || 0) + Number(conn?.invalid_pdf_count ?? 0)
+    : 0;
 
   return {
     status: uiStatus,
-    connected: Boolean(conn && ['CONNECTED', 'VERIFIED'].includes(uiStatus)),
-    verified: uiStatus === 'VERIFIED',
+    oauthStatus,
+    connected: isConnected,
+    driveConnected: isConnected,
+    driveApiVerified,
+    countsVisible: isConnected,
+    verified: isConnected && uiStatus === 'VERIFIED',
+    oauthRequired: !isConnected,
     configured: cfg.valid,
-    accountEmail: conn?.account_email || null,
+    accountEmail: isConnected ? connEmail : conn?.account_email || null,
+    accountId: isConnected ? conn?.account_id || connEmail : conn?.account_id || null,
     accountName: conn?.account_name || null,
+    disconnectedMessage,
     adminId: conn?.admin_id ?? null,
     adminUsername: conn?.admin_username || null,
-    oauthVerified: Boolean(conn && ['CONNECTED', 'VERIFIED'].includes(uiStatus)),
-    driveApiAccessible: Boolean(conn?.drive_api_accessible),
+    oauthVerified: isOAuthConnected,
+    driveApiAccessible: isOAuthConnected ? driveApiAccessible : false,
     tokenStatus,
-    folderAccessible: Boolean(conn?.folder_accessible),
+    folderAccessible: isConnected ? folderAccessible : false,
     folderId: conn?.folder_id || cleanEnvValue(process.env.GOOGLE_DRIVE_TEXTBOOKS_FOLDER_ID) || null,
     folderName: conn?.folder_name || cleanEnvValue(process.env.GOOGLE_DRIVE_TEXTBOOKS_FOLDER_NAME) || DEFAULT_TEXTBOOKS_FOLDER_NAME,
     redirectUri: cfg.redirectUri,
@@ -2137,16 +3226,45 @@ export async function getDriveConnectionSummary(reqHostHint?: string): Promise<D
     connectedAt: conn?.connected_at ? new Date(conn.connected_at).toISOString() : null,
     lastVerifiedAt: conn?.last_verified_at ? new Date(conn.last_verified_at).toISOString() : null,
     lastSyncAt: lastLog?.completed_at || lastLog?.started_at || null,
+    lastSuccessfulSyncAt: lastSuccessTs ? new Date(lastSuccessTs).toISOString() : null,
+    lastPdfTestAt: conn?.last_pdf_test_at ? new Date(conn.last_pdf_test_at).toISOString() : null,
+    liveDriveScannedAt: hasLiveScan && conn?.live_drive_scanned_at ? new Date(conn.live_drive_scanned_at).toISOString() : null,
+    liveDrivePdfCount,
+    liveDrivePdfCountAvailable: hasLiveScan,
+    liveDriveStorageBytes,
+    accessiblePdfsCount: accessibleFilesCount,
+    inaccessiblePdfsCount: inaccessibleFilesCount,
+    accessibleFilesCount,
+    inaccessibleFilesCount,
     lastError: conn?.last_error || (lastLog?.status === 'SYNC_FAILED' ? lastLog.error_details : null) || (!cfg.valid ? cfg.errors.join(' ') : null),
+    cachedMetadata: {
+      totalRecords: syncedTotal,
+      publishedRecords: Number(countsRow.published || 0),
+      pendingReviewRecords: Number(countsRow.pending_review || 0),
+      approvedRecords: Number(countsRow.approved || 0),
+      rejectedRecords: Number(countsRow.rejected || 0),
+      unavailableRecords: Number(countsRow.unavailable_files || 0),
+      cachedStorageBytes,
+    },
     counts: {
-      drivePdfsDiscovered: lastDiscovered,
-      synchronizedBooks: syncedTotal,
-      pendingReview: Number(countsRow.pending_review || 0),
-      approved: Number(countsRow.approved || 0),
-      publishedTextbooks: Number(countsRow.published || 0),
-      rejected: Number(countsRow.rejected || 0),
+      drivePdfsDiscovered: liveDrivePdfCount,
+      synchronizedBooks: isConnected ? Number(countsRow.acct_valid || 0) : 0,
+      pendingReview: isConnected ? Number(countsRow.acct_pending || 0) : 0,
+      approved: isConnected ? Number(countsRow.approved || 0) : 0,
+      publishedTextbooks: isConnected ? Number(countsRow.acct_published || 0) : 0,
+      rejected: isConnected ? Number(countsRow.rejected || 0) : 0,
       failedSync: Number(failedLogsRes.rows[0]?.failed_runs || 0),
-      unavailableFiles: Number(countsRow.unavailable_files || 0),
+      unavailableFiles: isConnected ? missingDriveFilesCount : 0,
+    },
+    verifiedCounts: {
+      actualDrivePdfCount: liveDrivePdfCount,
+      validMetadataCount: isConnected ? Number(countsRow.acct_valid || 0) : 0,
+      pendingReviewCount: isConnected ? Number(countsRow.acct_pending || 0) : 0,
+      publishedCount: isConnected ? Number(countsRow.acct_published || 0) : 0,
+      duplicateFilesCount,
+      missingDriveFilesCount,
+      invalidPdfCount,
+      standardsCoveredCount: isConnected ? Number(countsRow.acct_standards || 0) : 0,
     },
   };
 }

@@ -561,6 +561,11 @@ const MockTests = () => {
     })
   }, [dynamicUnits, effectiveSubjectId, selectedTestCategory, syllabusFacets.units])
 
+  const activeUnitObj = useMemo(
+    () => registryUnits.find((u) => u.id === selectedUnitId) || null,
+    [registryUnits, selectedUnitId]
+  )
+
   // Fetch live syllabus facets for question counts (same source of truth as Study Materials & MCQ Practice)
   useEffect(() => {
     let mounted = true
@@ -591,7 +596,7 @@ const MockTests = () => {
     return () => {
       mounted = false
     }
-  }, [selectedGroup, selectedTestCategory, effectiveSubjectId, selectedStandardId, selectedUnitId])
+  }, [selectedGroup, selectedTestCategory, effectiveSubjectId, selectedStandardId, selectedUnitId, syllabusSyncTick])
 
   const fetchPublishedTests = async () => {
     try {
@@ -1012,7 +1017,12 @@ const MockTests = () => {
 
         {showReview && (
           <div className="pyp-review-list">
-            {examResult.responses.map((r, idx) => (
+            {examResult.responses.map((r, idx) => {
+              const rTr = questionLang === 'ta' ? translations[r.questionId] : undefined
+              const rQuestion = rTr?.question || r.questionText
+              const rOpts = rTr?.options && rTr.options.length === (r.options || []).length ? rTr.options : r.options
+              const rExplanation = rTr?.explanation || r.explanation
+              return (
               <div key={r.questionId} className="pyp-review-item glass">
                 <div className="pyp-review-item-head">
                   <span className="pyp-q-badge">Question {idx + 1}</span>
@@ -1020,9 +1030,9 @@ const MockTests = () => {
                     {r.selectedOption === null ? 'Unanswered' : r.isCorrect ? 'Correct' : 'Incorrect'}
                   </span>
                 </div>
-                <p className="pyp-review-qtext">{r.questionText}</p>
-                <div className="pyp-review-opts">
-                  {(r.options || []).map((opt, oIdx) => {
+                <p className="pyp-review-qtext" data-no-translate="true">{rQuestion}</p>
+                <div className="pyp-review-opts" data-no-translate="true">
+                  {(rOpts || []).map((opt, oIdx) => {
                     const isCorrectOpt = oIdx === r.correctAnswer
                     const isChosen = oIdx === r.selectedOption
                     let cls = 'pyp-review-opt'
@@ -1038,13 +1048,14 @@ const MockTests = () => {
                     )
                   })}
                 </div>
-                {r.explanation && (
-                  <div className="pyp-review-explanation">
-                    <strong>Explanation:</strong> {r.explanation}
+                {rExplanation && (
+                  <div className="pyp-review-explanation" data-no-translate="true">
+                    <strong>{questionLang === 'ta' ? 'விளக்கம்:' : 'Explanation:'}</strong> {rExplanation}
                   </div>
                 )}
               </div>
-            ))}
+              )
+            })}
           </div>
         )}
       </div>
@@ -1099,7 +1110,7 @@ const MockTests = () => {
               <Clock size={16} />
               <span>{formatCountdown(secondsLeft)}</span>
             </div>
-            <div className="mcq-lang-switch glass" role="group" aria-label="Question language">
+            <div className="mcq-lang-switch glass" role="group" aria-label="Question language" data-no-translate="true">
               <Languages size={14} className="mcq-lang-icon" />
               <button
                 type="button"
@@ -1141,9 +1152,9 @@ const MockTests = () => {
               )}
             </div>
 
-            <h2 className="pyp-q-text">{displayedQ}</h2>
+            <h2 className="pyp-q-text" data-no-translate="true">{displayedQ}</h2>
 
-            <div className="pyp-options-list" role="radiogroup" aria-label={`Question ${currentIndex + 1} options`}>
+            <div className="pyp-options-list" role="radiogroup" aria-label={`Question ${currentIndex + 1} options`} data-no-translate="true">
               {(displayedOpts || []).map((opt: string, idx: number) => {
                 const isSelected = selectedOpt === idx
                 return (
@@ -1259,10 +1270,6 @@ const MockTests = () => {
   const isUnitTestsView =
     selectedTestCategory === 'unit_wise' && searchParams.get('step') === 'unit_tests' && Boolean(selectedUnitId)
   const isSubListingView = isFullLengthTestsView || isUnitTestsView
-  const activeUnitObj = useMemo(
-    () => registryUnits.find((u) => u.id === selectedUnitId) || null,
-    [registryUnits, selectedUnitId]
-  )
   const isMobileUnitsPage =
     isMobile &&
     selectedTestCategory !== 'full_length' &&

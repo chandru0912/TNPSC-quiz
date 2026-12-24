@@ -124,6 +124,8 @@ export function normalizeTamilPdfText(raw: string): string {
 export function cleanText(raw: string): string {
   if (!raw) return '';
   return normalizeTamilPdfText(raw)
+    .replace(/[\u0099\uF06E\uF076\uF0A7\uF0B7\uF0D8\uF0FC]/g, '•')
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\uE000-\uF8FF]/g, ' ')
     .replace(/\r\n/g, '\n')
     .replace(/\r/g, '\n')
     .replace(/\t/g, ' ')
@@ -216,6 +218,8 @@ export function isFrontOrBackMatterPage(
       lower.includes('நீராருங்') ||
       lower.includes('தமிழ்த்தாய் வாழ்த்து') ||
       lower.includes('பொருளடக்கம்') ||
+      lower.includes('பொபாருளடக்கம்') ||
+      lower.includes('பாடப் பொபாருளடக்கம்') ||
       lower.includes('table of contents') ||
       /(?:^|\n)\s*contents\s*(?:$|\n)/i.test(cleaned) ||
       lower.includes('untouchability') ||
@@ -240,7 +244,10 @@ export function isFrontOrBackMatterPage(
       lower.includes('ஆசிரியர் குழு') ||
       lower.includes('printed at') ||
       lower.includes('this book has been printed on') ||
-      lower.includes('wrapper'))
+      lower.includes('wrapper') ||
+      (pageNum >= totalPages - 1 &&
+        cleaned.replace(/[^\p{L}]/gu, '').length < 120 &&
+        /\.indd\b/i.test(cleaned)))
   ) {
     return 'back_matter';
   }
@@ -279,7 +286,11 @@ function cleanDetectedTitle(raw: string): string | undefined {
     .replace(/^[\s\-–—:|.•*]+|[\s\-–—:|.•*]+$/g, '')
     .trim();
   if (cleaned.length < 3 || cleaned.length > 110) return undefined;
-  if (/^(?:\d+|page\s*\d+|www\.|http|indd|standard\s*\d+|class\s*\d+|term\s*\d+)$/i.test(cleaned)) {
+  if (
+    /^(?:\d+|page\s*\d+|www\.|http|indd|standard\s*\d+|class\s*\d+|term\s*\d+|learning objectives|pathway|summary|evaluation|exercises|glossary|points to remember|introduction|activity|student activity|do you know|explore|map activity|internet resources|art and design team|மதிப்பீடு|செயல்பாடு|பயிற்சி|கற்றல் நோக்கங்கள்|நினைவில் கொள்க)$/i.test(
+      cleaned
+    )
+  ) {
     return undefined;
   }
   return cleaned;
@@ -401,6 +412,36 @@ export function extractPageSyllabusMeta(
         if (titleCandidate && !lessonTitle) {
           lessonTitle = titleCandidate;
           chapterTitle = titleCandidate;
+        }
+      }
+    }
+  }
+
+  // 3B. Samacheer Kalvi unit-opener format where printed page precedes "<N> <Title>" and a real unit-opener cue appears near top
+  if (!unitId) {
+    const hasUnitOpenerCue =
+      /\blearning objectives\b/i.test(cleanedText) ||
+      /(?:^|\n)\s*unit\s*(?:\d+|[ivx]+)?\s*$/im.test(topSlice) ||
+      /(?:^|\n)\s*(?:அலகு|அைகு)\s*(?:\d+|[-–—:])?\s*$/im.test(topSlice) ||
+      /கற்றல்\s*(?:நோக்க|ந்நநாக்க|நோோக்க|நோக்க|நநாக்க)/i.test(cleanedText);
+    if (hasUnitOpenerCue) {
+      const openerMatch = topSlice.match(
+        /(?:^|\n)\s*(?:\d{1,3}[ \t]*\n[ \t]*)?(\d{1,2})[ \t]+([A-Z\u0B80-\u0BFF][A-Za-z0-9\u0B80-\u0BFF ,&'–\-]{2,75})(?=\n|$)/
+      );
+      if (openerMatch) {
+        const parsed = parseUnitNumberToken(openerMatch[1]);
+        const titleCandidate = cleanDetectedTitle(openerMatch[2] || '');
+        if (
+          parsed &&
+          parsed >= 1 &&
+          parsed <= 25 &&
+          titleCandidate &&
+          !/^(?:activity|table|evaluation|figure|step|choose|fill|answer|points|செயல்பாடு|மதிப்பீடு|பயன்பாட்டு)/i.test(titleCandidate)
+        ) {
+          unitId = parsed;
+          unitTitle = isTamilBook ? `அலகு ${parsed} - ${titleCandidate}` : `Unit ${parsed} - ${titleCandidate}`;
+          chapterTitle = titleCandidate;
+          if (!lessonTitle) lessonTitle = titleCandidate;
         }
       }
     }

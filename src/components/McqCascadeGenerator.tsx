@@ -58,7 +58,7 @@ export interface GeneratedQuestion {
   topic?: string | null
   sourcePdf?: string | null
   sourcePage?: number | null
-  aiProvider?: 'claude' | 'gemini' | string
+  aiProvider?: 'claude' | 'gemini' | 'nemotron' | 'ollama' | string
 }
 
 export interface GenerationResult {
@@ -124,10 +124,11 @@ export const McqCascadeGenerator: React.FC<McqCascadeGeneratorProps> = ({
   const [volume, setVolume] = useState('Not Applicable')
   const [volumeOptions, setVolumeOptions] = useState<string[]>(['Not Applicable'])
 
-  // Step 8: AI Provider Engine Selection (Independent Claude & Gemini)
-  const [aiProvider, setAiProvider] = useState<'claude' | 'gemini'>('claude')
+  // Step 8: AI Provider Engine Selection (Claude, Gemini & NVIDIA Nemotron 3 Ultra)
+  const [aiProvider, setAiProvider] = useState<'claude' | 'gemini' | 'nemotron'>('claude')
   const [claudeStatusInfo, setClaudeStatusInfo] = useState<{ configured: boolean; connected: boolean; model?: string } | null>(null)
   const [geminiStatusInfo, setGeminiStatusInfo] = useState<{ configured: boolean; connected: boolean; model?: string; status?: string } | null>(null)
+  const [nemotronStatusInfo, setNemotronStatusInfo] = useState<{ configured: boolean; connected: boolean; model?: string; status?: string } | null>(null)
 
   // Steps 9, 10, 11: Generation Settings
   const [questionCount, setQuestionCount] = useState(100)
@@ -661,13 +662,15 @@ export const McqCascadeGenerator: React.FC<McqCascadeGeneratorProps> = ({
         const statuses = Array.isArray(data) ? data : (data?.providers || [])
         if (Array.isArray(statuses) && statuses.length > 0) {
           const active = statuses.find((p: any) => p.isActive) || statuses.find((p: any) => p.provider === data?.activeProvider)
-          if (active && (active.provider === 'gemini' || active.provider === 'claude')) {
+          if (active && (active.provider === 'gemini' || active.provider === 'claude' || active.provider === 'nemotron')) {
             setAiProvider(active.provider)
           }
           const c = statuses.find((p: any) => p.provider === 'claude')
           if (c) setClaudeStatusInfo({ configured: Boolean(c.configured), connected: Boolean(c.connected), model: c.model })
           const g = statuses.find((p: any) => p.provider === 'gemini')
           if (g) setGeminiStatusInfo({ configured: Boolean(g.configured), connected: Boolean(g.connected), model: g.model, status: g.status })
+          const n = statuses.find((p: any) => p.provider === 'nemotron')
+          if (n) setNemotronStatusInfo({ configured: Boolean(n.configured), connected: Boolean(n.connected), model: n.model, status: n.status })
         }
       })
       .catch(() => {})
@@ -782,14 +785,21 @@ export const McqCascadeGenerator: React.FC<McqCascadeGeneratorProps> = ({
                 requestedCount: latestJob.requested_question_count,
                 generatedCount: latestJob.generated_count,
                 failedCount: latestJob.failed_count || 0,
-                provider: latestJob.provider === 'claude' ? 'Claude AI' : 'Gemini AI',
+                provider:
+                  latestJob.provider === 'claude'
+                    ? 'Claude AI'
+                    : latestJob.provider === 'nemotron'
+                    ? 'NVIDIA Nemotron 3 Ultra'
+                    : latestJob.provider === 'ollama'
+                    ? 'Ollama Local AI'
+                    : 'Gemini AI',
                 groupLabel,
                 subject: latestJob.subject,
                 standard: latestJob.standard_id,
                 unitLabel: latestJob.unit_title ? `Unit ${latestJob.unit_id} - ${latestJob.unit_title}` : `Unit ${latestJob.unit_id}`,
                 lessonTitle: latestJob.lesson_title,
                 medium: latestJob.language === 'tamil' ? 'Tamil Medium' : 'English Medium',
-                status: latestJob.generated_count < latestJob.requested_question_count ? 'Partial Success (Saved to Staging)' : 'Completed & Saved to Staging',
+                status: latestJob.generated_count < latestJob.requested_question_count ? 'PARTIAL - Missing MCQs (Saved to Staging)' : 'Completed & Saved to Staging',
               })
               setProgress({
                 pct: 100,
@@ -874,7 +884,16 @@ export const McqCascadeGenerator: React.FC<McqCascadeGeneratorProps> = ({
     if (!selectedLessonObj || !selectedTextbook) return
 
     setIsGenerating(true)
-    setProgress({ pct: 5, step: `Connecting to ${aiProvider === 'claude' ? 'Claude AI' : 'Gemini AI'} & verifying lesson textbook...` })
+    setProgress({
+      pct: 5,
+      step: `Connecting to ${
+        aiProvider === 'claude'
+          ? 'Claude AI'
+          : aiProvider === 'nemotron'
+          ? 'NVIDIA Nemotron 3 Ultra'
+          : 'Gemini AI'
+      } & verifying lesson textbook...`,
+    })
     setError(null)
     setResult(null)
 
@@ -1495,7 +1514,7 @@ export const McqCascadeGenerator: React.FC<McqCascadeGeneratorProps> = ({
         }}
       >
         <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-          <Cpu size={16} style={{ color: aiProvider === 'claude' ? '#c084fc' : '#38bdf8' }} />
+          <Cpu size={16} style={{ color: aiProvider === 'claude' ? '#c084fc' : aiProvider === 'nemotron' ? '#a3e635' : '#38bdf8' }} />
           <span style={{ fontSize: '0.84rem', fontWeight: 600, color: '#f8fafc' }}>
             8. AI Provider Engine:
           </span>
@@ -1546,10 +1565,42 @@ export const McqCascadeGenerator: React.FC<McqCascadeGeneratorProps> = ({
             >
               🔵 Google Gemini AI
             </button>
+            <button
+              type="button"
+              onClick={() => setAiProvider('nemotron')}
+              disabled={isGenerating}
+              style={{
+                padding: '0.35rem 0.85rem',
+                borderRadius: '6px',
+                border: 'none',
+                fontSize: '0.78rem',
+                fontWeight: 700,
+                cursor: isGenerating ? 'not-allowed' : 'pointer',
+                background: aiProvider === 'nemotron' ? 'rgba(132, 204, 22, 0.25)' : 'transparent',
+                color: aiProvider === 'nemotron' ? '#bef264' : '#94a3b8',
+                boxShadow: aiProvider === 'nemotron' ? '0 2px 8px rgba(132, 204, 22, 0.2)' : 'none',
+              }}
+            >
+              🟢 NVIDIA Nemotron 3 Ultra
+            </button>
           </div>
 
           {/* Real-time Status Badge */}
-          {aiProvider === 'gemini' ? (
+          {aiProvider === 'nemotron' ? (
+            nemotronStatusInfo?.connected ? (
+              <span style={{ fontSize: '0.74rem', fontWeight: 700, padding: '0.2rem 0.6rem', borderRadius: '999px', background: 'rgba(132, 204, 22, 0.2)', border: '1px solid rgba(132, 204, 22, 0.45)', color: '#a3e635', display: 'inline-flex', alignItems: 'center', gap: '0.3rem' }}>
+                <Check size={11} /> CONNECTED ({nemotronStatusInfo.model || 'nvidia/nemotron-3-ultra-550b-a55b'})
+              </span>
+            ) : nemotronStatusInfo?.configured ? (
+              <span style={{ fontSize: '0.74rem', fontWeight: 700, padding: '0.2rem 0.6rem', borderRadius: '999px', background: 'rgba(132, 204, 22, 0.16)', border: '1px solid rgba(132, 204, 22, 0.4)', color: '#bef264', display: 'inline-flex', alignItems: 'center', gap: '0.3rem' }}>
+                <Check size={11} /> READY ({nemotronStatusInfo.model || 'nvidia/nemotron-3-ultra-550b-a55b'})
+              </span>
+            ) : (
+              <span style={{ fontSize: '0.74rem', fontWeight: 700, padding: '0.2rem 0.6rem', borderRadius: '999px', background: 'rgba(239, 68, 68, 0.15)', border: '1px solid rgba(239, 68, 68, 0.35)', color: '#f87171', display: 'inline-flex', alignItems: 'center', gap: '0.3rem' }}>
+                <AlertTriangle size={11} /> NVIDIA_API_KEY NOT CONFIGURED
+              </span>
+            )
+          ) : aiProvider === 'gemini' ? (
             geminiStatusInfo?.connected ? (
               <span style={{ fontSize: '0.74rem', fontWeight: 700, padding: '0.2rem 0.6rem', borderRadius: '999px', background: 'rgba(16, 185, 129, 0.2)', border: '1px solid rgba(16, 185, 129, 0.45)', color: '#34d399', display: 'inline-flex', alignItems: 'center', gap: '0.3rem' }}>
                 <Check size={11} /> CONNECTED ({geminiStatusInfo.model})
@@ -1695,6 +1746,8 @@ export const McqCascadeGenerator: React.FC<McqCascadeGeneratorProps> = ({
             cursor: isGenerating || validationErrors.length > 0 ? 'not-allowed' : 'pointer',
             background: aiProvider === 'claude'
               ? 'linear-gradient(135deg, #c084fc 0%, #a855f7 100%)'
+              : aiProvider === 'nemotron'
+              ? 'linear-gradient(135deg, #84cc16 0%, #65a30d 100%)'
               : 'linear-gradient(135deg, #38bdf8 0%, #0284c7 100%)',
             color: '#000000',
             fontWeight: 700,
@@ -1707,8 +1760,20 @@ export const McqCascadeGenerator: React.FC<McqCascadeGeneratorProps> = ({
           )}
           <span>
             {isGenerating
-              ? `Generating MCQs with ${aiProvider === 'claude' ? 'Claude AI' : 'Gemini AI'}...`
-              : `12. Generate ${questionCount} MCQs with ${aiProvider === 'claude' ? 'Claude AI' : 'Gemini AI'}`}
+              ? `Generating MCQs with ${
+                  aiProvider === 'claude'
+                    ? 'Claude AI'
+                    : aiProvider === 'nemotron'
+                    ? 'NVIDIA Nemotron 3 Ultra'
+                    : 'Gemini AI'
+                }...`
+              : `12. Generate ${questionCount} MCQs with ${
+                  aiProvider === 'claude'
+                    ? 'Claude AI'
+                    : aiProvider === 'nemotron'
+                    ? 'NVIDIA Nemotron 3 Ultra'
+                    : 'Gemini AI'
+                }`}
           </span>
         </button>
 
@@ -1959,15 +2024,34 @@ export const McqCascadeGenerator: React.FC<McqCascadeGeneratorProps> = ({
                         fontSize: '0.68rem',
                         fontWeight: 700,
                         letterSpacing: '0.02em',
-                        background: question.aiProvider === 'gemini' ? 'rgba(56, 189, 248, 0.18)' : 'rgba(192, 132, 252, 0.18)',
-                        border: question.aiProvider === 'gemini' ? '1px solid rgba(56, 189, 248, 0.4)' : '1px solid rgba(192, 132, 252, 0.4)',
-                        color: question.aiProvider === 'gemini' ? '#38bdf8' : '#c084fc',
+                        background:
+                          question.aiProvider === 'gemini'
+                            ? 'rgba(56, 189, 248, 0.18)'
+                            : question.aiProvider === 'nemotron'
+                            ? 'rgba(132, 204, 22, 0.18)'
+                            : 'rgba(192, 132, 252, 0.18)',
+                        border:
+                          question.aiProvider === 'gemini'
+                            ? '1px solid rgba(56, 189, 248, 0.4)'
+                            : question.aiProvider === 'nemotron'
+                            ? '1px solid rgba(132, 204, 22, 0.4)'
+                            : '1px solid rgba(192, 132, 252, 0.4)',
+                        color:
+                          question.aiProvider === 'gemini'
+                            ? '#38bdf8'
+                            : question.aiProvider === 'nemotron'
+                            ? '#a3e635'
+                            : '#c084fc',
                         display: 'inline-flex',
                         alignItems: 'center',
                         gap: '0.2rem',
                       }}
                     >
-                      {question.aiProvider === 'gemini' ? '🔵 Gemini AI' : '🟣 Claude AI'}
+                      {question.aiProvider === 'gemini'
+                        ? '🔵 Gemini AI'
+                        : question.aiProvider === 'nemotron'
+                        ? '🟢 NVIDIA Nemotron'
+                        : '🟣 Claude AI'}
                     </span>
                   )}
                 </div>

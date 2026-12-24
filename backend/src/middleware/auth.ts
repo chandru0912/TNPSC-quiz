@@ -6,7 +6,7 @@ import {
   SESSION_REVOKED_MESSAGE,
 } from '../services/studentSessionService';
 
-const isProdEnv = process.env.NODE_ENV === 'production' || Boolean(process.env.VERCEL);
+export const isProdEnv = process.env.NODE_ENV === 'production' || Boolean(process.env.VERCEL);
 const LEGACY_DEV_ADMIN_SECRET = 'tnpsc_quiz_admin_jwt_secret_key_2026';
 const LEGACY_DEV_STUDENT_SECRET = 'tnpsc_student_session_secret_key_2026';
 const MIN_PROD_SECRET_LENGTH = 32;
@@ -617,8 +617,14 @@ export async function requireStudentOrAdminAuth(
     return next();
   }
 
+  // DEVELOPMENT ONLY: Allow demo tokens ONLY when explicitly running locally (not on Vercel/preview)
+  // This prevents accidental bypass on preview/staging deployments where NODE_ENV might not be 'production'
+  const isLocalDev =
+    !process.env.VERCEL &&
+    (process.env.NODE_ENV === 'development' || process.env.NODE_ENV === 'local');
+
   if (
-    process.env.NODE_ENV !== 'production' &&
+    isLocalDev &&
     (token === 'demo_token' || token === 'admin_token' || token === 'dev')
   ) {
     req.adminUser = {

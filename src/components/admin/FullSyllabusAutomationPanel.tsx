@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import {
   ChevronDown,
   ChevronRight,
@@ -28,15 +28,57 @@ export interface AutomationBatchCheckpoint {
   pendingCount?: number;
   stagedQuestionIds: number[];
   workflowId: string | null;
-  status: 'pending' | 'running' | 'retrying' | 'partial' | 'completed' | 'failed';
+  batchExecutionId?: string | null;
+  idempotencyKey?: string | null;
+  status: 'pending' | 'running' | 'validating' | 'top_up_required' | 'retrying' | 'partial' | 'completed' | 'failed';
   retryCount: number;
   retryAttempt?: number;
+  maxRetryAttempts?: number;
+  lastHttpStatus?: number | null;
+  retryDelayMs?: number | null;
   apiResponseStatus?: string | null;
   finishReason?: string | null;
+  provider?: string | null;
+  executionStageKey?: string | null;
   activeModel?: string | null;
+  endpoint?: string | null;
+  requestId?: string | null;
   durationMs?: number | null;
   nextRetryStatus?: string | null;
+  nextRetryAt?: string | null;
   lastCheckpointAt?: string | null;
+  lastHeartbeatAt?: string | null;
+  checkpointState?:
+    | 'BATCH_CREATED'
+    | 'GENERATION_STARTED'
+    | 'GEMINI_REQUEST_SENT'
+    | 'RESPONSE_RECEIVED'
+    | 'QUESTIONS_PARSED'
+    | 'QUESTIONS_VALIDATED'
+    | 'QUESTIONS_SAVED'
+    | 'BATCH_COMPLETED'
+    | null;
+  workerId?: string | null;
+  leaseExpiresAt?: string | null;
+  errorType?:
+    | 'GEMINI_TIMEOUT'
+    | 'NEMOTRON_TIMEOUT'
+    | 'OLLAMA_TIMEOUT'
+    | 'AI_TIMEOUT'
+    | 'WORKER_STOPPED'
+    | 'DATABASE_SAVE_FAILED'
+    | 'RATE_LIMIT'
+    | 'GEMINI_OVERLOADED'
+    | 'NEMOTRON_OVERLOADED'
+    | 'OLLAMA_OVERLOADED'
+    | 'AI_OVERLOADED'
+    | 'NETWORK_INTERRUPTION'
+    | 'ADMIN_PAUSED'
+    | 'SOURCE_CONTENT_MISSING'
+    | 'GENERATION_FAILED'
+    | null;
+  errorSummary?: string | null;
+  recoveryAvailable?: boolean;
   errorMessage: string | null;
   updatedAt: string;
 }
@@ -60,7 +102,10 @@ export interface AutomationLessonTaskRecord {
   currentStage: string | null;
   status:
     | 'pending'
+    | 'recovering'
+    | 'resuming'
     | 'processing'
+    | 'verifying'
     | 'retrying'
     | 'waiting'
     | 'completed'
@@ -83,6 +128,10 @@ export interface AutomationLessonTaskRecord {
   mcqsStaged: number;
   stagedQuestionIds: number[];
   retryCount: number;
+  workerId?: string | null;
+  leaseExpiresAt?: string | null;
+  lastHeartbeatAt?: string | null;
+  lastCheckpointState?: string | null;
   startedAt: string | null;
   completedAt: string | null;
   errorDetails: string | null;
@@ -157,6 +206,12 @@ export interface AutomationJobSnapshot {
     verificationPercent: number;
     stagingPercent: number;
   };
+  defaults?: {
+    questionCount?: number;
+    language?: 'tamil' | 'english';
+    difficulty?: string;
+    provider?: 'gemini' | 'claude' | 'openai' | 'ollama' | 'nemotron';
+  };
   standards: AutomationStandardProgressRecord[];
   tasks: AutomationLessonTaskRecord[];
   logs: AutomationExecutionLogRecord[];
@@ -190,6 +245,23 @@ export interface AutomationJobSummary {
 }
 
 export interface PipelineHealthSnapshot {
+  activeProvider?: {
+    provider: 'gemini' | 'claude' | 'openai' | 'ollama' | 'nemotron';
+    name: string;
+    model: string;
+    isActive?: boolean;
+    status?: string;
+    endpoint?: string;
+  } | null;
+  nemotron?: {
+    configured: boolean;
+    connected: boolean;
+    status: string;
+    model: string;
+    baseUrl?: string;
+    endpoint?: string;
+    message?: string;
+  };
   gemini: {
     configured: boolean;
     primaryModel: string;
@@ -204,6 +276,17 @@ export interface PipelineHealthSnapshot {
     lastSuccessAt: string | null;
     lastFailureAt: string | null;
     lastFailureReason: string | null;
+  };
+  ollama?: {
+    available: boolean;
+    localhostOnly: boolean;
+    configured: boolean;
+    connected: boolean;
+    status: string;
+    endpoint: string | null;
+    model: string | null;
+    installedModels?: Array<{ name: string; parameterSize?: string; quantization?: string }>;
+    message: string;
   };
   googleDrive: {
     ok: boolean;
@@ -229,6 +312,7 @@ interface FullSyllabusAutomationPanelProps {
   onRetryBatch?: (taskId: string, batchNumber?: number) => void;
   onResumeAllPending?: () => void;
   onTestGeminiConnection?: () => void;
+  onTestOllamaConnection?: () => void;
   onValidateModels?: () => void;
   onInspectLessonWorkflow?: (workflowId: string) => void;
   onNavigateToStaging?: () => void;
@@ -238,8 +322,11 @@ interface FullSyllabusAutomationPanelProps {
 
 const STATUS_LABEL: Record<string, string> = {
   completed: 'Completed',
+  recovering: 'Recovering',
+  resuming: 'Resuming',
   processing: 'Generating',
   generating: 'Generating',
+  verifying: 'Verifying',
   validating: 'Validating',
   top_up_required: 'Top-up Required',
   retrying: 'Retrying',
@@ -252,10 +339,16 @@ const STATUS_LABEL: Record<string, string> = {
 };
 
 function StatusDot({ status }: { status: string }) {
+  const isActive =
+    status === 'processing' ||
+    status === 'recovering' ||
+    status === 'resuming' ||
+    status === 'verifying' ||
+    status === 'validating';
   const cls =
     status === 'completed'
       ? 'fsa-badge-completed'
-      : status === 'processing'
+      : isActive
       ? 'fsa-badge-processing'
       : status === 'retrying' || status === 'partially_completed' || status === 'waiting'
       ? 'fsa-badge-waiting'
@@ -266,7 +359,7 @@ function StatusDot({ status }: { status: string }) {
   return (
     <span className={`fsa-status-badge ${cls}`}>
       {status === 'completed' && <CheckCircle2 size={12} />}
-      {(status === 'processing' || status === 'retrying') && <Loader2 size={12} className="spin-icon" />}
+      {(isActive || status === 'retrying') && <Loader2 size={12} className="spin-icon" />}
       {(status === 'failed' || status === 'source_content_missing') && <XCircle size={12} />}
       {(status === 'pending' || status === 'waiting' || status === 'partially_completed') && <Clock size={12} />}
       {STATUS_LABEL[status] || status}
@@ -286,6 +379,7 @@ export const FullSyllabusAutomationPanel: React.FC<FullSyllabusAutomationPanelPr
   onRetryBatch,
   onResumeAllPending,
   onTestGeminiConnection,
+  onTestOllamaConnection,
   onValidateModels,
   onInspectLessonWorkflow,
   onNavigateToStaging,
@@ -293,6 +387,24 @@ export const FullSyllabusAutomationPanel: React.FC<FullSyllabusAutomationPanelPr
   onSyncDb,
 }) => {
   const [showErrorDetails, setShowErrorDetails] = useState(false);
+  const [retryNowMs, setRetryNowMs] = useState(() => Date.now());
+  const hasActiveRetryCountdown = useMemo(
+    () =>
+      job.tasks.some(
+        (t) =>
+          t.status === 'retrying' ||
+          (t.batchCheckpoints || []).some((cp) => cp.status === 'retrying' && Boolean(cp.nextRetryAt))
+      ),
+    [job.tasks]
+  );
+
+  useEffect(() => {
+    if (!hasActiveRetryCountdown) return;
+    setRetryNowMs(Date.now());
+    const id = window.setInterval(() => setRetryNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [hasActiveRetryCountdown]);
+
   const [expandedStandards, setExpandedStandards] = useState<Record<number, boolean>>(() => {
     const initial: Record<number, boolean> = {};
     if (job.currentStandard) initial[job.currentStandard] = true;
@@ -387,9 +499,23 @@ export const FullSyllabusAutomationPanel: React.FC<FullSyllabusAutomationPanelPr
     return { failedBatches, pendingBatches, completedBatches, totalBatchRetries, latestBatchFailure };
   }, [job.tasks]);
 
-  const activeModelDisplay =
-    pipelineHealth?.gemini?.activeModel || pipelineHealth?.gemini?.primaryModel || 'gemini-3.5-flash-lite';
-  const apiStatusDisplay = pipelineHealth?.gemini?.lastApiStatus || 'READY';
+  const effectiveProvider = job.defaults?.provider || pipelineHealth?.activeProvider?.provider || 'gemini';
+  const isOllamaJob = effectiveProvider === 'ollama';
+  const isNemotronJob = effectiveProvider === 'nemotron';
+  const activeModelDisplay = isOllamaJob
+    ? pipelineHealth?.ollama?.model || 'qwen3:8b'
+    : isNemotronJob
+    ? pipelineHealth?.nemotron?.model || 'nvidia/nemotron-3-ultra-550b-a55b'
+    : pipelineHealth?.gemini?.activeModel || pipelineHealth?.gemini?.primaryModel || 'gemini-3.5-flash-lite';
+  const apiStatusDisplay = isOllamaJob
+    ? pipelineHealth?.ollama?.connected
+      ? 'CONNECTED (LOCALHOST)'
+      : pipelineHealth?.ollama?.status || 'OFFLINE'
+    : isNemotronJob
+    ? pipelineHealth?.nemotron?.connected
+      ? 'CONNECTED (NVIDIA NIM)'
+      : pipelineHealth?.nemotron?.status || (pipelineHealth?.nemotron?.configured ? 'READY' : 'OFFLINE')
+    : pipelineHealth?.gemini?.lastApiStatus || 'READY';
   const totalRetriesDisplay =
     batchStats.totalBatchRetries + Number(pipelineHealth?.gemini?.retryCount || 0);
   const lastSuccessDisplay = pipelineHealth?.gemini?.lastSuccessAt
@@ -400,7 +526,7 @@ export const FullSyllabusAutomationPanel: React.FC<FullSyllabusAutomationPanelPr
   const detailedFailureReason =
     batchStats.latestBatchFailure ||
     job.errorDetails ||
-    pipelineHealth?.gemini?.lastFailureReason ||
+    (effectiveProvider === 'gemini' ? pipelineHealth?.gemini?.lastFailureReason : null) ||
     null;
 
   const progressBars = [
@@ -461,10 +587,16 @@ export const FullSyllabusAutomationPanel: React.FC<FullSyllabusAutomationPanelPr
               ))}
             </select>
           )}
-          {onTestGeminiConnection && (
+          {onTestGeminiConnection && !isOllamaJob && !isNemotronJob && (
             <button type="button" className="aiwf-btn ghost" onClick={onTestGeminiConnection} disabled={actionBusy}>
               <ShieldCheck size={13} />
               Test Gemini Connection
+            </button>
+          )}
+          {onTestOllamaConnection && pipelineHealth?.ollama?.available && (
+            <button type="button" className="aiwf-btn ghost" onClick={onTestOllamaConnection} disabled={actionBusy}>
+              <ShieldCheck size={13} />
+              Test Ollama Local
             </button>
           )}
           {onValidateModels && (
@@ -571,15 +703,27 @@ export const FullSyllabusAutomationPanel: React.FC<FullSyllabusAutomationPanelPr
       {/* Gemini Queue, Batch Reliability & Google Drive OAuth Health Telemetry */}
       <div className="fsa-health-strip" aria-label="Pipeline Health and Batch Diagnostics">
         <div className="fsa-health-pill">
-          <span className="fsa-health-label">Active Model</span>
+          <span className="fsa-health-label">
+            {isOllamaJob ? 'Ollama Local Model' : isNemotronJob ? 'Nemotron Model' : 'Active Model'}
+          </span>
           <strong>{activeModelDisplay}</strong>
         </div>
         <div className="fsa-health-pill">
           <span className="fsa-health-label">API Status</span>
-          <strong className={apiStatusDisplay.includes('200') || apiStatusDisplay === 'READY' ? 'ok' : 'warn'}>
+          <strong className={apiStatusDisplay.includes('200') || apiStatusDisplay === 'READY' || apiStatusDisplay.includes('CONNECTED') ? 'ok' : 'warn'}>
             {apiStatusDisplay}
           </strong>
         </div>
+        {pipelineHealth?.ollama?.available && (
+          <div className="fsa-health-pill">
+            <span className="fsa-health-label">Ollama Local</span>
+            <strong className={pipelineHealth.ollama.connected ? 'ok' : 'err'} title={pipelineHealth.ollama.message}>
+              {pipelineHealth.ollama.connected
+                ? `CONNECTED (${pipelineHealth.ollama.model || 'qwen3:8b'})`
+                : pipelineHealth.ollama.status || 'OFFLINE'}
+            </strong>
+          </div>
+        )}
         <div className="fsa-health-pill">
           <span className="fsa-health-label">Batches (Failed / Pending)</span>
           <strong className={batchStats.failedBatches > 0 ? 'err' : 'ok'}>
@@ -761,16 +905,54 @@ export const FullSyllabusAutomationPanel: React.FC<FullSyllabusAutomationPanelPr
                                       {activeBatch?.apiResponseStatus ? ` • ${activeBatch.apiResponseStatus}` : ''}
                                     </span>
                                   )}
-                                  {nextRetryLabel && (
-                                    <span className="fsa-lesson-agent" style={{ color: '#fde68a' }}>
-                                      {nextRetryLabel}
+                                  {(() => {
+                                    const retryingCp = (lesson.batchCheckpoints || []).find(
+                                      (b) => b.status === 'retrying' && (b.nextRetryAt || b.nextRetryStatus)
+                                    );
+                                    if (!retryingCp && !nextRetryLabel) return null;
+                                    let liveText = nextRetryLabel || retryingCp?.nextRetryStatus || '';
+                                    if (retryingCp?.nextRetryAt) {
+                                      const targetMs = Date.parse(retryingCp.nextRetryAt);
+                                      if (!Number.isNaN(targetMs)) {
+                                        const remSec = Math.max(0, Math.ceil((targetMs - retryNowMs) / 1000));
+                                        const nextAtt = Number(retryingCp.retryAttempt || 1) + 1;
+                                        const maxAtt = Number(retryingCp.maxRetryAttempts || 5);
+                                        const httpTag = retryingCp.lastHttpStatus ? `HTTP ${retryingCp.lastHttpStatus}` : retryingCp.apiResponseStatus || 'Retry';
+                                        const modelTag = retryingCp.activeModel ? ` • ${retryingCp.activeModel}` : '';
+                                        liveText =
+                                          remSec > 0
+                                            ? `Retrying attempt ${Math.min(nextAtt, maxAtt)}/${maxAtt} in ${remSec}s (${httpTag}${modelTag})`
+                                            : `Executing retry attempt ${Math.min(nextAtt, maxAtt)}/${maxAtt} (${httpTag}${modelTag})...`;
+                                      }
+                                    }
+                                    return (
+                                      <span className="fsa-lesson-agent" style={{ color: '#fde68a', fontWeight: 600 }}>
+                                        {liveText}
+                                      </span>
+                                    );
+                                  })()}
+                                  {(lesson.lastCheckpointState || activeBatch?.checkpointState || lastCheckpointAt) && (
+                                    <span
+                                      className="fsa-lesson-agent"
+                                      title={`Last verified checkpoint: ${lesson.lastCheckpointState || activeBatch?.checkpointState || 'BATCH_CREATED'}${lastCheckpointAt ? ` at ${lastCheckpointAt}` : ''}`}
+                                    >
+                                      Checkpoint: {lesson.lastCheckpointState || activeBatch?.checkpointState || 'BATCH_CREATED'}
+                                      {lastCheckpointAt ? ` (${new Date(lastCheckpointAt).toLocaleTimeString()})` : ''}
                                     </span>
                                   )}
-                                  {lastCheckpointAt && (
-                                    <span className="fsa-lesson-agent" title={`Last saved checkpoint: ${lastCheckpointAt}`}>
-                                      Checkpoint {new Date(lastCheckpointAt).toLocaleTimeString()}
-                                    </span>
-                                  )}
+                                  {(lesson.lastHeartbeatAt || activeBatch?.lastHeartbeatAt) &&
+                                    (lesson.status === 'processing' ||
+                                      lesson.status === 'retrying' ||
+                                      lesson.status === 'recovering' ||
+                                      lesson.status === 'resuming') && (
+                                      <span
+                                        className="fsa-lesson-agent"
+                                        style={{ color: '#86efac' }}
+                                        title={`Worker: ${lesson.workerId || activeBatch?.workerId || 'active'} • Lease: ${lesson.leaseExpiresAt || activeBatch?.leaseExpiresAt || 'active'}`}
+                                      >
+                                        Heartbeat {new Date(lesson.lastHeartbeatAt || activeBatch?.lastHeartbeatAt || '').toLocaleTimeString()}
+                                      </span>
+                                    )}
                                   {(lesson.status === 'processing' || lesson.status === 'retrying') && lesson.currentAgent && (
                                     <span className="fsa-lesson-agent">{lesson.currentAgent}</span>
                                   )}
@@ -799,12 +981,20 @@ export const FullSyllabusAutomationPanel: React.FC<FullSyllabusAutomationPanelPr
                                     <button
                                       type="button"
                                       className="fsa-mini-btn retry"
-                                      disabled={actionBusy}
+                                      disabled={
+                                        actionBusy ||
+                                        lesson.status === 'recovering' ||
+                                        lesson.status === 'resuming' ||
+                                        lesson.status === 'processing' ||
+                                        lesson.status === 'verifying'
+                                      }
                                       onClick={() => onRetryBatch(lesson.taskId, recoverableBatch.batchNumber)}
-                                      title={`Resume only Batch #${recoverableBatch.batchNumber} (${recoverableBatch.stagedCount}/${recoverableBatch.targetCount} staged; completed batches preserved)`}
+                                      title={`Resume only Batch #${recoverableBatch.batchNumber} (${recoverableBatch.stagedCount}/${recoverableBatch.targetCount} staged; completed batches & other lessons preserved)`}
                                     >
                                       <RotateCcw size={11} />
-                                      Resume Failed Batch #{recoverableBatch.batchNumber}
+                                      {lesson.status === 'recovering' || lesson.status === 'resuming'
+                                        ? 'Recovering...'
+                                        : `Resume Failed Batch #${recoverableBatch.batchNumber}`}
                                     </button>
                                   )}
                                   {(lesson.status === 'failed' ||
@@ -841,7 +1031,115 @@ export const FullSyllabusAutomationPanel: React.FC<FullSyllabusAutomationPanelPr
                                   <div className="fsa-lesson-shortfall">{lesson.shortfallReason}</div>
                                 )}
                                 {lesson.status === 'failed' && lesson.errorDetails && (
-                                  <div className="fsa-lesson-error">{lesson.errorDetails}</div>
+                                  <div className="fsa-lesson-error">
+                                    {(() => {
+                                      const failedCp = recoverableBatch || activeBatch;
+                                      const batchProvider = (failedCp?.provider || effectiveProvider || 'gemini').toLowerCase();
+                                      const timeoutCode =
+                                        batchProvider === 'nemotron'
+                                          ? 'NEMOTRON_TIMEOUT'
+                                          : batchProvider === 'ollama'
+                                          ? 'OLLAMA_TIMEOUT'
+                                          : 'GEMINI_TIMEOUT';
+                                      const timeoutLabel =
+                                        batchProvider === 'nemotron'
+                                          ? 'NVIDIA Nemotron 3 Ultra exceeded the configured API or execution timeout.'
+                                          : batchProvider === 'ollama'
+                                          ? 'Ollama Local AI exceeded the configured API timeout.'
+                                          : 'Gemini response exceeded the configured API timeout.';
+                                      const rateLimitLabel =
+                                        batchProvider === 'nemotron'
+                                          ? 'NVIDIA NIM API rate limit reached. Waiting before retry.'
+                                          : batchProvider === 'ollama'
+                                          ? 'Ollama concurrency limit reached. Waiting before retry.'
+                                          : 'Gemini API quota reached. Waiting before retry.';
+                                      const resolvedStage =
+                                        failedCp?.executionStageKey ||
+                                        (batchProvider === 'nemotron' &&
+                                        (!lesson.currentStage || lesson.currentStage === 'gemini_mcq_generator')
+                                          ? 'nvidia_nemotron_mcq_generator'
+                                          : batchProvider === 'ollama' &&
+                                            (!lesson.currentStage || lesson.currentStage === 'gemini_mcq_generator')
+                                          ? 'ollama_mcq_generator'
+                                          : lesson.currentStage || 'mcq_generation');
+                                      const inferredType =
+                                        failedCp?.errorType ||
+                                        (/timed?\s*out|504|ceiling/i.test(lesson.errorDetails)
+                                          ? timeoutCode
+                                          : /status "stopped"|worker stopped|interrupted/i.test(lesson.errorDetails)
+                                          ? 'WORKER_STOPPED'
+                                          : /\b429\b|rate.?limit|quota/i.test(lesson.errorDetails)
+                                          ? 'RATE_LIMIT'
+                                          : /postgres|database|sql|staging.*fail/i.test(lesson.errorDetails)
+                                          ? 'DATABASE_SAVE_FAILED'
+                                          : null);
+                                      const summary =
+                                        failedCp?.errorSummary ||
+                                        (inferredType === 'GEMINI_TIMEOUT' ||
+                                        inferredType === 'NEMOTRON_TIMEOUT' ||
+                                        inferredType === 'OLLAMA_TIMEOUT' ||
+                                        inferredType === 'AI_TIMEOUT'
+                                          ? timeoutLabel
+                                          : inferredType === 'WORKER_STOPPED'
+                                          ? 'Batch worker stopped unexpectedly. Recovery is available.'
+                                          : inferredType === 'RATE_LIMIT'
+                                          ? rateLimitLabel
+                                          : inferredType === 'DATABASE_SAVE_FAILED'
+                                          ? 'Question generation succeeded, but database persistence failed.'
+                                          : null);
+                                      const recoveryReady =
+                                        failedCp?.recoveryAvailable !== undefined
+                                          ? failedCp.recoveryAvailable
+                                          : inferredType !== 'SOURCE_CONTENT_MISSING';
+                                      const displayProvider =
+                                        batchProvider === 'nemotron'
+                                          ? 'NVIDIA'
+                                          : batchProvider === 'ollama'
+                                          ? 'OLLAMA'
+                                          : 'GEMINI';
+                                      return (
+                                        <>
+                                          {inferredType && (
+                                            <span
+                                              style={{
+                                                display: 'inline-block',
+                                                marginRight: 6,
+                                                padding: '1px 6px',
+                                                borderRadius: 4,
+                                                fontSize: 10,
+                                                fontWeight: 700,
+                                                background: 'rgba(239,68,68,0.2)',
+                                                color: '#fecaca',
+                                                border: '1px solid rgba(248,113,113,0.4)',
+                                              }}
+                                            >
+                                              {inferredType}
+                                            </span>
+                                          )}
+                                          {summary && <strong style={{ marginRight: 6 }}>{summary}</strong>}
+                                          <span>{lesson.errorDetails}</span>
+                                          <span style={{ display: 'block', marginTop: 3, fontSize: 11, opacity: 0.85 }}>
+                                            Task: {lesson.taskId}
+                                            {failedCp?.batchExecutionId ? ` • Batch ID: ${failedCp.batchExecutionId}` : ''}
+                                            {(lesson.workerId || failedCp?.workerId) ? ` • Worker: ${lesson.workerId || failedCp?.workerId}` : ''}
+                                            {(lesson.lastHeartbeatAt || failedCp?.lastHeartbeatAt)
+                                              ? ` • Heartbeat: ${new Date(lesson.lastHeartbeatAt || failedCp?.lastHeartbeatAt || '').toLocaleTimeString()}`
+                                              : ''}
+                                          </span>
+                                          <span style={{ display: 'block', marginTop: 2, fontSize: 11, opacity: 0.85 }}>
+                                            Generated: {lesson.mcqsStaged}/{lessonTarget} • Remaining: {pendingCount} • Retries: {totalRetries}
+                                            {` • Provider: ${displayProvider}`}
+                                            {` • Stage: ${resolvedStage}`}
+                                            {activeModelLabel ? ` • Model: ${activeModelLabel}` : ''}
+                                            {failedCp?.lastHttpStatus ? ` • HTTP ${failedCp.lastHttpStatus}` : ''}
+                                            {failedCp?.requestId ? ` • Req: ${failedCp.requestId}` : ''}
+                                            {` • Last Checkpoint: ${lesson.lastCheckpointState || failedCp?.checkpointState || 'BATCH_CREATED'}${lastCheckpointAt ? ` (${new Date(lastCheckpointAt).toLocaleTimeString()})` : ''}`}
+                                            {` • Recovery: ${recoveryReady ? 'Available' : 'Requires Source Fix'}`}
+                                          </span>
+                                        </>
+                                      );
+                                    })()}
+                                  </div>
                                 )}
                               </div>
                             );

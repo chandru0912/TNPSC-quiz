@@ -2,6 +2,7 @@ import pool from '../db';
 import {
   DriveTextbookRow,
   ensureDriveOAuthSchema,
+  getConnectedDriveAccountIdentity,
   PublicationStatus,
   ReviewStatus,
 } from './driveOAuthService';
@@ -21,6 +22,7 @@ export interface DriveTextbookFilters {
   medium?: string;
   publicationStatus?: string;
   includeTrashed?: boolean;
+  accountEmail?: string | null;
 }
 
 export interface BulkOperationRequest {
@@ -129,6 +131,11 @@ function buildFilterWhere(
     clauses.push('deleted_at IS NULL');
   }
 
+  if (filters?.accountEmail) {
+    clauses.push(`LOWER(COALESCE(drive_account_email, '')) = LOWER($${idx++})`);
+    params.push(filters.accountEmail.trim());
+  }
+
   if (excludeField !== 'standard' && filters?.standard && filters.standard !== 'all') {
     const parsedStd = Number(String(filters.standard).replace(/[^0-9]/g, ''));
     if (Number.isInteger(parsedStd) && parsedStd >= 6 && parsedStd <= 12) {
@@ -235,22 +242,42 @@ function buildScopeWhere(req: {
   return { whereSql: clauses.join(' AND '), params };
 }
 
-export async function getDriveTextbookCounts(): Promise<DriveTextbookCounts> {
+export async function getDriveTextbookCounts(): Promise<DriveTextbookCounts & { driveConnected: boolean; accountEmail: string | null }> {
   await ensureDriveOAuthSchema();
+  const identity = await getConnectedDriveAccountIdentity();
+
+  if (!identity.connected || !identity.accountEmail) {
+    return {
+      driveConnected: false,
+      accountEmail: null,
+      totalTextbooks: 0,
+      pendingReview: 0,
+      approved: 0,
+      publishedTextbooks: 0,
+      unpublishedTextbooks: 0,
+      rejectedTextbooks: 0,
+      failedSync: 0,
+      unavailableFiles: 0,
+      trashedTextbooks: 0,
+    };
+  }
 
   const [tbRes, failedRes] = await Promise.all([
-    pool.query(`
+    pool.query(
+      `
       SELECT
-        COUNT(*) FILTER (WHERE google_drive_file_id IS NOT NULL AND deleted_at IS NULL)::int AS total_textbooks,
-        COUNT(*) FILTER (WHERE google_drive_file_id IS NOT NULL AND deleted_at IS NULL AND UPPER(COALESCE(publication_status, 'PENDING_REVIEW')) = 'PENDING_REVIEW')::int AS pending_review,
-        COUNT(*) FILTER (WHERE google_drive_file_id IS NOT NULL AND deleted_at IS NULL AND UPPER(COALESCE(review_status, '')) = 'APPROVED')::int AS approved,
-        COUNT(*) FILTER (WHERE google_drive_file_id IS NOT NULL AND deleted_at IS NULL AND UPPER(COALESCE(publication_status, '')) = 'PUBLISHED')::int AS published_textbooks,
-        COUNT(*) FILTER (WHERE google_drive_file_id IS NOT NULL AND deleted_at IS NULL AND UPPER(COALESCE(publication_status, '')) = 'UNPUBLISHED')::int AS unpublished_textbooks,
-        COUNT(*) FILTER (WHERE google_drive_file_id IS NOT NULL AND deleted_at IS NULL AND UPPER(COALESCE(publication_status, '')) = 'REJECTED')::int AS rejected_textbooks,
-        COUNT(*) FILTER (WHERE google_drive_file_id IS NOT NULL AND deleted_at IS NULL AND drive_available = false)::int AS unavailable_files,
-        COUNT(*) FILTER (WHERE google_drive_file_id IS NOT NULL AND deleted_at IS NOT NULL)::int AS trashed_textbooks
+        COUNT(*) FILTER (WHERE google_drive_file_id IS NOT NULL AND deleted_at IS NULL AND LOWER(COALESCE(drive_account_email, '')) = LOWER($1) AND COALESCE(drive_available, true) = true AND COALESCE(is_invalid_pdf, false) = false)::int AS total_textbooks,
+        COUNT(*) FILTER (WHERE google_drive_file_id IS NOT NULL AND deleted_at IS NULL AND LOWER(COALESCE(drive_account_email, '')) = LOWER($1) AND COALESCE(drive_available, true) = true AND UPPER(COALESCE(publication_status, 'PENDING_REVIEW')) = 'PENDING_REVIEW')::int AS pending_review,
+        COUNT(*) FILTER (WHERE google_drive_file_id IS NOT NULL AND deleted_at IS NULL AND LOWER(COALESCE(drive_account_email, '')) = LOWER($1) AND UPPER(COALESCE(review_status, '')) = 'APPROVED')::int AS approved,
+        COUNT(*) FILTER (WHERE google_drive_file_id IS NOT NULL AND deleted_at IS NULL AND LOWER(COALESCE(drive_account_email, '')) = LOWER($1) AND COALESCE(drive_available, true) = true AND UPPER(COALESCE(publication_status, '')) = 'PUBLISHED' AND COALESCE(is_invalid_pdf, false) = false)::int AS published_textbooks,
+        COUNT(*) FILTER (WHERE google_drive_file_id IS NOT NULL AND deleted_at IS NULL AND LOWER(COALESCE(drive_account_email, '')) = LOWER($1) AND UPPER(COALESCE(publication_status, '')) = 'UNPUBLISHED')::int AS unpublished_textbooks,
+        COUNT(*) FILTER (WHERE google_drive_file_id IS NOT NULL AND deleted_at IS NULL AND LOWER(COALESCE(drive_account_email, '')) = LOWER($1) AND UPPER(COALESCE(publication_status, '')) = 'REJECTED')::int AS rejected_textbooks,
+        COUNT(*) FILTER (WHERE google_drive_file_id IS NOT NULL AND LOWER(COALESCE(drive_account_email, '')) = LOWER($1) AND ((deleted_at IS NULL AND drive_available = false) OR cleanup_reason = 'MISSING_OR_DELETED_IN_DRIVE'))::int AS unavailable_files,
+        COUNT(*) FILTER (WHERE google_drive_file_id IS NOT NULL AND deleted_at IS NOT NULL AND LOWER(COALESCE(drive_account_email, '')) = LOWER($1))::int AS trashed_textbooks
       FROM textbooks
-    `),
+      `,
+      [identity.accountEmail]
+    ),
     pool.query(`
       SELECT COALESCE(SUM(failed_count), 0)::int AS failed_items,
              COUNT(*) FILTER (WHERE status = 'SYNC_FAILED')::int AS failed_runs
@@ -261,6 +288,8 @@ export async function getDriveTextbookCounts(): Promise<DriveTextbookCounts> {
   const r = tbRes.rows[0] || {};
   const f = failedRes.rows[0] || {};
   return {
+    driveConnected: true,
+    accountEmail: identity.accountEmail,
     totalTextbooks: Number(r.total_textbooks || 0),
     pendingReview: Number(r.pending_review || 0),
     approved: Number(r.approved || 0),
@@ -430,11 +459,40 @@ export async function queryDriveTextbooksPaginated(params: {
 }) {
   await ensureDriveOAuthSchema();
 
+  const identity = await getConnectedDriveAccountIdentity();
   const page = Math.max(1, Number(params.page) || 1);
   const allowedSizes = [10, 25, 50, 100];
   const rawSize = Number(params.pageSize) || 25;
   const pageSize = allowedSizes.includes(rawSize) ? rawSize : Math.min(100, Math.max(10, rawSize));
   const offset = (page - 1) * pageSize;
+
+  if (!identity.connected || !identity.accountEmail) {
+    return {
+      driveConnected: false,
+      accountEmail: null,
+      disconnectedMessage: 'Google Drive Not Connected – Connect your account to load actual textbook data.',
+      items: [],
+      pagination: {
+        page,
+        pageSize,
+        total: 0,
+        totalPages: 1,
+      },
+      facets: {
+        standards: [],
+        termsOrVolumes: [],
+        mediums: [],
+        subjects: [],
+        statuses: [],
+      },
+      counts: await getDriveTextbookCounts(),
+    };
+  }
+
+  const scopedFilters: DriveTextbookFilters = {
+    ...(params.filters || {}),
+    accountEmail: identity.accountEmail,
+  };
 
   const sortColMap: Record<string, string> = {
     standard: 'standard',
@@ -447,7 +505,7 @@ export async function queryDriveTextbooksPaginated(params: {
   const sortCol = sortColMap[params.sortBy || 'standard'] || 'standard';
   const sortDir = params.sortDir === 'desc' ? 'DESC' : 'ASC';
 
-  const { clauses, params: whereParams, nextIdx } = buildFilterWhere(params.filters, 1);
+  const { clauses, params: whereParams, nextIdx } = buildFilterWhere(scopedFilters, 1);
   const whereSql = clauses.join(' AND ');
 
   const [countRes, rowsRes, cascadingFacets, liveCounts] = await Promise.all([
@@ -459,7 +517,7 @@ export async function queryDriveTextbooksPaginated(params: {
        LIMIT $${nextIdx} OFFSET $${nextIdx + 1}`,
       [...whereParams, pageSize, offset]
     ),
-    computeCascadingFacets(params.filters),
+    computeCascadingFacets(scopedFilters),
     getDriveTextbookCounts(),
   ]);
 
@@ -467,6 +525,9 @@ export async function queryDriveTextbooksPaginated(params: {
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
 
   return {
+    driveConnected: true,
+    accountEmail: identity.accountEmail,
+    disconnectedMessage: null,
     items: rowsRes.rows.map(mapRow),
     pagination: {
       page,

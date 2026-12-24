@@ -24,18 +24,24 @@ interface StudyMaterialsLanguageContextValue {
   getCachedTranslation: (text: string) => string | null
 }
 
+const LOCAL_LANG_KEY = 'tnpsc_site_lang'
 const SESSION_LANG_KEY = 'tnpsc_study_materials_lang'
 const LOCAL_CACHE_KEY = 'tnpsc_sm_tr_cache_v1'
-const MAX_LOCAL_CACHE_ENTRIES = 3000
-const CLIENT_BATCH_SIZE = 35
+const MAX_LOCAL_CACHE_ENTRIES = 6000
+const CLIENT_BATCH_SIZE = 25
 const CLIENT_CONCURRENCY = 2
+const MAX_CLIENT_RETRIES = 3
 
 const StudyMaterialsLanguageContext = createContext<StudyMaterialsLanguageContextValue | null>(null)
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => window.setTimeout(resolve, ms))
+}
 
 function loadLocalCache(): Map<string, string> {
   const map = new Map<string, string>()
   try {
-    const raw = localStorage.getItem(LOCAL_CACHE_KEY)
+    const raw = localStorage.getItem(LOCAL_CACHE_KEY) || sessionStorage.getItem(LOCAL_CACHE_KEY)
     if (!raw) return map
     const parsed = JSON.parse(raw)
     if (parsed && typeof parsed === 'object') {
@@ -53,7 +59,6 @@ function loadLocalCache(): Map<string, string> {
 
 function saveLocalCache(cache: Map<string, string>): void {
   try {
-    // Trim oldest entries if above max limit
     while (cache.size > MAX_LOCAL_CACHE_ENTRIES) {
       const oldestKey = cache.keys().next().value
       if (oldestKey === undefined) break
@@ -63,7 +68,12 @@ function saveLocalCache(cache: Map<string, string>): void {
     for (const [k, v] of cache.entries()) {
       obj[k] = v
     }
-    localStorage.setItem(LOCAL_CACHE_KEY, JSON.stringify(obj))
+    const serialized = JSON.stringify(obj)
+    try {
+      localStorage.setItem(LOCAL_CACHE_KEY, serialized)
+    } catch {
+      sessionStorage.setItem(LOCAL_CACHE_KEY, serialized)
+    }
   } catch {
     // Ignore quota exceeded errors
   }
@@ -71,8 +81,10 @@ function saveLocalCache(cache: Map<string, string>): void {
 
 function getInitialLanguage(): StudyMaterialLanguage {
   try {
-    const saved = sessionStorage.getItem(SESSION_LANG_KEY)
-    if (saved === 'ta' || saved === 'en') return saved
+    const localSaved = localStorage.getItem(LOCAL_LANG_KEY)
+    if (localSaved === 'ta' || localSaved === 'en') return localSaved
+    const sessionSaved = sessionStorage.getItem(SESSION_LANG_KEY)
+    if (sessionSaved === 'ta' || sessionSaved === 'en') return sessionSaved
   } catch {
     // Ignore
   }
@@ -87,6 +99,7 @@ export const StudyMaterialsLanguageProvider: React.FC<{ children: React.ReactNod
   const [retryNonce, setRetryNonce] = useState(0)
 
   const cacheRef = useRef<Map<string, string>>(loadLocalCache())
+  const inFlightTextRef = useRef<Map<string, Promise<string | null>>>(new Map())
   const activeJobsRef = useRef(0)
   const saveTimerRef = useRef<number | null>(null)
 
@@ -95,7 +108,7 @@ export const StudyMaterialsLanguageProvider: React.FC<{ children: React.ReactNod
     saveTimerRef.current = window.setTimeout(() => {
       saveTimerRef.current = null
       saveLocalCache(cacheRef.current)
-    }, 600)
+    }, 450)
   }, [])
 
   useEffect(() => {
@@ -107,19 +120,21 @@ export const StudyMaterialsLanguageProvider: React.FC<{ children: React.ReactNod
   }, [])
 
   const setLanguage = useCallback((nextLang: StudyMaterialLanguage) => {
-    // Preserve exact scroll position across language switch
-    const scrollY = window.scrollY
-    const scrollX = window.scrollX
+    const scrollY = typeof window !== 'undefined' ? window.scrollY : 0
+    const scrollX = typeof window !== 'undefined' ? window.scrollX : 0
     setError(null)
     setLanguageState(nextLang)
     try {
+      localStorage.setItem(LOCAL_LANG_KEY, nextLang)
       sessionStorage.setItem(SESSION_LANG_KEY, nextLang)
     } catch {
-      // Ignore
+      // Ignore storage write errors
     }
-    requestAnimationFrame(() => {
-      window.scrollTo({ top: scrollY, left: scrollX, behavior: 'instant' as ScrollBehavior })
-    })
+    if (typeof window !== 'undefined') {
+      requestAnimationFrame(() => {
+        window.scrollTo({ top: scrollY, left: scrollX, behavior: 'instant' as ScrollBehavior })
+      })
+    }
   }, [])
 
   const retryTranslation = useCallback(() => {
@@ -142,6 +157,7 @@ export const StudyMaterialsLanguageProvider: React.FC<{ children: React.ReactNod
     ): Promise<Record<string, string>> => {
       const results: Record<string, string> = {}
       const missingSet = new Set<string>()
+      const awaitingInFlight: Array<{ src: string; promise: Promise<string | null> }> = []
 
       for (const raw of rawTexts) {
         const trimmed = raw.trim()
@@ -149,97 +165,153 @@ export const StudyMaterialsLanguageProvider: React.FC<{ children: React.ReactNod
         const cached = getCachedTranslation(trimmed)
         if (cached) {
           results[trimmed] = cached
+          continue
+        }
+        const existingFlight = inFlightTextRef.current.get(trimmed)
+        if (existingFlight) {
+          awaitingInFlight.push({ src: trimmed, promise: existingFlight })
         } else {
           missingSet.add(trimmed)
         }
       }
 
       const missing = Array.from(missingSet)
-      if (missing.length === 0) {
-        return results
-      }
 
-      activeJobsRef.current += 1
-      setIsTranslating(true)
-      setError(null)
-      setProgress((prev) => ({
-        completed: prev.completed,
-        total: prev.total + missing.length,
-      }))
+      if (missing.length > 0) {
+        const resolvers = new Map<string, (val: string | null) => void>()
+        for (const src of missing) {
+          const p = new Promise<string | null>((resolve) => {
+            resolvers.set(src, resolve)
+          })
+          inFlightTextRef.current.set(src, p)
+        }
 
-      // Chunk into controlled client batches
-      const batches: string[][] = []
-      for (let i = 0; i < missing.length; i += CLIENT_BATCH_SIZE) {
-        batches.push(missing.slice(i, i + CLIENT_BATCH_SIZE))
-      }
+        activeJobsRef.current += 1
+        setIsTranslating(true)
+        setError(null)
+        setProgress((prev) => ({
+          completed: prev.completed,
+          total: prev.total + missing.length,
+        }))
 
-      let failedCount = 0
+        const batches: string[][] = []
+        for (let i = 0; i < missing.length; i += CLIENT_BATCH_SIZE) {
+          batches.push(missing.slice(i, i + CLIENT_BATCH_SIZE))
+        }
 
-      try {
-        for (let i = 0; i < batches.length; i += CLIENT_CONCURRENCY) {
-          const wave = batches.slice(i, i + CLIENT_CONCURRENCY)
-          const waveResponses = await Promise.all(
-            wave.map(async (batch) => {
-              const items = batch.map((text, idx) => ({
-                key: String(idx),
-                text,
-                type: text.length > 400 ? 'note_markdown' : type,
-              }))
+        let failedCount = 0
 
-              try {
-                const res = await apiFetch('/api/study-materials/translate', {
-                  method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({
-                    items,
-                    targetLang: 'ta',
-                    sourceLang: 'en',
-                  }),
-                })
-                if (!res.ok) {
-                  throw new Error(`HTTP ${res.status}`)
-                }
-                const data = await res.json()
-                return { batch, translations: (data?.translations || {}) as Record<string, string>, ok: true }
-              } catch (err) {
-                console.warn('[StudyMaterialsTranslator] Batch request failed:', err)
-                return { batch, translations: {} as Record<string, string>, ok: false }
-              }
-            })
-          )
+        const executeBatchWithRetry = async (batch: string[]): Promise<Record<string, string>> => {
+          const translated: Record<string, string> = {}
+          let remaining = [...batch]
 
-          for (const { batch, translations, ok } of waveResponses) {
-            let batchTranslated = 0
-            for (let idx = 0; idx < batch.length; idx++) {
-              const src = batch[idx]
-              const tr = translations[String(idx)]
-              if (tr && tr.trim()) {
-                results[src] = tr.trim()
-                cacheRef.current.set(src, tr.trim())
-                batchTranslated++
-              } else if (!ok) {
-                failedCount++
-              }
+          for (let attempt = 0; attempt <= MAX_CLIENT_RETRIES && remaining.length > 0; attempt++) {
+            if (attempt > 0) {
+              const backoff = Math.min(8000, 800 * Math.pow(2, attempt - 1)) + Math.floor(Math.random() * 250)
+              await delay(backoff)
             }
-            if (batchTranslated > 0) {
-              scheduleCachePersist()
-            }
-            setProgress((prev) => ({
-              completed: Math.min(prev.total, prev.completed + batch.length),
-              total: prev.total,
+
+            const items = remaining.map((text, idx) => ({
+              key: String(idx),
+              text,
+              type: text.length > 400 ? 'note_markdown' : type,
             }))
+
+            try {
+              const res = await apiFetch('/api/study-materials/translate', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                timeoutMs: 65000,
+                body: JSON.stringify({
+                  items,
+                  targetLang: 'ta',
+                  sourceLang: 'en',
+                }),
+              })
+              if (!res.ok) {
+                if (res.status === 429 || res.status >= 500) {
+                  continue
+                }
+                break
+              }
+              const data = await res.json().catch(() => null)
+              const map = (data?.translations || {}) as Record<string, string>
+              const nextRemaining: string[] = []
+              for (let idx = 0; idx < remaining.length; idx++) {
+                const src = remaining[idx]
+                const tr = map[String(idx)]
+                if (tr && tr.trim()) {
+                  translated[src] = tr.trim()
+                } else {
+                  nextRemaining.push(src)
+                }
+              }
+              remaining = nextRemaining
+            } catch (err) {
+              console.warn('[WebsiteTranslator] Batch attempt failed:', err)
+            }
+          }
+
+          return translated
+        }
+
+        try {
+          for (let i = 0; i < batches.length; i += CLIENT_CONCURRENCY) {
+            const wave = batches.slice(i, i + CLIENT_CONCURRENCY)
+            const waveResults = await Promise.all(wave.map((batch) => executeBatchWithRetry(batch)))
+
+            for (let w = 0; w < wave.length; w++) {
+              const batch = wave[w]
+              const batchMap = waveResults[w]
+              let batchTranslated = 0
+              for (const src of batch) {
+                const tr = batchMap[src]
+                if (tr) {
+                  results[src] = tr
+                  cacheRef.current.set(src, tr)
+                  resolvers.get(src)?.(tr)
+                  batchTranslated++
+                } else {
+                  failedCount++
+                  resolvers.get(src)?.(null)
+                }
+                inFlightTextRef.current.delete(src)
+              }
+              if (batchTranslated > 0) {
+                scheduleCachePersist()
+              }
+              setProgress((prev) => ({
+                completed: Math.min(prev.total, prev.completed + batch.length),
+                total: prev.total,
+              }))
+            }
+          }
+
+          if (failedCount > 0) {
+            setError('Some content could not be translated. Click Retry to finish.')
+          }
+        } finally {
+          for (const src of missing) {
+            if (inFlightTextRef.current.has(src)) {
+              resolvers.get(src)?.(null)
+              inFlightTextRef.current.delete(src)
+            }
+          }
+          activeJobsRef.current = Math.max(0, activeJobsRef.current - 1)
+          if (activeJobsRef.current === 0) {
+            setIsTranslating(false)
+            setProgress({ completed: 0, total: 0 })
           }
         }
+      }
 
-        if (failedCount > 0) {
-          setError('Some content could not be translated. Click Retry to finish.')
-        }
-      } finally {
-        activeJobsRef.current = Math.max(0, activeJobsRef.current - 1)
-        if (activeJobsRef.current === 0) {
-          setIsTranslating(false)
-          setProgress({ completed: 0, total: 0 })
-        }
+      if (awaitingInFlight.length > 0) {
+        await Promise.all(
+          awaitingInFlight.map(async ({ src, promise }) => {
+            const tr = await promise.catch(() => null)
+            if (tr) results[src] = tr
+          })
+        )
       }
 
       return results
@@ -282,7 +354,6 @@ export const StudyMaterialsLanguageProvider: React.FC<{ children: React.ReactNod
 export function useStudyMaterialsLanguage(): StudyMaterialsLanguageContextValue {
   const ctx = useContext(StudyMaterialsLanguageContext)
   if (!ctx) {
-    // Safe fallback if a Study Materials component is ever rendered outside the provider
     return {
       language: 'en',
       setLanguage: () => {},

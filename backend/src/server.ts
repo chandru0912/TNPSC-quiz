@@ -10,13 +10,14 @@ dotenv.config({ path: path.resolve(process.cwd(), '.env.local') }); // Root .env
 
 import express, { Request, Response, NextFunction } from 'express';
 import cors, { CorsOptions } from 'cors';
-import pool, { isProductionOrCloud } from './db';
+import pool, { getDatabaseIdentity } from './db';
 import { ensureDatabaseSchema } from './migrate';
 import { isTrustedOrigin } from './config/trustedOrigins';
 import { normalizePayloadUnicode } from './utils/tamilUnicode';
 import questionsRouter from './routes/questions';
 import authRouter, { getConfiguredAdminCount } from './routes/auth';
 import { assertStudentJwtSecretReady, generateAdminToken, verifyAdminToken, requireStudentAuth, StudentAuthenticatedRequest } from './middleware/auth';
+import { isProdEnv } from './middleware/auth';
 import notesRouter from './routes/notes';
 import textbooksRouter from './routes/textbooks';
 import studyMaterialQuestionsRouter from './routes/studyMaterialQuestions';
@@ -25,6 +26,9 @@ import studyMaterialRouter from './routes/studyMaterialRoutes';
 import aiGenerationRouter from './routes/aiGeneration';
 import claudeRouter from './routes/claudeRoutes';
 import geminiRouter from './routes/geminiRoutes';
+import ollamaRouter from './routes/ollamaRoutes';
+import nemotronRouter from './routes/nemotronRoutes';
+import { isLocalOllamaEnvironmentAllowed } from './services/ai/providers/ollama/ollama.config';
 import driveRouter from './routes/drive';
 import studentRouter from './routes/student';
 import previousPapersRouter, { adminPreviousPapersRouter } from './routes/previousPapersRoutes';
@@ -42,6 +46,7 @@ import subscriptionsRouter, { adminSubscriptionsRouter } from './routes/subscrip
 import { studentSupportRouter, adminSupportRouter } from './routes/supportRoutes';
 import lessonMappingRouter from './routes/lessonMappingRoutes';
 import { AISyllabusJobService } from './services/aiSyllabusJobService';
+import tnpscEliteMcqSkillRouter from './routes/tnpscEliteMcqSkillRoutes';
 import {
   securityHeadersMiddleware,
   requestInputValidationMiddleware,
@@ -75,8 +80,13 @@ app.set('etag', false);
 
 const corsOptions: CorsOptions = {
   origin: (origin: string | undefined, callback: (err: Error | null, allow?: boolean) => void) => {
-    // Allow non-browser requests or same-origin requests with no Origin header
+    // In production, require explicit Origin header for credentialed requests
+    // In development, allow same-origin requests without Origin header for local testing convenience
     if (!origin) {
+      if (isProdEnv) {
+        return callback(null, false);
+      }
+      // Development: allow requests without Origin (e.g., curl, Postman, same-origin)
       return callback(null, true);
     }
     if (isTrustedOrigin(origin)) {
@@ -106,6 +116,47 @@ const corsOptions: CorsOptions = {
 app.use(securityHeadersMiddleware);
 app.use(cors(corsOptions));
 app.options('*', cors(corsOptions));
+
+// Explicit Origin validation middleware — actually blocks untrusted origins
+// CORS callback(null, false) only omits headers; this middleware returns 403 before route handlers execute
+app.use((req: Request, res: Response, next: NextFunction) => {
+  // Skip origin validation for health checks and root info endpoints
+  if (req.path === '/api/health' || req.path === '/api/db-health' || req.path === '/' || req.path === '/api' || req.path === '/api/') {
+    return next();
+  }
+
+  const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+
+  // In production, require explicit Origin header for cross-origin requests
+  // For same-origin requests (no Origin), allow through (validated by isTrustedAuthOriginRequest)
+  if (!originHeader) {
+    if (isProdEnv) {
+      // Check Referer as fallback for same-origin browser requests
+      const refererHeader = typeof req.headers.referer === 'string' ? req.headers.referer.trim() : '';
+      if (refererHeader && !isTrustedOrigin(refererHeader)) {
+        return res.status(403).json({
+          status: 'error',
+          message: 'Forbidden: Referer origin not allowed',
+        });
+      }
+      // No Origin, no Referer - allow same-origin / non-browser (validated downstream)
+      return next();
+    }
+    // Development: allow requests without Origin
+    return next();
+  }
+
+  // Origin header present - must be explicitly trusted
+  if (!isTrustedOrigin(originHeader)) {
+    return res.status(403).json({
+      status: 'error',
+      message: 'Forbidden: Origin not allowed',
+    });
+  }
+
+  next();
+});
+
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 app.use(requestInputValidationMiddleware);
@@ -369,6 +420,14 @@ app.use('/api/ai', requireSchemaMiddleware, invalidateAllContentCache, aiGenerat
 app.use('/ai', requireSchemaMiddleware, invalidateAllContentCache, aiGenerationRouter);
 app.use('/api/api/ai', requireSchemaMiddleware, invalidateAllContentCache, aiGenerationRouter);
 
+// TNPSC Elite MCQ Generation Skill Routes (NVIDIA Nemotron 3 Ultra)
+app.use(
+  ['/api/admin/elite-mcq-skill', '/admin/elite-mcq-skill', '/api/api/admin/elite-mcq-skill'],
+  requireSchemaMiddleware,
+  invalidateMcqCache,
+  tnpscEliteMcqSkillRouter
+);
+
 app.use(
   ['/api/admin/mcq-generation/jobs', '/admin/mcq-generation/jobs', '/api/api/admin/mcq-generation/jobs'],
   requireSchemaMiddleware,
@@ -405,6 +464,16 @@ app.use('/api/api/claude', requireSchemaMiddleware, claudeRouter);
 app.use('/api/gemini', requireSchemaMiddleware, geminiRouter);
 app.use('/gemini', requireSchemaMiddleware, geminiRouter);
 app.use('/api/api/gemini', requireSchemaMiddleware, geminiRouter);
+
+if (isLocalOllamaEnvironmentAllowed()) {
+  app.use('/api/ollama', requireSchemaMiddleware, ollamaRouter);
+  app.use('/ollama', requireSchemaMiddleware, ollamaRouter);
+  app.use('/api/api/ollama', requireSchemaMiddleware, ollamaRouter);
+}
+
+app.use('/api/nemotron', requireSchemaMiddleware, nemotronRouter);
+app.use('/nemotron', requireSchemaMiddleware, nemotronRouter);
+app.use('/api/api/nemotron', requireSchemaMiddleware, nemotronRouter);
 
 app.use('/api/drive', requireSchemaMiddleware, invalidateStudyMaterialsCache, driveRouter);
 app.use('/drive', requireSchemaMiddleware, invalidateStudyMaterialsCache, driveRouter);
@@ -523,8 +592,9 @@ app.get('/api/health', async (_req: Request, res: Response) => {
   });
 });
 
-// Database health check endpoint running SELECT NOW() and connection inspection
+// Database health check endpoint running PostgreSQL identity & connection inspection (no credentials exposed)
 app.get('/api/db-health', async (_req: Request, res: Response) => {
+  const dbId = getDatabaseIdentity();
   try {
     const start = Date.now();
     const queryResult = await pool.query(`
@@ -532,23 +602,15 @@ app.get('/api/db-health', async (_req: Request, res: Response) => {
         NOW() AS current_time,
         current_database() AS current_db,
         current_user AS current_user_name,
+        inet_server_addr()::text AS server_addr,
+        inet_server_port() AS server_port,
         version() AS pg_version
     `);
     const latencyMs = Date.now() - start;
     const row = queryResult.rows[0];
 
-    // Safely verify the 5 environment variables without exposing credentials
-    const envStatus = {
-      PGHOST: process.env.PGHOST ? 'configured' : 'missing',
-      PGPORT: process.env.PGPORT ? parseInt(process.env.PGPORT, 10) : 5432,
-      PGDATABASE: process.env.PGDATABASE ? 'configured' : 'missing',
-      PGUSER: process.env.PGUSER ? 'configured' : 'missing',
-      PGPASSWORD: process.env.PGPASSWORD ? 'configured (protected)' : 'missing',
-    };
-
-    const hostName = process.env.PGHOST || 'localhost';
     const isNeon = Boolean(
-      hostName.toLowerCase().includes('neon.tech') ||
+      dbId.host.toLowerCase().includes('neon.tech') ||
       (row.pg_version && row.pg_version.toLowerCase().includes('neon')) ||
       row.current_db === 'neondb'
     );
@@ -557,18 +619,22 @@ app.get('/api/db-health', async (_req: Request, res: Response) => {
       status: 'connected',
       message: 'PostgreSQL database connection is healthy and verified',
       connectionTest: {
-        query: 'SELECT NOW()',
+        query: 'SELECT current_database(), current_user, inet_server_addr(), inet_server_port(), version()',
         serverTime: row.current_time,
         latencyMs,
       },
       databaseInfo: {
+        dbEnv: dbId.dbEnv,
+        host: dbId.host,
+        port: Number(row.server_port || dbId.port),
+        serverAddr: row.server_addr || null,
         databaseName: row.current_db,
         connectedUser: row.current_user_name,
+        isLocalHost: dbId.isLocalHost,
         isNeonDatabase: isNeon,
         serverVersion: (row.pg_version || '').split(' on ')[0] || row.pg_version,
       },
-      environmentVariables: envStatus,
-      sslActive: isProductionOrCloud,
+      sslActive: dbId.sslEnabled,
       timestamp: new Date().toISOString(),
     });
   } catch (error: any) {
@@ -576,14 +642,14 @@ app.get('/api/db-health', async (_req: Request, res: Response) => {
       status: 'error',
       dbStatus: 'disconnected',
       message: 'Failed to connect to PostgreSQL database',
-      error: error.message || 'Database connection error',
-      environmentVariables: {
-        PGHOST: process.env.PGHOST ? 'configured' : 'missing',
-        PGPORT: process.env.PGPORT ? 'configured' : 'missing',
-        PGDATABASE: process.env.PGDATABASE ? 'configured' : 'missing',
-        PGUSER: process.env.PGUSER ? 'configured' : 'missing',
-        PGPASSWORD: process.env.PGPASSWORD ? 'configured (protected)' : 'missing',
+      databaseInfo: {
+        dbEnv: dbId.dbEnv,
+        host: dbId.host,
+        port: dbId.port,
+        databaseName: dbId.database,
+        isLocalHost: dbId.isLocalHost,
       },
+      error: error.message || 'Database connection error',
       timestamp: new Date().toISOString(),
     });
   }
@@ -616,6 +682,15 @@ process.on('uncaughtException', (err: any) => {
 });
 
 if (!process.env.VERCEL) {
+  // Validate JWT secrets at startup to fail fast on misconfiguration
+  try {
+    assertStudentJwtSecretReady();
+    console.log('[Security Startup] STUDENT_JWT_SECRET validation passed');
+  } catch (err: any) {
+    console.error('[Security Startup] FATAL: STUDENT_JWT_SECRET validation failed:', err?.message || err);
+    process.exit(1);
+  }
+
   ensureDatabaseSchema()
     .then(() => {
       AISyllabusJobService.recoverOrphanedJobs().catch((err) => {

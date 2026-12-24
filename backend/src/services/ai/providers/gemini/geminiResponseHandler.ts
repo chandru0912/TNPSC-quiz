@@ -366,7 +366,14 @@ export function salvageTruncatedMcqArray(raw: string): any[] {
               salvaged.push(parsed);
             }
           } catch {
-            // Skip malformed individual object, keep scanning
+            try {
+              const repaired = parseGeminiJsonResponse<any>(candidateStr);
+              if (repaired && typeof repaired === 'object' && !Array.isArray(repaired)) {
+                salvaged.push(repaired);
+              }
+            } catch {
+              // Skip genuinely unrecoverable individual object, keep scanning
+            }
           }
           objStart = -1;
         }

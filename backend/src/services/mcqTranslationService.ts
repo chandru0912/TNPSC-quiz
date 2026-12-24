@@ -17,11 +17,13 @@ const SOURCE_LANGUAGE = 'en';
 const TARGET_LANGUAGE = 'ta';
 const TRANSLATION_VERSION = 1;
 
-// Tuned for fast Gemini/Claude JSON output without hitting 45s circuit-breaker timeouts.
-const AI_BATCH_SIZE = Number(process.env.TRANSLATION_BATCH_SIZE) || 8;
+// Tuned for fast, reliable JSON output across Gemini, Claude, OpenAI, Nemotron & Ollama
+// without hitting RPM limits or completion truncation on 20/50/100 bulk MCQ batches.
+const AI_BATCH_SIZE = Math.min(Math.max(Number(process.env.TRANSLATION_BATCH_SIZE) || 5, 1), 10);
 const AI_SPLIT_BATCH_SIZE = 2;
-const AI_CONCURRENCY = Math.min(Math.max(Number(process.env.TRANSLATION_CONCURRENCY) || 4, 1), 6);
-const AI_REQUEST_TIMEOUT_MS = Number(process.env.TRANSLATION_TIMEOUT_MS) || 35000;
+const AI_CONCURRENCY = Math.min(Math.max(Number(process.env.TRANSLATION_CONCURRENCY) || 2, 1), 4);
+const AI_REQUEST_TIMEOUT_MS = Number(process.env.TRANSLATION_TIMEOUT_MS) || 60000;
+const TRANSIENT_MAX_ATTEMPTS = 3;
 const MEMORY_CACHE_MAX_ENTRIES = 10000;
 const FAST_ID_CACHE_TTL_MS = 10 * 60 * 1000;
 export const MAX_TRANSLATION_IDS = 1000;
@@ -203,6 +205,29 @@ function isRateLimitError(err: any): boolean {
   );
 }
 
+function isTransientTranslationError(err: any): boolean {
+  const message = String(err?.message || '').toLowerCase();
+  return (
+    isRateLimitError(err) ||
+    message.includes('timeout') ||
+    message.includes('timed out') ||
+    message.includes('aborted') ||
+    message.includes('etimedout') ||
+    message.includes('econnreset') ||
+    message.includes('econnrefused') ||
+    message.includes('network') ||
+    message.includes('overloaded') ||
+    message.includes('unavailable') ||
+    message.includes('500') ||
+    message.includes('502') ||
+    message.includes('503') ||
+    message.includes('504') ||
+    message.includes('bad gateway') ||
+    message.includes('json') ||
+    message.includes('unexpected end')
+  );
+}
+
 function isFatalProviderAccountError(err: any): boolean {
   const message = String(err?.message || '').toLowerCase();
   return (
@@ -211,6 +236,8 @@ function isFatalProviderAccountError(err: any): boolean {
     message.includes('insufficient credits') ||
     message.includes('unpaid invoice') ||
     message.includes('billing') ||
+    message.includes('free tier') ||
+    message.includes('limit: 0') ||
     message.includes('invalid_api_key') ||
     message.includes('invalid x-api-key') ||
     message.includes('authentication') ||
@@ -222,9 +249,9 @@ function isFatalProviderAccountError(err: any): boolean {
 
 /**
  * Returns all configured AI providers ordered by preference:
- * 1. Active provider (if not in cooldown)
- * 2. Other configured providers not in cooldown (preferring fast Gemini Flash)
- * 3. Any remaining configured providers as last resort
+ * 1. Active provider (if configured & not in cooldown)
+ * 2. Other configured healthy providers (including NVIDIA Nemotron & Ollama)
+ * 3. Any remaining configured providers in cooldown as last resort
  */
 async function getOrderedConfiguredProviders(): Promise<IAIProvider[]> {
   const seen = new Set<string>();
@@ -248,7 +275,7 @@ async function getOrderedConfiguredProviders(): Promise<IAIProvider[]> {
     // Proceed to fallback scan
   }
 
-  for (const name of ['gemini', 'claude', 'openai'] as const) {
+  for (const name of ['nemotron', 'gemini', 'claude', 'openai', 'ollama'] as const) {
     try {
       addIfConfigured(AIProviderFactory.getProvider(name));
     } catch {
@@ -402,6 +429,7 @@ interface BatchOutcome {
   translations: Map<number, RawTranslation>;
   failed: Map<number, string>;
   rateLimited: boolean;
+  transientError: boolean;
   fatalAccountError: boolean;
   providerName: string;
   modelName: string | null;
@@ -417,6 +445,7 @@ async function callSingleProvider(provider: IAIProvider, sources: SourceQuestion
       translations,
       failed,
       rateLimited: false,
+      transientError: false,
       fatalAccountError: false,
       providerName: provider.name,
       modelName,
@@ -450,17 +479,21 @@ Expected JSON format:
 {"translations":[{"id":123,"question":"தமிழ் கேள்வி","options":["விருப்பம் 1","விருப்பம் 2","விருப்பம் 3","விருப்பம் 4"],"explanation":"தமிழ் விளக்கம்"}]}`;
 
   try {
-    const aiResult = await provider.generateJson<{ translations?: RawTranslation[] }>(prompt, {
+    const aiResult = await provider.generateJson<RawTranslation[] | { translations?: RawTranslation[] }>(prompt, {
       systemPrompt:
         'You are an expert bilingual TNPSC Tamil textbook translator. Output strict valid JSON only with zero markdown.',
       temperature: 0.15,
-      maxTokens: 6500,
+      maxTokens: 8192,
       responseFormat: 'json',
       timeoutMs: AI_REQUEST_TIMEOUT_MS,
       retryCount: 1,
     });
 
-    const returned = Array.isArray(aiResult?.translations) ? aiResult.translations : [];
+    const returned = Array.isArray(aiResult)
+      ? aiResult
+      : Array.isArray(aiResult?.translations)
+      ? aiResult.translations
+      : [];
     const byId = new Map<number, RawTranslation>();
     for (const item of returned) {
       const id = Number(item?.id);
@@ -490,29 +523,34 @@ Expected JSON format:
       translations,
       failed,
       rateLimited: false,
+      transientError: false,
       fatalAccountError: false,
       providerName: provider.name,
       modelName,
     };
   } catch (err: any) {
-    const rateLimited = isRateLimitError(err);
     const fatalAccountError = isFatalProviderAccountError(err);
+    const rateLimited = !fatalAccountError && isRateLimitError(err);
+    const transientError = !fatalAccountError && isTransientTranslationError(err);
 
     if (fatalAccountError) {
       markProviderCooldown(provider.name, 5 * 60 * 1000, err?.message || 'Account/Auth error');
     } else if (rateLimited) {
-      markProviderCooldown(provider.name, 30 * 1000, 'Rate limited');
+      markProviderCooldown(provider.name, 20 * 1000, 'Rate limited');
     }
 
     const message = fatalAccountError
       ? `Provider ${provider.name} unavailable (account/billing).`
       : rateLimited
       ? 'Translation service is rate limited. Retrying...'
+      : transientError
+      ? 'Translation service temporary timeout/network error. Retrying...'
       : 'Translation service is temporarily unavailable.';
 
     console.warn(`[McqTranslation] Provider "${provider.name}" batch failed:`, {
       count: sources.length,
       rateLimited,
+      transientError,
       fatalAccountError,
       error: err?.message || String(err),
     });
@@ -522,6 +560,7 @@ Expected JSON format:
       translations,
       failed,
       rateLimited,
+      transientError,
       fatalAccountError,
       providerName: provider.name,
       modelName,
@@ -530,8 +569,8 @@ Expected JSON format:
 }
 
 /**
- * Translates a batch with automatic multi-provider failover, exponential backoff,
- * and split-batch partial recovery so one tricky question never fails an entire batch.
+ * Translates a batch with automatic multi-provider failover, bounded exponential backoff,
+ * and split-batch failed-only recovery so partial failures recover without retranslating valid items.
  */
 async function translateBatchWithRecovery(
   providers: IAIProvider[],
@@ -548,7 +587,25 @@ async function translateBatchWithRecovery(
   let lastProviderName: string = providers[0]?.name || 'unknown';
   let lastModelName: string | null = (providers[0] as any)?.model || null;
 
-  // Step 1: Try healthy providers in priority order with failover
+  const absorbOutcome = (outcome: BatchOutcome, targetSubset: SourceQuestion[]) => {
+    lastProviderName = outcome.providerName;
+    lastModelName = outcome.modelName;
+    for (const [id, raw] of outcome.translations) {
+      combinedTranslations.set(id, raw);
+      combinedFailed.delete(id);
+    }
+    for (const source of targetSubset) {
+      if (!combinedTranslations.has(source.id)) {
+        combinedFailed.set(
+          source.id,
+          outcome.failed.get(source.id) || 'Translation could not be completed.'
+        );
+      }
+    }
+    remaining = remaining.filter((source) => !combinedTranslations.has(source.id));
+  };
+
+  // Pass 1: Try configured providers in priority order
   for (const provider of providers) {
     if (remaining.length === 0) break;
     if (isProviderInCooldown(provider.name) && providers.some((p) => !isProviderInCooldown(p.name))) {
@@ -556,51 +613,60 @@ async function translateBatchWithRecovery(
     }
 
     let outcome = await callSingleProvider(provider, remaining);
-    lastProviderName = outcome.providerName;
-    lastModelName = outcome.modelName;
+    absorbOutcome(outcome, remaining);
 
-    // Backoff once on rate limit if no other healthy provider exists
-    if (outcome.rateLimited && !providers.some((p) => p.name !== provider.name && !isProviderInCooldown(p.name))) {
-      await delay(1500);
+    // Bounded exponential backoff retry for transient errors (429 / 5xx / timeout / network)
+    let attempt = 1;
+    while (
+      remaining.length > 0 &&
+      !outcome.fatalAccountError &&
+      (outcome.rateLimited || outcome.transientError) &&
+      attempt < TRANSIENT_MAX_ATTEMPTS &&
+      !providers.some((p) => p.name !== provider.name && !isProviderInCooldown(p.name))
+    ) {
+      const backoffMs = Math.min(12000, 1500 * Math.pow(2, attempt - 1)) + Math.floor(Math.random() * 400);
+      await delay(backoffMs);
+      attempt++;
       outcome = await callSingleProvider(provider, remaining);
+      absorbOutcome(outcome, remaining);
     }
 
-    for (const [id, raw] of outcome.translations) {
-      combinedTranslations.set(id, raw);
-      combinedFailed.delete(id);
-    }
-
-    remaining = remaining.filter((source) => !combinedTranslations.has(source.id));
-
-    if (outcome.fatalAccountError || outcome.rateLimited) {
-      // Immediately fail over to the next configured provider
-      for (const source of remaining) {
-        combinedFailed.set(source.id, outcome.failed.get(source.id) || 'Provider unavailable.');
-      }
+    if (outcome.fatalAccountError) {
       continue;
     }
 
-    // Step 2: Split-batch partial recovery for any items missed or failed validation
+    // Pass 2: Split-batch recovery strictly on remaining failed IDs (2 -> 1 per request)
     if (remaining.length > 0) {
-      await delay(400);
-      for (let i = 0; i < remaining.length; i += AI_SPLIT_BATCH_SIZE) {
-        const subBatch = remaining.slice(i, i + AI_SPLIT_BATCH_SIZE);
-        const retryOutcome = await callSingleProvider(provider, subBatch);
-        for (const [id, raw] of retryOutcome.translations) {
-          combinedTranslations.set(id, raw);
-          combinedFailed.delete(id);
+      const recoverySnapshot = [...remaining];
+      const subChunkSize = recoverySnapshot.length > AI_SPLIT_BATCH_SIZE ? AI_SPLIT_BATCH_SIZE : 1;
+      for (let i = 0; i < recoverySnapshot.length; i += subChunkSize) {
+        const subBatch = recoverySnapshot.slice(i, i + subChunkSize);
+        let subAttempt = 0;
+        let subOutcome: BatchOutcome | null = null;
+        while (subAttempt < TRANSIENT_MAX_ATTEMPTS) {
+          if (subAttempt > 0) {
+            const backoffMs = Math.min(10000, 1200 * Math.pow(2, subAttempt - 1)) + Math.floor(Math.random() * 300);
+            await delay(backoffMs);
+          }
+          subOutcome = await callSingleProvider(provider, subBatch);
+          absorbOutcome(subOutcome, subBatch);
+          if (subOutcome.fatalAccountError || !subBatch.some((s) => !combinedTranslations.has(s.id))) {
+            break;
+          }
+          if (!subOutcome.rateLimited && !subOutcome.transientError) {
+            break;
+          }
+          subAttempt++;
         }
-        for (const source of subBatch) {
-          if (!combinedTranslations.has(source.id)) {
-            combinedFailed.set(
-              source.id,
-              retryOutcome.failed.get(source.id) || outcome.failed.get(source.id) || 'Translation validation failed.'
-            );
+        if (subOutcome?.fatalAccountError) break;
+        if (subBatch.length > 1) {
+          // Final single-item salvage if a 2-item sub-batch had 1 malformed/tricky question
+          for (const singleItem of subBatch.filter((s) => !combinedTranslations.has(s.id))) {
+            const singleOutcome = await callSingleProvider(provider, [singleItem]);
+            absorbOutcome(singleOutcome, [singleItem]);
           }
         }
-        if (retryOutcome.fatalAccountError || retryOutcome.rateLimited) break;
       }
-      remaining = remaining.filter((source) => !combinedTranslations.has(source.id));
     }
 
     if (remaining.length === 0) break;
@@ -794,7 +860,7 @@ export function normalizeQuestionIds(rawIds: unknown): number[] {
 // ── Main Translation Orchestrator ──────────────────────────────────────────────
 export async function translateStudyMaterialQuestions(
   rawIds: unknown,
-  options: { cacheOnly?: boolean; pretranslate?: boolean } = {}
+  options: { cacheOnly?: boolean; pretranslate?: boolean; providersOverride?: IAIProvider[] } = {}
 ): Promise<McqTranslationResult> {
   const startedAt = Date.now();
   await ensureTranslationSchema();
@@ -985,7 +1051,10 @@ export async function translateStudyMaterialQuestions(
   let providerUsed: string | null = null;
 
   if (pending.length > 0) {
-    const providers = await getOrderedConfiguredProviders();
+    const providers =
+      Array.isArray(options.providersOverride) && options.providersOverride.length > 0
+        ? options.providersOverride
+        : await getOrderedConfiguredProviders();
     if (providers.length === 0) {
       for (const source of pending) {
         failures.set(source.id, 'No AI translation provider is configured. Please check backend settings.');
@@ -1010,7 +1079,10 @@ export async function translateStudyMaterialQuestions(
           const batchIndex = cursor++;
           const batch = batches[batchIndex];
           // Refresh provider priority order so cooled-down providers are skipped by subsequent workers
-          const currentProviders = await getOrderedConfiguredProviders();
+          const currentProviders =
+            Array.isArray(options.providersOverride) && options.providersOverride.length > 0
+              ? options.providersOverride
+              : await getOrderedConfiguredProviders();
           const activeList = currentProviders.length > 0 ? currentProviders : providers;
 
           const outcome = await translateBatchWithRecovery(activeList, batch);
@@ -1652,7 +1724,7 @@ export function schedulePypBackgroundPreTranslation(questionIds: number[]): void
 
 export async function translatePreviousPaperQuestions(
   rawIds: unknown,
-  options: { cacheOnly?: boolean; pretranslate?: boolean } = {}
+  options: { cacheOnly?: boolean; pretranslate?: boolean; providersOverride?: IAIProvider[] } = {}
 ): Promise<McqTranslationResult> {
   const startedAt = Date.now();
   const ids = normalizeQuestionIds(rawIds);
@@ -1802,7 +1874,10 @@ export async function translatePreviousPaperQuestions(
   let providerUsed: string | null = null;
 
   if (pending.length > 0) {
-    const providers = await getOrderedConfiguredProviders();
+    const providers =
+      Array.isArray(options.providersOverride) && options.providersOverride.length > 0
+        ? options.providersOverride
+        : await getOrderedConfiguredProviders();
     if (providers.length === 0) {
       for (const src of pending) failures.set(src.id, 'No AI translation provider configured.');
     } else {

@@ -1,5 +1,6 @@
 import pool from '../db';
 import { AIProviderFactory } from './ai/ai-provider.factory';
+import { AIProviderName } from './ai/ai-provider.interface';
 import { retrieveRelevantTextbookContent, TextbookChunk } from './textbookRag';
 
 export interface StructuredExplanationFields {
@@ -145,7 +146,7 @@ async function searchSameLessonTextbookChunks(
  */
 export async function generateTextbookGroundedExplanations(
   questionIds: number[],
-  options: { applyToDatabase?: boolean } = {}
+  options: { applyToDatabase?: boolean; provider?: AIProviderName } = {}
 ): Promise<GeneratedExplanationResult[]> {
   const cleanIds = Array.from(
     new Set(questionIds.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0))
@@ -165,9 +166,11 @@ export async function generateTextbookGroundedExplanations(
 
   if (qRes.rows.length === 0) return [];
 
-  const provider = await AIProviderFactory.getActiveProvider();
+  const provider = options.provider
+    ? AIProviderFactory.getProvider(options.provider)
+    : await AIProviderFactory.getActiveProvider();
   if (!provider.isConfigured()) {
-    throw new Error(`Active AI provider (${provider.displayName}) is not configured.`);
+    throw new Error(`Selected AI provider (${provider.displayName}) is not configured.`);
   }
 
   const results: GeneratedExplanationResult[] = [];
@@ -318,7 +321,7 @@ Return ONLY valid JSON:
       temperature: 0.2,
       maxTokens: 2500,
       responseFormat: 'json',
-      timeoutMs: 25000,
+      timeoutMs: provider.name === 'ollama' || provider.name === 'nemotron' ? 120000 : 25000,
     });
 
     if (!aiOut?.en?.correctOptionReasoning) {

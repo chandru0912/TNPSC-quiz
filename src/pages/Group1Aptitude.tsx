@@ -15,6 +15,7 @@ import {
 import { group1AptitudeUnits, type AptitudeUnit } from '../data/group1SyllabusData'
 import { standardClasses } from '../data/group1ClassSyllabusData'
 import { dynamicSyllabusService } from '../services/dynamicSyllabusService'
+import { subscribeStudentSync } from '../utils/studentSync'
 import './Group1GeneralStudies.css'
 
 interface MergedAptitudeUnit extends AptitudeUnit {
@@ -51,7 +52,7 @@ const Group1Aptitude = () => {
                 unitNumber: exactCode,
                 title: exactTitle,
                 tamilTitle: exactTitle,
-                questionCount: u.question_count || existing?.questionCount || (unitNum === 1 ? 15 : 10),
+                questionCount: Number(u.live_question_count ?? u.question_count ?? 0),
                 topics: u.description
                   ? [u.description]
                   : existing?.topics || [`Aptitude outline for ${exactTitle}`],
@@ -70,14 +71,18 @@ const Group1Aptitude = () => {
     const unsubscribe = dynamicSyllabusService.subscribe(() => {
       loadUnits()
     })
+    const unsubscribeSync = subscribeStudentSync(() => {
+      loadUnits()
+    })
 
     return () => {
       isCancelled = true
       unsubscribe()
+      unsubscribeSync()
     }
   }, [])
 
-  const totalQuestions = units.reduce((acc, u) => acc + (u.questionCount || 0), 0) || 25
+  const totalQuestions = units.reduce((acc, u) => acc + Number(u.questionCount ?? 0), 0)
   const totalLessons = units.reduce((acc, u) => acc + (u.dbLessonsCount || 0), 0)
 
   return (

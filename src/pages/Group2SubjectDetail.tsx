@@ -26,6 +26,7 @@ import {
 } from '../data/group2SyllabusData'
 import { standardClasses } from '../data/group2ClassSyllabusData'
 import { dynamicSyllabusService } from '../services/dynamicSyllabusService'
+import { subscribeStudentSync } from '../utils/studentSync'
 import './Group1GeneralStudies.css'
 import './StudyMaterials.css'
 
@@ -46,12 +47,25 @@ const Group2SubjectDetail = () => {
   const activeSubjectId = subjectId || 'general-studies'
   const subject = getGroup2SubjectById(activeSubjectId)
   const [units, setUnits] = useState<Group2Unit[]>(subject ? subject.units : [])
+  const [liveSubjectCounts, setLiveSubjectCounts] = useState<Record<string, number>>({})
 
   useEffect(() => {
     if (!subject) return
     let isCancelled = false
 
     const loadUnits = () => {
+      fetch(`/api/questions/syllabus-facets?category=group2`)
+        .then((res) => (res.ok ? res.json() : null))
+        .then((fData) => {
+          if (isCancelled || fData?.status !== 'success' || !Array.isArray(fData.subjects)) return
+          const map: Record<string, number> = {}
+          for (const s of fData.subjects) {
+            if (s?.id) map[String(s.id)] = Number(s.questionCount || 0)
+          }
+          setLiveSubjectCounts(map)
+        })
+        .catch(() => {})
+
       fetch(`/api/study-management/units?examId=group2&subjectId=${activeSubjectId}`)
         .then((res) => res.json())
         .then((data) => {
@@ -72,7 +86,7 @@ const Group2SubjectDetail = () => {
                 unitNumber: exactCode,
                 title: exactTitle,
                 tamilTitle: exactTitle,
-                questionCount: u.question_count || existing?.questionCount || 10,
+                questionCount: Number(u.live_question_count ?? u.question_count ?? 0),
                 officialTopics: u.description
                   ? [u.description]
                   : existing?.officialTopics || [`Syllabus outline for ${exactTitle}`],
@@ -81,7 +95,7 @@ const Group2SubjectDetail = () => {
             })
             setUnits(mapped)
           } else {
-            setUnits(subject.units)
+            setUnits(subject.units.map((u) => ({ ...u, questionCount: 0 })))
           }
         })
         .catch(() => {})
@@ -91,10 +105,14 @@ const Group2SubjectDetail = () => {
     const unsubscribe = dynamicSyllabusService.subscribe(() => {
       loadUnits()
     })
+    const unsubscribeSync = subscribeStudentSync(() => {
+      loadUnits()
+    })
 
     return () => {
       isCancelled = true
       unsubscribe()
+      unsubscribeSync()
     }
   }, [activeSubjectId, subject])
 
@@ -115,7 +133,8 @@ const Group2SubjectDetail = () => {
     )
   }
 
-  const totalQuestions = subject.questionCount
+  const totalQuestions =
+    liveSubjectCounts[subject.id] ?? units.reduce((acc, u) => acc + Number(u.questionCount ?? 0), 0)
   const totalChapters = getTotalGroup2SubjectChapters(subject)
 
   return (
@@ -148,7 +167,7 @@ const Group2SubjectDetail = () => {
               className={`group-tab ${sub.id === subject.id ? 'active' : ''}`}
               onClick={() => navigate(`/materials/group2/${sub.id}`)}
             >
-              {sub.title} ({sub.questionCount} {'Qs'})
+              {sub.title} ({liveSubjectCounts[sub.id] ?? 0} {'Qs'})
             </button>
           ))}
         </div>

@@ -346,7 +346,15 @@ async function main() {
     assert.equal(jsonJob!.convertedMcqCount, 200);
     assert.equal(jsonJob!.missingCount, 0);
     const jsonQ3 = jsonJob!.extractedQuestions.find((q) => q.sourceQuestionId === 'Q3');
-    assert.equal(jsonQ3?.verificationStatus, 'NEEDS_REVIEW', 'Missing answer in JSON must be flagged NEEDS_REVIEW');
+    assert.equal(
+      jsonQ3?.verificationStatus,
+      'VERIFIED',
+      'Valid 4-option JSON MCQ with AI-validated answer & explanation must NOT be forced to NEEDS_REVIEW solely for missing source answer key'
+    );
+    assert.ok(
+      jsonQ3?.verificationSource.includes('No Official Source Key'),
+      'Verification source must accurately state absence of official source key rather than claiming independent verification'
+    );
     console.log('PASS: TEST B (200Q JSON File) — Security guards, normalization, 200/200 Gemini processing & verification verified.');
   } finally {
     if (createdJobIds.length > 0) {

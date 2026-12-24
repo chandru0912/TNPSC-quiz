@@ -1,6 +1,7 @@
 import pool from '../db';
 import { seedCompleteSyllabusData } from './seedSyllabusCatalog';
 import { compareLessons, compareTopics } from '../utils/naturalSort';
+import { QuestionCountService } from './questionCountService';
 
 function normalizeMatchedTopics(value: unknown): string[] {
   if (!value) return [];
@@ -846,7 +847,24 @@ export class StudyManagementService {
         byKey.set(key, row);
       }
     }
-    return Array.from(byKey.values()).sort((a, b) => a.unit_number - b.unit_number);
+    const units = Array.from(byKey.values()).sort((a, b) => a.unit_number - b.unit_number);
+    try {
+      const { unitCounts } = await QuestionCountService.getLivePublishedCountsByUnit(
+        cleanExam,
+        normSub === 'all' ? undefined : normSub,
+        standardNumber
+      );
+      return units.map((u) => {
+        const liveCount = unitCounts.get(Number(u.unit_number)) ?? 0;
+        return {
+          ...u,
+          question_count: liveCount,
+          live_question_count: liveCount,
+        };
+      });
+    } catch {
+      return units;
+    }
   }
 
   static async createUnit(data: {
@@ -1103,7 +1121,7 @@ export class StudyManagementService {
          (SELECT COUNT(*)::int FROM ut) AS topics,
          (SELECT COUNT(*)::int FROM study_notes
             WHERE lesson_id IN (SELECT id FROM ul) OR topic_id IN (SELECT id::text FROM ut)) AS notes,
-         (SELECT COUNT(*)::int FROM questions WHERE lesson_id IN (SELECT id FROM ul)) AS questions`,
+         (SELECT COUNT(DISTINCT id)::int FROM questions WHERE deleted_at IS NULL AND lesson_id IN (SELECT id FROM ul)) AS questions`,
       [id, effectiveStandard]
     );
     const r = res.rows[0];
@@ -1780,7 +1798,7 @@ export class StudyManagementService {
       const notesRes = await client.query('SELECT COUNT(*)::int AS count FROM study_notes WHERE lesson_id = $1', [id]);
       const notesCount = notesRes.rows[0]?.count || 0;
 
-      const questionsRes = await client.query('SELECT COUNT(*)::int AS count FROM questions WHERE lesson_id = $1', [id]);
+      const questionsRes = await client.query('SELECT COUNT(DISTINCT id)::int AS count FROM questions WHERE deleted_at IS NULL AND lesson_id = $1', [id]);
       const questionsCount = questionsRes.rows[0]?.count || 0;
 
       if (!force && (topicsCount > 0 || notesCount > 0 || questionsCount > 0)) {
@@ -2030,7 +2048,7 @@ export class StudyManagementService {
       const notesRes = await client.query('SELECT COUNT(*)::int AS count FROM study_notes WHERE topic_id = $1::text', [id]);
       const notesCount = notesRes.rows[0]?.count || 0;
 
-      const questionsRes = await client.query('SELECT COUNT(*)::int AS count FROM questions WHERE LOWER(topic) = LOWER($1)', [topic.topic_name]);
+      const questionsRes = await client.query('SELECT COUNT(DISTINCT id)::int AS count FROM questions WHERE deleted_at IS NULL AND LOWER(topic) = LOWER($1)', [topic.topic_name]);
       const questionsCount = questionsRes.rows[0]?.count || 0;
 
       if (!force && (notesCount > 0 || questionsCount > 0)) {

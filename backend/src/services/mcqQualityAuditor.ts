@@ -26,6 +26,7 @@ import {
   DuplicateDecision,
   ExistingDbQuestionRecord,
   jaccard,
+  normalizeOptionForComparison,
   normalizeText,
   stemToken,
   TextbookPassage,
@@ -64,6 +65,14 @@ export interface QualityAuditResult {
   minRequiredScore: number;
   qualityTier: QualityTier;
   duplicateDecision: DuplicateDecision;
+  duplicateDetails?: {
+    reason?: string;
+    detectionMethod?: string;
+    similarityScore?: number;
+    duplicateQuestionId?: number | string | null;
+    matchedQuestion?: string;
+    matchedAnswerText?: string;
+  } | null;
   answerVerificationStatus: 'VERIFIED' | 'NEEDS_REVIEW' | 'REJECTED';
   weightedBreakdown: WeightedQualityBreakdown;
   breakdown: QualityScoreBreakdown;
@@ -97,7 +106,7 @@ export interface AuditCandidateInput {
   lessonTitle: string;
   aiSuggestedPage?: number | null;
   passages: TextbookPassage[];
-  existingBatch: Array<{ question: string; correctAnswerText?: string }>;
+  existingBatch: Array<{ id?: number | string; question: string; options?: string[]; correctAnswer?: number; correctAnswerText?: string }>;
   existingDbQuestions: ExistingDbQuestionRecord[];
   minAcceptanceScore?: number;
   language?: 'english' | 'tamil' | 'bilingual' | string;
@@ -243,7 +252,7 @@ export function auditMcqQuality(input: AuditCandidateInput): QualityAuditResult 
   // 7. Distractor Quality (0..10)
   // ------------------------------------------------------------------
   let distractorQuality = 10;
-  const normOpts = options.map((o) => normalizeText(o));
+  const normOpts = options.map((o) => normalizeOptionForComparison(o));
   const uniqueOpts = new Set(normOpts.filter(Boolean));
   if (options.length !== 4 || uniqueOpts.size < 4) {
     distractorQuality = 0;
@@ -289,15 +298,29 @@ export function auditMcqQuality(input: AuditCandidateInput): QualityAuditResult 
   let reverseQuestionDetection = 10;
   let questionOriginality = 10;
 
+  let duplicateDetails: QualityAuditResult['duplicateDetails'] = null;
   if (dupCheck.isDuplicate) {
+    duplicateDetails = {
+      reason: dupCheck.reason,
+      detectionMethod: dupCheck.detectionMethod,
+      similarityScore: dupCheck.similarityScore,
+      duplicateQuestionId: dupCheck.duplicateQuestionId ?? null,
+      matchedQuestion: dupCheck.matchedQuestion,
+      matchedAnswerText: dupCheck.matchedAnswerText,
+    };
+    const idTag = dupCheck.duplicateQuestionId != null ? ` [#${dupCheck.duplicateQuestionId}]` : '';
+    const simTag =
+      typeof dupCheck.similarityScore === 'number'
+        ? ` (sim=${Math.round(dupCheck.similarityScore * 100)}%, via=${dupCheck.detectionMethod || dupCheck.reason || 'DEDUP'})`
+        : '';
     if (dupCheck.reason === 'REVERSE_QUESTION') {
       reverseQuestionDetection = 0;
       questionOriginality = 0;
-      rejectionReasons.push(`Reverse-generated question detected against: "${dupCheck.matchedQuestion || 'existing item'}"`);
+      rejectionReasons.push(`Reverse-generated question detected${idTag}${simTag} against: "${dupCheck.matchedQuestion || 'existing item'}"`);
     } else {
       duplicateDetection = 0;
       questionOriginality = 0;
-      rejectionReasons.push(`${dupCheck.reason || 'DUPLICATE'} duplicate detected against: "${dupCheck.matchedQuestion || 'existing item'}"`);
+      rejectionReasons.push(`${dupCheck.reason || 'DUPLICATE'} duplicate detected${idTag}${simTag} against: "${dupCheck.matchedQuestion || 'existing item'}"`);
     }
   } else {
     // Compute max token overlap against existing questions to grade originality
@@ -419,6 +442,7 @@ export function auditMcqQuality(input: AuditCandidateInput): QualityAuditResult 
     minRequiredScore,
     qualityTier,
     duplicateDecision,
+    duplicateDetails,
     answerVerificationStatus,
     weightedBreakdown,
     breakdown,

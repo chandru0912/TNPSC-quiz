@@ -20,11 +20,11 @@ import {
   group1GeneralStudiesUnits,
   getUnitChapterCount,
   getUnitLessonCount,
-  getTotalGSQuestions,
   getTotalGSChapters,
 } from '../data/group1SyllabusData'
 import { standardClasses } from '../data/group1ClassSyllabusData'
 import { dynamicSyllabusService } from '../services/dynamicSyllabusService'
+import { subscribeStudentSync } from '../utils/studentSync'
 import './Group1GeneralStudies.css'
 
 const unitIcons: Record<number, any> = {
@@ -66,7 +66,7 @@ const Group1GeneralStudies = () => {
                 unitNumber: exactCode,
                 title: exactTitle,
                 tamilTitle: exactTitle,
-                questionCount: u.question_count || existing?.questionCount || 20,
+                questionCount: Number(u.live_question_count ?? u.question_count ?? 0),
                 officialSyllabusTopics: u.description
                   ? [u.description]
                   : existing?.officialSyllabusTopics || [`Syllabus outline for ${exactTitle}`],
@@ -85,14 +85,18 @@ const Group1GeneralStudies = () => {
     const unsubscribe = dynamicSyllabusService.subscribe(() => {
       loadUnits()
     })
+    const unsubscribeSync = subscribeStudentSync(() => {
+      loadUnits()
+    })
 
     return () => {
       isCancelled = true
       unsubscribe()
+      unsubscribeSync()
     }
   }, [])
 
-  const totalQuestions = getTotalGSQuestions() // 175
+  const totalQuestions = units.reduce((acc, u) => acc + Number(u.questionCount ?? 0), 0)
   const totalChapters = getTotalGSChapters()
 
   return (

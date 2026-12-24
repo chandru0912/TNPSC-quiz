@@ -40,6 +40,43 @@ import {
   persistOpenAiEnv,
   resolveOpenAIModel,
 } from './providers/openai/openai.config';
+import {
+  getOllamaBaseUrl,
+  getOllamaModel,
+  isLocalOllamaEnvironmentAllowed,
+  persistOllamaEnv,
+  resolveOllamaModel,
+  validateLocalOllamaUrl,
+} from './providers/ollama/ollama.config';
+import { OllamaService } from './providers/ollama/ollama.service';
+import {
+  getNvidiaApiKey,
+  getNvidiaBaseUrl,
+  getNvidiaModel,
+  maskNvidiaApiKey,
+  normalizeNvidiaBaseUrl,
+  persistNvidiaEnv,
+  resolveNvidiaModel,
+  validateNvidiaApiKeyFormat,
+  validateNvidiaBaseUrl,
+} from './providers/nemotron/nemotron.config';
+
+function normalizeProviderName(provider?: AIProviderName | string | null): AIProviderName {
+  const raw = String(provider || '').trim().toLowerCase();
+  if (raw === 'gemini') return 'gemini';
+  if (raw === 'openai') return 'openai';
+  if (raw === 'ollama') return 'ollama';
+  if (
+    raw === 'nemotron' ||
+    raw === 'nvidia' ||
+    raw === 'nvidia-nemotron' ||
+    raw === 'nvidia_nemotron' ||
+    raw === 'nemotron-3-ultra'
+  ) {
+    return 'nemotron';
+  }
+  return 'claude';
+}
 
 export interface ProviderConfigRecord {
   provider: AIProviderName;
@@ -121,12 +158,17 @@ export class AIProviderConfigService {
    * 2. Backend environment variable fallback (GEMINI_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY)
    */
   static async getEffectiveApiKey(provider: AIProviderName): Promise<string> {
-    const cleanProvider = provider === 'gemini' ? 'gemini' : provider === 'openai' ? 'openai' : 'claude';
+    const cleanProvider = normalizeProviderName(provider);
+    if (cleanProvider === 'ollama') {
+      return getOllamaBaseUrl();
+    }
     const envKey =
       cleanProvider === 'gemini'
         ? getGeminiApiKey()
         : cleanProvider === 'openai'
         ? getOpenAiApiKey()
+        : cleanProvider === 'nemotron'
+        ? getNvidiaApiKey()
         : getClaudeApiKey();
 
     try {
@@ -138,6 +180,9 @@ export class AIProviderConfigService {
       if (decryptedDbKey) {
         if (cleanProvider === 'gemini' && process.env.GEMINI_API_KEY !== decryptedDbKey) {
           process.env.GEMINI_API_KEY = decryptedDbKey;
+        }
+        if (cleanProvider === 'nemotron' && process.env.NVIDIA_API_KEY !== decryptedDbKey) {
+          process.env.NVIDIA_API_KEY = decryptedDbKey;
         }
         return decryptedDbKey;
       }
@@ -151,14 +196,52 @@ export class AIProviderConfigService {
    * 1. getProviderConfig(provider)
    * Retrieves full configuration record from the database merged with environment credentials.
    */
-  static async getProviderConfig(provider: AIProviderName): Promise<ProviderConfigRecord> {
-    const cleanProvider = provider === 'gemini' ? 'gemini' : provider === 'openai' ? 'openai' : 'claude';
+  static async getProviderConfig(provider: AIProviderName): Promise<ProviderConfigRecord & { endpoint?: string; installedModels?: any[]; localhostOnly?: boolean }> {
+    const cleanProvider = normalizeProviderName(provider);
+    if (cleanProvider === 'ollama') {
+      const liveStatus = await OllamaService.getStatus();
+      const cfgStatus = (liveStatus.status || (liveStatus.configured ? 'READY' : 'OFFLINE')) as ProviderConfigRecord['status'];
+      return {
+        provider: 'ollama',
+        name: 'Ollama Local AI',
+        model: liveStatus.model || getOllamaModel(),
+        temperature: 0.3,
+        maxTokens: 4096,
+        isActive: liveStatus.isActive,
+        isConfigured: liveStatus.configured,
+        configuredVia: liveStatus.configuredVia,
+        maskedKey: liveStatus.endpoint || getOllamaBaseUrl(),
+        endpoint: liveStatus.endpoint || getOllamaBaseUrl(),
+        installedModels: liveStatus.installedModels || [],
+        localhostOnly: true,
+        status: cfgStatus,
+        statusMessage: liveStatus.connected
+          ? `Connected to ${liveStatus.endpoint} (${liveStatus.model})`
+          : isLocalOllamaEnvironmentAllowed()
+          ? `Local Ollama configured (${liveStatus.endpoint})`
+          : 'Disabled outside localhost',
+      };
+    }
+
     const isGemini = cleanProvider === 'gemini';
     const isOpenAI = cleanProvider === 'openai';
+    const isNemotron = cleanProvider === 'nemotron';
 
     // 1. Check environment variables
-    const envKey = isGemini ? getGeminiApiKey() : isOpenAI ? getOpenAiApiKey() : getClaudeApiKey();
-    const envModel = isGemini ? getGeminiModel() : isOpenAI ? getOpenAiModel() : getClaudeModel();
+    const envKey = isGemini
+      ? getGeminiApiKey()
+      : isOpenAI
+      ? getOpenAiApiKey()
+      : isNemotron
+      ? getNvidiaApiKey()
+      : getClaudeApiKey();
+    const envModel = isGemini
+      ? getGeminiModel()
+      : isOpenAI
+      ? getOpenAiModel()
+      : isNemotron
+      ? getNvidiaModel()
+      : getClaudeModel();
 
     // 2. Fetch database record
     let dbRow: any = null;
@@ -186,8 +269,19 @@ export class AIProviderConfigService {
       ? maskGeminiApiKey(effectiveKey)
       : isOpenAI
       ? maskOpenAiApiKey(effectiveKey)
+      : isNemotron
+      ? maskNvidiaApiKey(effectiveKey)
       : maskClaudeApiKey(effectiveKey);
-    const model = dbRow?.model || envModel || (isGemini ? 'gemini-3.5-flash' : isOpenAI ? 'gpt-4o-mini' : 'claude-3-5-sonnet-20241022');
+    const model =
+      dbRow?.model ||
+      envModel ||
+      (isGemini
+        ? 'gemini-3.5-flash'
+        : isOpenAI
+        ? 'gpt-4o-mini'
+        : isNemotron
+        ? getNvidiaModel()
+        : 'claude-3-5-sonnet-20241022');
     const temperature = Number(dbRow?.temperature ?? 0.7);
     const maxTokens = Number(dbRow?.max_tokens ?? 4096);
     const isActive = Boolean(dbRow?.is_active);
@@ -197,7 +291,13 @@ export class AIProviderConfigService {
 
     return {
       provider: cleanProvider,
-      name: isGemini ? 'Google Gemini AI' : isOpenAI ? 'OpenAI' : 'Anthropic Claude AI',
+      name: isGemini
+        ? 'Google Gemini AI'
+        : isOpenAI
+        ? 'OpenAI'
+        : isNemotron
+        ? 'NVIDIA Nemotron 3 Ultra'
+        : 'Anthropic Claude AI',
       model,
       temperature,
       maxTokens,
@@ -208,6 +308,7 @@ export class AIProviderConfigService {
       status,
       statusMessage,
       lastTestedAt,
+      ...(isNemotron ? { endpoint: `${getNvidiaBaseUrl()}/chat/completions` } : {}),
     };
   }
 
@@ -219,6 +320,9 @@ export class AIProviderConfigService {
     connected: boolean;
     status: 'CONNECTED' | 'READY' | 'MODEL_NOT_AVAILABLE' | 'BILLING_REQUIRED' | 'OFFLINE';
     statusMessage?: string;
+    endpoint?: string;
+    installedModels?: any[];
+    localhostOnly?: boolean;
   }> {
     const cfg = await this.getProviderConfig(provider);
     const connected = cfg.status === 'CONNECTED';
@@ -236,6 +340,17 @@ export class AIProviderConfigService {
       maxTokens: cfg.maxTokens,
       status: cfg.status,
       statusMessage: cfg.statusMessage,
+      ...(cfg.provider === 'ollama'
+        ? {
+            endpoint: cfg.endpoint,
+            installedModels: cfg.installedModels,
+            localhostOnly: true,
+          }
+        : cfg.provider === 'nemotron'
+        ? {
+            endpoint: cfg.endpoint || `${getNvidiaBaseUrl()}/chat/completions`,
+          }
+        : {}),
     };
   }
 
@@ -247,7 +362,7 @@ export class AIProviderConfigService {
     provider: AIProviderName,
     options?: { apiKey?: string; model?: string }
   ): Promise<AIConnectionTestResult> {
-    const cleanProvider = provider === 'gemini' ? 'gemini' : provider === 'openai' ? 'openai' : 'claude';
+    const cleanProvider = normalizeProviderName(provider);
     const providerInstance = AIProviderFactory.getProvider(cleanProvider);
 
     // If options override is not provided, fetch stored key from PostgreSQL (decrypted) or env
@@ -276,13 +391,17 @@ export class AIProviderConfigService {
       dbStatus = 'READY';
     }
 
-    // Persist test result into PostgreSQL
+    // Persist test result into PostgreSQL (upsert so newly added providers like nemotron always persist)
     try {
       await pool.query(
-        `UPDATE ai_provider_configs 
-         SET status = $1, status_message = $2, last_tested_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
-         WHERE provider = $3`,
-        [dbStatus, testResult.message, cleanProvider]
+        `INSERT INTO ai_provider_configs (provider, model, is_active, status, status_message, last_tested_at, updated_at)
+         VALUES ($3, $4, false, $1, $2, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+         ON CONFLICT (provider) DO UPDATE SET
+           status = EXCLUDED.status,
+           status_message = EXCLUDED.status_message,
+           last_tested_at = CURRENT_TIMESTAMP,
+           updated_at = CURRENT_TIMESTAMP`,
+        [dbStatus, testResult.message, cleanProvider, model || testResult.model || cleanProvider]
       );
     } catch (dbErr) {
       console.warn(`[AIConfig] Could not update test status in db for ${cleanProvider}:`, dbErr);
@@ -325,14 +444,44 @@ export class AIProviderConfigService {
     config: {
       apiKey?: string;
       model?: string;
+      baseUrl?: string;
       temperature?: number;
       maxTokens?: number;
       isActive?: boolean;
     }
   ): Promise<ProviderConfigRecord> {
-    const cleanProvider = provider === 'gemini' ? 'gemini' : provider === 'openai' ? 'openai' : 'claude';
+    const cleanProvider = normalizeProviderName(provider);
     const isGemini = cleanProvider === 'gemini';
     const isOpenAI = cleanProvider === 'openai';
+    const isOllama = cleanProvider === 'ollama';
+    const isNemotron = cleanProvider === 'nemotron';
+
+    if (isNemotron) {
+      if (config.apiKey !== undefined && config.apiKey.trim()) {
+        const keyCheck = validateNvidiaApiKeyFormat(config.apiKey.trim());
+        if (!keyCheck.valid) {
+          throw new Error(keyCheck.reason || 'Invalid NVIDIA API key format.');
+        }
+      }
+      if (config.baseUrl !== undefined && config.baseUrl.trim()) {
+        const urlCheck = validateNvidiaBaseUrl(config.baseUrl.trim());
+        if (!urlCheck.valid) {
+          throw new Error(urlCheck.reason || 'Invalid NVIDIA Base URL.');
+        }
+      }
+    }
+
+    if (isOllama) {
+      if (!isLocalOllamaEnvironmentAllowed()) {
+        throw new Error('Ollama Local AI can only be configured or activated in localhost development mode.');
+      }
+      if (config.apiKey !== undefined && config.apiKey.trim()) {
+        const urlCheck = validateLocalOllamaUrl(config.apiKey.trim());
+        if (!urlCheck.valid) {
+          throw new Error(urlCheck.reason || 'Invalid localhost Ollama endpoint URL.');
+        }
+      }
+    }
 
     // 0. Strict Gemini validation BEFORE mutating runtime env or PostgreSQL (preserves existing config on error)
     if (isGemini) {
@@ -354,7 +503,7 @@ export class AIProviderConfigService {
 
     // 1. Persist to PostgreSQL ai_provider_configs using a dedicated transaction client (prevents pool leaks)
     const trimmedApiKey = config.apiKey !== undefined ? config.apiKey.trim() : '';
-    const encryptedApiKey = trimmedApiKey ? encryptProviderApiKey(trimmedApiKey) : null;
+    const encryptedApiKey = !isOllama && trimmedApiKey ? encryptProviderApiKey(trimmedApiKey) : null;
 
     const client = await pool.connect();
     let targetModel: string;
@@ -370,8 +519,25 @@ export class AIProviderConfigService {
       );
 
       targetModel = config.model?.trim()
-        ? (isGemini ? resolveGeminiModel(config.model.trim()) : isOpenAI ? resolveOpenAIModel(config.model.trim()) : config.model.trim())
-        : (existingRes.rows[0]?.model || (isGemini ? getGeminiModel() : isOpenAI ? getOpenAiModel() : getClaudeModel()));
+        ? (isGemini
+            ? resolveGeminiModel(config.model.trim())
+            : isOpenAI
+            ? resolveOpenAIModel(config.model.trim())
+            : isOllama
+            ? resolveOllamaModel(config.model.trim())
+            : isNemotron
+            ? resolveNvidiaModel(config.model.trim())
+            : config.model.trim())
+        : (existingRes.rows[0]?.model ||
+            (isGemini
+              ? getGeminiModel()
+              : isOpenAI
+              ? getOpenAiModel()
+              : isOllama
+              ? getOllamaModel()
+              : isNemotron
+              ? getNvidiaModel()
+              : getClaudeModel()));
 
       const targetTemp = config.temperature ?? Number(existingRes.rows[0]?.temperature ?? 0.7);
       const targetTokens = config.maxTokens ?? Number(existingRes.rows[0]?.max_tokens ?? 4096);
@@ -401,7 +567,22 @@ export class AIProviderConfigService {
     // 2. Update runtime process.env immediately AFTER DB commit (never overwrite existing key with empty value).
     // Defer optional local .env sync via setImmediate so filesystem writes never block or interrupt the HTTP response.
     const shouldSyncLocalEnv = !process.env.VERCEL && process.env.NODE_ENV !== 'production';
-    if (trimmedApiKey) {
+    if (isOllama) {
+      if (trimmedApiKey) {
+        const check = validateLocalOllamaUrl(trimmedApiKey);
+        if (check.valid) process.env.OLLAMA_BASE_URL = check.url;
+      }
+      process.env.OLLAMA_MODEL = targetModel;
+      if (shouldSyncLocalEnv) {
+        setImmediate(() => {
+          try {
+            persistOllamaEnv(trimmedApiKey || undefined, targetModel);
+          } catch (e) {
+            console.warn('[AIConfig] Deferred local Ollama .env sync skipped:', e);
+          }
+        });
+      }
+    } else if (trimmedApiKey) {
       if (isGemini) {
         process.env.GEMINI_API_KEY = trimmedApiKey;
         process.env.GEMINI_MODEL = targetModel;
@@ -423,6 +604,21 @@ export class AIProviderConfigService {
               persistOpenAiEnv(trimmedApiKey, targetModel);
             } catch (e) {
               console.warn('[AIConfig] Deferred local OpenAI .env sync skipped:', e);
+            }
+          });
+        }
+      } else if (isNemotron) {
+        process.env.NVIDIA_API_KEY = trimmedApiKey;
+        process.env.NVIDIA_MODEL = targetModel;
+        if (config.baseUrl?.trim()) {
+          process.env.NVIDIA_BASE_URL = normalizeNvidiaBaseUrl(config.baseUrl.trim());
+        }
+        if (shouldSyncLocalEnv) {
+          setImmediate(() => {
+            try {
+              persistNvidiaEnv(trimmedApiKey, targetModel, config.baseUrl);
+            } catch (e) {
+              console.warn('[AIConfig] Deferred local Nemotron .env sync skipped:', e);
             }
           });
         }
@@ -462,6 +658,20 @@ export class AIProviderConfigService {
             }
           });
         }
+      } else if (isNemotron) {
+        process.env.NVIDIA_MODEL = targetModel;
+        if (config.baseUrl?.trim()) {
+          process.env.NVIDIA_BASE_URL = normalizeNvidiaBaseUrl(config.baseUrl.trim());
+        }
+        if (shouldSyncLocalEnv) {
+          setImmediate(() => {
+            try {
+              persistNvidiaEnv(undefined, targetModel, config.baseUrl);
+            } catch (e) {
+              console.warn('[AIConfig] Deferred local Nemotron model .env sync skipped:', e);
+            }
+          });
+        }
       } else {
         process.env.CLAUDE_MODEL = targetModel;
         if (shouldSyncLocalEnv) {
@@ -483,12 +693,14 @@ export class AIProviderConfigService {
    * Returns aggregated status for all providers.
    */
   static async getAllStatuses(): Promise<any[]> {
-    const [claudeStatus, geminiStatus, openaiStatus] = await Promise.all([
+    const [claudeStatus, geminiStatus, openaiStatus, ollamaStatus, nemotronStatus] = await Promise.all([
       this.getProviderStatus('claude'),
       this.getProviderStatus('gemini'),
       this.getProviderStatus('openai'),
+      this.getProviderStatus('ollama'),
+      this.getProviderStatus('nemotron'),
     ]);
-    return [claudeStatus, geminiStatus, openaiStatus];
+    return [claudeStatus, geminiStatus, openaiStatus, ollamaStatus, nemotronStatus];
   }
 }
 

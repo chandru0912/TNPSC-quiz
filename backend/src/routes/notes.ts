@@ -1,4 +1,8 @@
-import { Router, Request, Response } from 'express';
+import { Router, Request, Response, NextFunction } from 'express';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+import multer from 'multer';
 import pool from '../db';
 import { requireAdminAuth, verifyAdminToken, requireStudentOrAdminAuth } from '../middleware/auth';
 import { cleanTamilUnicodeText } from '../services/tamilUnicodeCleaner';
@@ -19,6 +23,87 @@ import { platformContentSyncMiddleware } from '../services/studentDashboardServi
 
 const NOTES_METRICS_CACHE_KEY = 'metrics:notes:all';
 const NOTES_METRICS_TTL_MS = 30_000;
+
+let noteAttachmentSchemaPromise: Promise<void> | null = null;
+async function ensureNoteAttachmentColumns(): Promise<void> {
+  if (!noteAttachmentSchemaPromise) {
+    noteAttachmentSchemaPromise = pool
+      .query(`
+        ALTER TABLE study_notes ADD COLUMN IF NOT EXISTS description TEXT;
+        ALTER TABLE study_notes ADD COLUMN IF NOT EXISTS pdf_filename TEXT;
+        ALTER TABLE study_notes ADD COLUMN IF NOT EXISTS pdf_path TEXT;
+        ALTER TABLE study_notes ADD COLUMN IF NOT EXISTS pdf_mime_type VARCHAR(100);
+        ALTER TABLE study_notes ADD COLUMN IF NOT EXISTS pdf_size_bytes BIGINT;
+      `)
+      .then(() => undefined)
+      .catch((err) => {
+        noteAttachmentSchemaPromise = null;
+        throw err;
+      });
+  }
+  await noteAttachmentSchemaPromise;
+}
+
+function resolveNotesUploadsDir(): string {
+  const preferredDir = process.env.VERCEL
+    ? path.join(os.tmpdir(), 'tnpsc-uploads', 'study-notes')
+    : path.resolve(__dirname, '../../uploads/study-notes');
+  try {
+    if (!fs.existsSync(preferredDir)) {
+      fs.mkdirSync(preferredDir, { recursive: true });
+    }
+    return preferredDir;
+  } catch {
+    const fallbackDir = path.join(os.tmpdir(), 'tnpsc-uploads', 'study-notes');
+    if (!fs.existsSync(fallbackDir)) {
+      fs.mkdirSync(fallbackDir, { recursive: true });
+    }
+    return fallbackDir;
+  }
+}
+
+const notePdfStorage = multer.diskStorage({
+  destination: (_req, _file, cb) => {
+    cb(null, resolveNotesUploadsDir());
+  },
+  filename: (_req, file, cb) => {
+    const cleanOriginalName = file.originalname.replace(/[^a-zA-Z0-9._-]/g, '_');
+    cb(null, `note_${Date.now()}_${cleanOriginalName}`);
+  },
+});
+
+const notePdfUpload = multer({
+  storage: notePdfStorage,
+  fileFilter: (_req: Request, file: Express.Multer.File, cb: multer.FileFilterCallback) => {
+    const isPdf =
+      file.mimetype === 'application/pdf' ||
+      path.extname(file.originalname).toLowerCase() === '.pdf';
+    if (isPdf) cb(null, true);
+    else cb(new Error('Invalid file type: Only PDF documents (.pdf) are allowed.'));
+  },
+  limits: {
+    fileSize: 50 * 1024 * 1024, // 50 MB max PDF size for study notes
+  },
+});
+
+function handleOptionalNotePdfUpload(req: Request, res: Response, next: NextFunction) {
+  if (!req.is('multipart/form-data')) {
+    return next();
+  }
+  notePdfUpload.single('pdf')(req, res, (err: any) => {
+    if (!err) return next();
+    if (err instanceof multer.MulterError) {
+      if (err.code === 'LIMIT_FILE_SIZE') {
+        return res.status(413).json({
+          status: 'error',
+          message: 'PDF file exceeds the 50 MB upload limit.',
+        });
+      }
+      return res.status(400).json({ status: 'error', message: `Upload error: ${err.message}` });
+    }
+    return res.status(400).json({ status: 'error', message: err.message || 'Invalid PDF upload.' });
+  });
+}
 
 const router = Router();
 router.use(platformContentSyncMiddleware);
@@ -53,6 +138,11 @@ function mapRowToNote(row: any) {
     generationStatus: row.generation_status || 'completed',
     generationMeta: row.generation_meta || null,
     noteFormat: row.note_format || 'short',
+    description: row.description ? cleanTamilUnicodeText(row.description) : '',
+    pdfFilename: row.pdf_filename || null,
+    pdfSizeBytes: row.pdf_size_bytes ? Number(row.pdf_size_bytes) : null,
+    hasPdf: Boolean(row.pdf_path || row.pdf_filename),
+    pdfUrl: row.pdf_path || row.pdf_filename ? `/api/notes/${row.id}/pdf` : null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -839,13 +929,20 @@ async function alignAndPersistNoteTopics(params: {
   return 0;
 }
 
-// Create note
-router.post('/', requireAdminAuth, async (req: Request, res: Response) => {
+// Create note (supports both JSON and multipart/form-data with optional PDF upload)
+router.post('/', requireAdminAuth, handleOptionalNotePdfUpload, async (req: Request, res: Response) => {
   try {
+    await ensureNoteAttachmentColumns();
     const n = req.body;
+    const uploadedFile = req.file;
+    const description = cleanTamilUnicodeText(String(n.description || ''));
+    const hasExplicitText = cleanTamilUnicodeText(n.content || n.contentText || '').trim().length > 0;
     let rawContent = cleanTamilUnicodeText(n.content || n.contentText || '');
     const lessonTitle = cleanTamilUnicodeText(n.lessonTitle || n.lesson_title || n.title || 'Study Notes');
     const title = cleanTamilUnicodeText(n.title || lessonTitle || 'Study Notes');
+    if (!rawContent.trim() && uploadedFile) {
+      rawContent = description.trim() || `PDF Study Notes: ${title}`;
+    }
     const lessonId = (n.lessonId || n.lesson_id || null) ? String(n.lessonId || n.lesson_id).trim() : null;
     const lessonNumber = (n.lessonNumber || n.lesson_number || null) ? String(n.lessonNumber || n.lesson_number).trim() : null;
     const unitId = typeof n.unitId === 'number'
@@ -878,8 +975,8 @@ router.post('/', requireAdminAuth, async (req: Request, res: Response) => {
     const generationMeta = n.generationMeta || n.generation_meta ? JSON.stringify(n.generationMeta || n.generation_meta) : null;
     const noteFormat = (n.noteFormat || n.note_format) === 'full' ? 'full' : 'short';
 
-    if (!rawContent || rawContent.trim().length < 10) {
-      return res.status(400).json({ status: 'error', message: 'Content is required (minimum 10 chars)' });
+    if (!uploadedFile && (!rawContent || rawContent.trim().length < 5)) {
+      return res.status(400).json({ status: 'error', message: 'Either text content (minimum 5 chars) or a PDF file is required' });
     }
     if (!lessonTitle || typeof lessonTitle !== 'string') {
       return res.status(400).json({ status: 'error', message: 'Lesson title is required' });
@@ -1152,13 +1249,19 @@ router.post('/', requireAdminAuth, async (req: Request, res: Response) => {
       );
     }
 
+    const pdfFilename = uploadedFile ? uploadedFile.originalname : null;
+    const pdfPath = uploadedFile ? uploadedFile.path : null;
+    const pdfMimeType = uploadedFile ? uploadedFile.mimetype || 'application/pdf' : null;
+    const pdfSizeBytes = uploadedFile ? uploadedFile.size : null;
+
     const insertQuery = `
       INSERT INTO study_notes (
         category, unit_id, class_id, subject, term, lesson_id, lesson_number, lesson_code,
         lesson_title, topic, language, title, content, content_html, tags, status, source_reference, coverage_report, topics, content_hash, deduplication_meta,
-        topic_order, generation_status, generation_meta, note_format
+        topic_order, generation_status, generation_meta, note_format,
+        description, pdf_filename, pdf_path, pdf_mime_type, pdf_size_bytes
       )
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30)
       RETURNING *;
     `;
     const values = [
@@ -1187,46 +1290,53 @@ router.post('/', requireAdminAuth, async (req: Request, res: Response) => {
       generationStatus,
       generationMeta,
       noteFormat,
+      description.trim() || null,
+      pdfFilename,
+      pdfPath,
+      pdfMimeType,
+      pdfSizeBytes,
     ];
 
     const result = await pool.query(insertQuery, values);
     const createdRow = result.rows[0];
 
-    // Automatically align and separate note content into individual topic records
+    // Automatically align and separate note content into individual topic records (when text content was provided)
     let topicCount = 0;
-    try {
-      const separation = splitAndAlignNotesByTopic({
-        content,
-        category,
-        subject,
-        classId: classId || 6,
-        unitId,
-        lessonTitle: lessonTitle.trim(),
-        lessonId: lessonId || undefined,
-        lessonNumber: lessonNumber || '1.1',
-        language,
-      });
-
-      if (separation.topics.length > 0) {
-        const persistRes = await persistTopicAlignedNotes(pool, {
+    if (hasExplicitText) {
+      try {
+        const separation = splitAndAlignNotesByTopic({
+          content,
           category,
           subject,
           classId: classId || 6,
           unitId,
-          term,
+          lessonTitle: lessonTitle.trim(),
           lessonId: lessonId || undefined,
           lessonNumber: lessonNumber || '1.1',
-          lessonTitle: lessonTitle.trim(),
           language,
-          noteFormat,
-          sourceReference: sourceReference || 'Samacheer Kalvi Textbook',
-          status: status === 'staging' ? 'staging' : 'published',
-          separationResult: separation,
         });
-        topicCount = persistRes.savedTopicIds.length;
+
+        if (separation.topics.length > 0) {
+          const persistRes = await persistTopicAlignedNotes(pool, {
+            category,
+            subject,
+            classId: classId || 6,
+            unitId,
+            term,
+            lessonId: lessonId || undefined,
+            lessonNumber: lessonNumber || '1.1',
+            lessonTitle: lessonTitle.trim(),
+            language,
+            noteFormat,
+            sourceReference: sourceReference || 'Samacheer Kalvi Textbook',
+            status: status === 'staging' ? 'staging' : 'published',
+            separationResult: separation,
+          });
+          topicCount = persistRes.savedTopicIds.length;
+        }
+      } catch (sepErr) {
+        console.warn('[NotesRoute] Automatic topic separation non-fatal warning:', sepErr);
       }
-    } catch (sepErr) {
-      console.warn('[NotesRoute] Automatic topic separation non-fatal warning:', sepErr);
     }
 
     invalidateCachePrefix('metrics:notes:');
@@ -1245,13 +1355,15 @@ router.post('/', requireAdminAuth, async (req: Request, res: Response) => {
   }
 });
 
-// Update note
-router.patch('/:id', requireAdminAuth, async (req: Request, res: Response) => {
+// Update note (supports JSON and multipart/form-data with optional PDF upload)
+router.patch('/:id', requireAdminAuth, handleOptionalNotePdfUpload, async (req: Request, res: Response) => {
   try {
+    await ensureNoteAttachmentColumns();
     const id = parseInt(req.params.id, 10);
     if (isNaN(id)) return res.status(400).json({ status: 'error', message: 'Invalid note ID' });
 
     const b = req.body;
+    const uploadedFile = req.file;
     const updateClauses: string[] = ['updated_at = CURRENT_TIMESTAMP'];
     const values: any[] = [];
     let pIdx = 1;
@@ -1305,6 +1417,26 @@ router.patch('/:id', requireAdminAuth, async (req: Request, res: Response) => {
     if (b.topics !== undefined) {
       updateClauses.push(`topics = $${pIdx++}`);
       values.push(b.topics ? JSON.stringify(b.topics) : null);
+    }
+    if (b.topic !== undefined) {
+      updateClauses.push(`topic = $${pIdx++}`);
+      values.push(b.topic);
+    }
+    if (b.description !== undefined) {
+      updateClauses.push(`description = $${pIdx++}`);
+      values.push(cleanTamilUnicodeText(String(b.description || '')).trim() || null);
+    }
+    if (uploadedFile) {
+      updateClauses.push(`pdf_filename = $${pIdx++}`);
+      values.push(uploadedFile.originalname);
+      updateClauses.push(`pdf_path = $${pIdx++}`);
+      values.push(uploadedFile.path);
+      updateClauses.push(`pdf_mime_type = $${pIdx++}`);
+      values.push(uploadedFile.mimetype || 'application/pdf');
+      updateClauses.push(`pdf_size_bytes = $${pIdx++}`);
+      values.push(uploadedFile.size);
+    } else if (b.removePdf === true || b.removePdf === 'true') {
+      updateClauses.push(`pdf_filename = NULL, pdf_path = NULL, pdf_mime_type = NULL, pdf_size_bytes = NULL`);
     }
 
     values.push(id);
@@ -1458,6 +1590,45 @@ router.delete('/', requireAdminAuth, async (req: Request, res: Response) => {
     return res.status(500).json({ status: 'error', message: 'Failed to delete study notes', error: error.message });
   } finally {
     client.release();
+  }
+});
+
+// Stream or download uploaded Study Note PDF
+router.get('/:id/pdf', requireStudentOrAdminAuth, async (req: Request, res: Response) => {
+  try {
+    await ensureNoteAttachmentColumns();
+    const id = parseInt(req.params.id, 10);
+    if (isNaN(id)) return res.status(400).json({ status: 'error', message: 'Invalid note ID' });
+
+    const result = await pool.query(
+      `SELECT id, title, status, pdf_filename, pdf_path, pdf_mime_type, pdf_size_bytes FROM study_notes WHERE id = $1`,
+      [id]
+    );
+    if (result.rows.length === 0) {
+      return res.status(404).json({ status: 'error', message: 'Study note not found' });
+    }
+    const note = result.rows[0];
+    const authHeader = req.headers.authorization;
+    const bearerToken = authHeader && authHeader.startsWith('Bearer ') ? authHeader.substring(7) : null;
+    const isAdmin = bearerToken ? !!verifyAdminToken(bearerToken) : false;
+    if (!isAdmin && note.status !== 'published') {
+      return res.status(403).json({ status: 'error', message: 'Study note PDF is not published yet' });
+    }
+    if (!note.pdf_path || !fs.existsSync(note.pdf_path)) {
+      return res.status(404).json({ status: 'error', message: 'Attached PDF file not found on server' });
+    }
+
+    const safeName = (note.pdf_filename || `study_note_${note.id}.pdf`).replace(/[^a-zA-Z0-9._-]/g, '_');
+    const disposition = req.query.download === '1' || req.query.download === 'true' ? 'attachment' : 'inline';
+    res.setHeader('Content-Type', note.pdf_mime_type || 'application/pdf');
+    res.setHeader('Content-Disposition', `${disposition}; filename="${safeName}"`);
+    if (note.pdf_size_bytes) {
+      res.setHeader('Content-Length', String(note.pdf_size_bytes));
+    }
+    return fs.createReadStream(note.pdf_path).pipe(res);
+  } catch (error: any) {
+    console.error('Error streaming study note PDF:', error);
+    return res.status(500).json({ status: 'error', message: 'Failed to load study note PDF', error: error.message });
   }
 });
 

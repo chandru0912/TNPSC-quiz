@@ -1,0 +1,1 @@
+export const QuestionBankSection = () => <div>Question Bank Section</div>

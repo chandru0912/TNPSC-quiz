@@ -159,6 +159,11 @@ const FATAL_DB_ERROR_CODES = new Set([
   '08003',
   '08004',
   '08006',
+  '53000', // insufficient_resources (Neon quota exceeded — fail fast!)
+  '53100', // disk_full
+  '53200', // out_of_memory
+  '53300', // too_many_connections
+  '57014', // query_canceled / statement_timeout
   '57P01',
   '57P02',
   '57P03',
@@ -169,7 +174,9 @@ function isConnectivityError(err: any): boolean {
   const msg = String(err?.message || '');
   return (
     FATAL_DB_ERROR_CODES.has(code) ||
-    /getaddrinfo|connection terminated|cannot connect|ECONNREFUSED|ENOTFOUND/i.test(msg)
+    /getaddrinfo|connection terminated|cannot connect|ECONNREFUSED|ENOTFOUND|exceeded the quota|insufficient_resources|statement timeout/i.test(
+      msg
+    )
   );
 }
 
@@ -905,25 +912,28 @@ export class AnalyticsService {
       safeQuery(
         'overview.questions',
         `SELECT
-          COUNT(*)::int as total,
-          COUNT(CASE WHEN status='published' THEN 1 END)::int as published,
-          COUNT(CASE WHEN status='staging' THEN 1 END)::int as staging,
-          COUNT(CASE WHEN ${getRangeCondition('created_at', range)} THEN 1 END)::int as new_in_range,
-          COUNT(CASE WHEN ${getPrevRangeCondition('created_at', range)} THEN 1 END)::int as prev_new_in_range
-        FROM questions`
+          COUNT(DISTINCT id)::int as total,
+          COUNT(DISTINCT CASE WHEN status='published' AND COALESCE(verification_status, 'verified') <> 'rejected' THEN id END)::int as published,
+          COUNT(DISTINCT CASE WHEN status='staging' THEN id END)::int as staging,
+          COUNT(DISTINCT CASE WHEN ${getRangeCondition('created_at', range)} THEN id END)::int as new_in_range,
+          COUNT(DISTINCT CASE WHEN ${getPrevRangeCondition('created_at', range)} THEN id END)::int as prev_new_in_range
+        FROM questions
+        WHERE deleted_at IS NULL`
       ),
       safeQuery(
         'overview.questions_by_subject',
-        `SELECT COALESCE(subject, 'General Studies') as subject, COUNT(*)::int as count
+        `SELECT COALESCE(subject, 'General Studies') as subject, COUNT(DISTINCT id)::int as count
         FROM questions
+        WHERE deleted_at IS NULL
         GROUP BY subject
         ORDER BY count DESC
         LIMIT 8`
       ),
       safeQuery(
         'overview.questions_by_group',
-        `SELECT COALESCE(category, 'General') as group_name, COUNT(*)::int as count
+        `SELECT COALESCE(category, 'General') as group_name, COUNT(DISTINCT id)::int as count
         FROM questions
+        WHERE deleted_at IS NULL
         GROUP BY category
         ORDER BY count DESC`
       ),

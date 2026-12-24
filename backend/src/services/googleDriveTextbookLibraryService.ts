@@ -7,6 +7,13 @@ import {
   getFileStream,
   withDriveRetry,
 } from './googleDriveService';
+import {
+  getConnectedDriveAccountIdentity,
+  getDriveConnectionSummary,
+  openDriveTextbookPdfStream,
+  withDriveApiRetry,
+  type DrivePdfStreamResult,
+} from './driveOAuthService';
 
 export const TEXTBOOKS_ROOT_FOLDER_NAME = 'TNPSC Study Hub Textbooks';
 
@@ -347,16 +354,20 @@ export async function syncGoogleDriveTextbooksMetadata(options?: {
 
   const authClient = await getAuthenticatedClient();
   const drive = google.drive({ version: 'v3', auth: authClient });
+  const identity = await getConnectedDriveAccountIdentity();
+  const activeAccountEmail = identity.accountEmail;
+  const activeAccountId = identity.accountId || activeAccountEmail;
+
   const { folderId: rootFolderId, folderName: rootFolderName } = await locateTextbooksRootFolder(
     authClient,
     options?.folderName
   );
 
   const logInsert = await pool.query(
-    `INSERT INTO drive_textbook_sync_logs (root_folder_id, root_folder_name, status, started_at)
-     VALUES ($1, $2, 'running', CURRENT_TIMESTAMP)
+    `INSERT INTO drive_textbook_sync_logs (root_folder_id, root_folder_name, account_email, account_id, status, started_at)
+     VALUES ($1, $2, $3, $4, 'running', CURRENT_TIMESTAMP)
      RETURNING id`,
-    [rootFolderId, rootFolderName]
+    [rootFolderId, rootFolderName, activeAccountEmail, activeAccountId]
   );
   const syncLogId = Number(logInsert.rows[0].id);
 
@@ -366,6 +377,7 @@ export async function syncGoogleDriveTextbooksMetadata(options?: {
   let updatedCount = 0;
   let unchangedCount = 0;
   let duplicateCount = 0;
+  let invalidPdfCount = 0;
   let failedCount = 0;
 
   const discoveredFileIds = new Set<string>();
@@ -392,7 +404,7 @@ export async function syncGoogleDriveTextbooksMetadata(options?: {
 
       let pageToken: string | undefined;
       do {
-        const res = await withDriveRetry<any>(() =>
+        const res = await withDriveApiRetry<any>(() =>
           drive.files.list({
             q: `'${current.id}' in parents and trashed = false`,
             fields: 'nextPageToken, files(id, name, mimeType, size, modifiedTime, parents)',
@@ -423,21 +435,33 @@ export async function syncGoogleDriveTextbooksMetadata(options?: {
               modifiedTime: f.modifiedTime || null,
               folderSegments: current.segments,
             });
+          } else {
+            invalidPdfCount += 1;
           }
         }
         pageToken = res.data?.nextPageToken || undefined;
       } while (pageToken);
     }
 
-    // Load existing synced Drive records for incremental diffing
+    // Load existing synced Drive records scoped strictly to the active connected account
     const existingRes = await pool.query(
-      `SELECT id, google_drive_file_id, file_size, drive_modified_time, drive_available
+      `SELECT id, google_drive_file_id, drive_account_email, file_size, drive_modified_time, drive_available
        FROM textbooks
-       WHERE google_drive_file_id IS NOT NULL`
+       WHERE google_drive_file_id IS NOT NULL
+         AND deleted_at IS NULL
+         AND (
+           LOWER(COALESCE(drive_account_email, '')) = LOWER(COALESCE($1, ''))
+           OR drive_account_email IS NULL
+         )`,
+      [activeAccountEmail || '']
     );
     const existingByDriveId = new Map<string, any>();
     for (const r of existingRes.rows) {
-      existingByDriveId.set(String(r.google_drive_file_id), r);
+      const k = String(r.google_drive_file_id);
+      const prev = existingByDriveId.get(k);
+      if (!prev || (r.drive_account_email && !prev.drive_account_email)) {
+        existingByDriveId.set(k, r);
+      }
     }
 
     for (const file of discoveredFiles) {
@@ -454,7 +478,8 @@ export async function syncGoogleDriveTextbooksMetadata(options?: {
           const changed =
             Number(existing.file_size || 0) !== file.size ||
             prevMod !== nextMod ||
-            existing.drive_available === false;
+            existing.drive_available === false ||
+            (activeAccountEmail && (existing.drive_account_email || '').toLowerCase() !== activeAccountEmail);
 
           if (changed) {
             await pool.query(
@@ -466,10 +491,13 @@ export async function syncGoogleDriveTextbooksMetadata(options?: {
                    drive_modified_time = $5,
                    drive_folder_path = $6,
                    drive_available = true,
-                   publication_status = CASE WHEN publication_status = 'unavailable' THEN 'pending_review' ELSE publication_status END,
+                   is_invalid_pdf = false,
+                   drive_account_email = COALESCE($7, drive_account_email),
+                   drive_account_id = COALESCE($8, drive_account_id),
+                   publication_status = CASE WHEN LOWER(publication_status) = 'unavailable' THEN 'PENDING_REVIEW' ELSE publication_status END,
                    last_synced_at = CURRENT_TIMESTAMP,
                    updated_at = CURRENT_TIMESTAMP
-               WHERE id = $7`,
+               WHERE id = $9`,
               [
                 file.parentFolderId,
                 file.name,
@@ -477,6 +505,8 @@ export async function syncGoogleDriveTextbooksMetadata(options?: {
                 file.size,
                 nextMod,
                 folderPath,
+                activeAccountEmail,
+                activeAccountId,
                 existing.id,
               ]
             );
@@ -494,6 +524,7 @@ export async function syncGoogleDriveTextbooksMetadata(options?: {
                group_id, standard, subject, medium, term, volume, book_name,
                file_path, file_name, mime_type, file_size,
                google_drive_file_id, google_drive_parent_folder_id,
+               drive_account_email, drive_account_id, is_invalid_pdf,
                drive_modified_time, drive_folder_path, drive_available,
                publication_status, status, last_synced_at, updated_at
              )
@@ -501,11 +532,13 @@ export async function syncGoogleDriveTextbooksMetadata(options?: {
                $1, $2, $3, $4, $5, $6, $7,
                $8, $9, $10, $11,
                $12, $13,
-               $14, $15, true,
-               'pending_review', 'uploaded', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
+               $14, $15, false,
+               $16, $17, true,
+               'PENDING_REVIEW', 'uploaded', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
              )
-             ON CONFLICT (group_id, standard, subject, medium, term, book_name) DO UPDATE SET
-               google_drive_file_id = EXCLUDED.google_drive_file_id,
+             ON CONFLICT (LOWER(COALESCE(drive_account_email, '')), google_drive_file_id)
+               WHERE google_drive_file_id IS NOT NULL AND deleted_at IS NULL
+             DO UPDATE SET
                google_drive_parent_folder_id = EXCLUDED.google_drive_parent_folder_id,
                volume = COALESCE(EXCLUDED.volume, textbooks.volume),
                file_name = EXCLUDED.file_name,
@@ -514,6 +547,7 @@ export async function syncGoogleDriveTextbooksMetadata(options?: {
                drive_modified_time = EXCLUDED.drive_modified_time,
                drive_folder_path = EXCLUDED.drive_folder_path,
                drive_available = true,
+               is_invalid_pdf = false,
                last_synced_at = CURRENT_TIMESTAMP,
                updated_at = CURRENT_TIMESTAMP`,
             [
@@ -530,6 +564,8 @@ export async function syncGoogleDriveTextbooksMetadata(options?: {
               file.size,
               file.id,
               file.parentFolderId,
+              activeAccountEmail,
+              activeAccountId,
               file.modifiedTime ? new Date(file.modifiedTime).toISOString() : null,
               folderPath,
             ]
@@ -542,14 +578,19 @@ export async function syncGoogleDriveTextbooksMetadata(options?: {
       }
     }
 
-    // Mark previously synced Drive files missing from Drive as unavailable (NEVER delete Drive files!)
+    // Mark previously synced Drive files missing from Drive as unavailable strictly for THIS account
     let unavailableCount = 0;
     for (const [driveId, row] of existingByDriveId.entries()) {
+      if (activeAccountEmail && row.drive_account_email && row.drive_account_email.toLowerCase() !== activeAccountEmail) {
+        continue;
+      }
+      if (!row.drive_account_email) continue;
       if (!discoveredFileIds.has(driveId) && row.drive_available !== false) {
         await pool.query(
           `UPDATE textbooks
            SET drive_available = false,
-               publication_status = 'unavailable',
+               cleanup_reason = 'MISSING_OR_DELETED_IN_DRIVE',
+               publication_status = 'UNAVAILABLE',
                updated_at = CURRENT_TIMESTAMP
            WHERE id = $1`,
           [row.id]
@@ -568,11 +609,12 @@ export async function syncGoogleDriveTextbooksMetadata(options?: {
            updated_count = $5,
            unchanged_count = $6,
            duplicate_count = $7,
-           unavailable_count = $8,
-           failed_count = $9,
-           error_logs = $10::jsonb,
+           invalid_pdf_count = $8,
+           unavailable_count = $9,
+           failed_count = $10,
+           error_logs = $11::jsonb,
            completed_at = CURRENT_TIMESTAMP
-       WHERE id = $11`,
+       WHERE id = $12`,
       [
         failedCount > 0 ? 'partial' : 'completed',
         foldersScanned,
@@ -581,6 +623,7 @@ export async function syncGoogleDriveTextbooksMetadata(options?: {
         updatedCount,
         unchangedCount,
         duplicateCount,
+        invalidPdfCount,
         unavailableCount,
         failedCount,
         JSON.stringify(errors.slice(0, 50)),
@@ -619,7 +662,7 @@ export async function syncGoogleDriveTextbooksMetadata(options?: {
 
 export async function getAdminDriveTextbooksOverview() {
   await ensureDriveTextbookLibrarySchema();
-  const [countsRes, logsRes, driveStatus] = await Promise.all([
+  const [countsRes, logsRes, unifiedLogsRes, driveStatus, driveSummary] = await Promise.all([
     pool.query(`
       SELECT
         COUNT(*) FILTER (WHERE google_drive_file_id IS NOT NULL AND deleted_at IS NULL)::int AS total_synchronized,
@@ -633,34 +676,118 @@ export async function getAdminDriveTextbooksOverview() {
       ORDER BY started_at DESC
       LIMIT 10
     `),
+    pool.query(`
+      SELECT id, folder_name, status, discovered_count, inserted_count, updated_count,
+             failed_count, missing_count AS unavailable_count, error_details, started_at, completed_at
+      FROM google_drive_textbook_sync_logs
+      ORDER BY started_at DESC
+      LIMIT 10
+    `).catch(() => ({ rows: [] as any[] })),
     getConnectionStatus(false),
+    getDriveConnectionSummary().catch(() => null),
   ]);
 
   const c = countsRes.rows[0] || {};
-  const lastLog = logsRes.rows[0] || null;
+  const mergedLogs =
+    logsRes.rows.length > 0
+      ? logsRes.rows.map((l: any) => ({
+          id: Number(l.id),
+          rootFolderName: l.root_folder_name,
+          status: l.status,
+          foldersScanned: Number(l.folders_scanned || 0),
+          discoveredCount: Number(l.discovered_count || 0),
+          insertedCount: Number(l.inserted_count || 0),
+          updatedCount: Number(l.updated_count || 0),
+          failedCount: Number(l.failed_count || 0),
+          unavailableCount: Number(l.unavailable_count || 0),
+          errorLogs: Array.isArray(l.error_logs) ? l.error_logs : [],
+          startedAt: l.started_at,
+          completedAt: l.completed_at,
+        }))
+      : unifiedLogsRes.rows.map((l: any) => ({
+          id: Number(l.id),
+          rootFolderName: l.folder_name || driveSummary?.folderName || TEXTBOOKS_ROOT_FOLDER_NAME,
+          status: l.status,
+          foldersScanned: 0,
+          discoveredCount: Number(l.discovered_count || 0),
+          insertedCount: Number(l.inserted_count || 0),
+          updatedCount: Number(l.updated_count || 0),
+          failedCount: Number(l.failed_count || 0),
+          unavailableCount: Number(l.unavailable_count || 0),
+          errorLogs: l.error_details ? String(l.error_details).split('\n').filter(Boolean) : [],
+          startedAt: l.started_at,
+          completedAt: l.completed_at,
+        }));
+  const lastLog = mergedLogs[0] || null;
+  const isDriveConnected = Boolean(
+    driveSummary?.driveConnected && driveSummary?.driveApiVerified && driveStatus?.connected
+  );
+  const vc = isDriveConnected && driveSummary?.verifiedCounts
+    ? driveSummary.verifiedCounts
+    : {
+        actualDrivePdfCount: 0,
+        validMetadataCount: 0,
+        pendingReviewCount: 0,
+        publishedCount: 0,
+        duplicateFilesCount: 0,
+        missingDriveFilesCount: 0,
+        invalidPdfCount: 0,
+        standardsCoveredCount: 0,
+      };
   return {
-    driveStatus,
-    rootFolderName: lastLog?.root_folder_name || TEXTBOOKS_ROOT_FOLDER_NAME,
-    totalDiscovered: Number(lastLog?.discovered_count ?? c.total_synchronized ?? 0),
-    totalSynchronized: Number(c.total_synchronized || 0),
-    pendingReview: Number(c.pending_review || 0),
-    publishedTextbooks: Number(c.published_count || 0),
-    failedSync: Number(lastLog?.failed_count || 0),
-    unavailableDriveFiles: Number(c.unavailable_count || 0),
-    recentLogs: logsRes.rows.map((l: any) => ({
-      id: Number(l.id),
-      rootFolderName: l.root_folder_name,
-      status: l.status,
-      foldersScanned: Number(l.folders_scanned || 0),
-      discoveredCount: Number(l.discovered_count || 0),
-      insertedCount: Number(l.inserted_count || 0),
-      updatedCount: Number(l.updated_count || 0),
-      failedCount: Number(l.failed_count || 0),
-      unavailableCount: Number(l.unavailable_count || 0),
-      errorLogs: Array.isArray(l.error_logs) ? l.error_logs : [],
-      startedAt: l.started_at,
-      completedAt: l.completed_at,
-    })),
+    driveStatus: {
+      ...driveStatus,
+      connectionState: isDriveConnected
+        ? 'CONNECTED'
+        : driveSummary?.oauthStatus || driveStatus?.connectionState || 'DISCONNECTED',
+      driveConnected: isDriveConnected,
+      driveApiVerified: isDriveConnected,
+      folderAccessible: Boolean(driveSummary?.folderAccessible),
+      oauthRequired: !isDriveConnected,
+      accountEmail: isDriveConnected ? driveSummary?.accountEmail || driveStatus?.email || null : null,
+      disconnectedMessage: isDriveConnected
+        ? null
+        : driveSummary?.disconnectedMessage ||
+          'Google Drive Not Connected — Connect your Google Drive account to view and manage your PDF textbooks.',
+      liveDrivePdfCount: isDriveConnected ? Number(driveSummary?.liveDrivePdfCount ?? 0) : 0,
+      liveDriveStorageBytes: isDriveConnected ? (driveSummary?.liveDriveStorageBytes ?? null) : null,
+      lastSyncAt: isDriveConnected ? (driveSummary?.lastSyncAt || lastLog?.completedAt || lastLog?.startedAt || null) : null,
+      lastSuccessfulSyncAt: isDriveConnected ? (driveSummary?.lastSuccessfulSyncAt || null) : null,
+      lastPdfTestAt: isDriveConnected ? (driveSummary?.lastPdfTestAt || null) : null,
+      accessiblePdfsCount: isDriveConnected ? Number(driveSummary?.accessibleFilesCount ?? 0) : 0,
+      inaccessiblePdfsCount: isDriveConnected ? Number(driveSummary?.inaccessibleFilesCount ?? 0) : 0,
+    },
+    rootFolderName: driveSummary?.folderName || lastLog?.rootFolderName || TEXTBOOKS_ROOT_FOLDER_NAME,
+    driveConnected: isDriveConnected,
+    driveApiVerified: isDriveConnected,
+    countsVisible: isDriveConnected,
+    connectedAccountEmail: isDriveConnected ? driveSummary?.accountEmail || driveStatus?.email || null : null,
+    disconnectedMessage: isDriveConnected
+      ? null
+      : driveSummary?.disconnectedMessage ||
+        'Google Drive Not Connected — Connect your Google Drive account to view and manage your PDF textbooks.',
+    liveDrivePdfCount: isDriveConnected ? Number(driveSummary?.liveDrivePdfCount ?? 0) : 0,
+    liveDriveStorageBytes: isDriveConnected ? (driveSummary?.liveDriveStorageBytes ?? null) : null,
+    cachedMetadataCount: isDriveConnected ? Number(c.total_synchronized || 0) : 0,
+    cachedMetadata: isDriveConnected
+      ? driveSummary?.cachedMetadata || {
+          totalRecords: Number(c.total_synchronized || 0),
+          publishedRecords: Number(c.published_count || 0),
+          pendingReviewRecords: Number(c.pending_review || 0),
+          unavailableRecords: Number(c.unavailable_count || 0),
+        }
+      : null,
+    verifiedCounts: vc,
+    totalDiscovered: isDriveConnected ? Number(driveSummary?.liveDrivePdfCount ?? 0) : 0,
+    totalSynchronized: isDriveConnected ? Number(vc.validMetadataCount || 0) : 0,
+    pendingReview: isDriveConnected ? Number(vc.pendingReviewCount || 0) : 0,
+    publishedTextbooks: isDriveConnected ? Number(vc.publishedCount || 0) : 0,
+    failedSync: isDriveConnected ? Number(lastLog?.failedCount || 0) : 0,
+    unavailableDriveFiles: isDriveConnected ? Number(vc.missingDriveFilesCount || 0) : 0,
+    duplicateFilesCount: isDriveConnected ? Number(vc.duplicateFilesCount || 0) : 0,
+    invalidPdfCount: isDriveConnected ? Number(vc.invalidPdfCount || 0) : 0,
+    standardsCoveredCount: isDriveConnected ? Number(vc.standardsCoveredCount || 0) : 0,
+    recentLogs: isDriveConnected ? mergedLogs : [],
   };
 }
 
@@ -686,11 +813,17 @@ function buildLibraryWhere(
     subject?: string;
     publicationStatus?: string;
     search?: string;
+    accountEmail?: string | null;
   },
   excludeField?: 'standard' | 'termOrVolume' | 'medium' | 'subject' | 'publicationStatus'
 ): { whereSql: string; params: any[] } {
   const conditions: string[] = ['google_drive_file_id IS NOT NULL', 'deleted_at IS NULL'];
   const params: any[] = [];
+
+  if (filters.accountEmail) {
+    params.push(filters.accountEmail.trim());
+    conditions.push(`LOWER(COALESCE(drive_account_email, '')) = LOWER($${params.length})`);
+  }
 
   if (excludeField !== 'standard' && filters.standard && filters.standard !== 'all') {
     const parsedStd = Number(String(filters.standard).replace(/[^0-9]/g, ''));
@@ -781,11 +914,17 @@ export async function getAdminDriveTextbookFacets(filters: {
 } = {}): Promise<LibraryFacets> {
   await ensureDriveTextbookLibrarySchema();
 
-  const stdW = buildLibraryWhere(filters, 'standard');
-  const tvW = buildLibraryWhere(filters, 'termOrVolume');
-  const medW = buildLibraryWhere(filters, 'medium');
-  const subW = buildLibraryWhere(filters, 'subject');
-  const stW = buildLibraryWhere(filters, 'publicationStatus');
+  const identity = await getConnectedDriveAccountIdentity();
+  if (!identity.connected || !identity.accountEmail) {
+    return { standards: [], termsOrVolumes: [], mediums: [], subjects: [], statuses: [] };
+  }
+
+  const scopedFilters = { ...filters, accountEmail: identity.accountEmail };
+  const stdW = buildLibraryWhere(scopedFilters, 'standard');
+  const tvW = buildLibraryWhere(scopedFilters, 'termOrVolume');
+  const medW = buildLibraryWhere(scopedFilters, 'medium');
+  const subW = buildLibraryWhere(scopedFilters, 'subject');
+  const stW = buildLibraryWhere(scopedFilters, 'publicationStatus');
 
   const [stdRes, tvRes, medRes, subRes, stRes] = await Promise.all([
     pool.query(
@@ -896,7 +1035,12 @@ export async function listAdminDriveTextbooks(filters: {
   search?: string;
 } = {}): Promise<DriveTextbookRecord[]> {
   await ensureDriveTextbookLibrarySchema();
-  const { whereSql, params } = buildLibraryWhere(filters);
+  const identity = await getConnectedDriveAccountIdentity();
+  if (!identity.connected || !identity.accountEmail) {
+    return [];
+  }
+
+  const { whereSql, params } = buildLibraryWhere({ ...filters, accountEmail: identity.accountEmail });
 
   const res = await pool.query(
     `SELECT * FROM textbooks
@@ -1108,45 +1252,19 @@ export async function getPublishedStudentLibraryForStandard(standard: number) {
 
 /**
  * Resolves a textbook record for secure backend PDF streaming from Google Drive.
- * Enforces publication_status = 'published' for non-admin students.
+ * Delegates to openDriveTextbookPdfStream so unified OAuth refresh, Range streaming,
+ * and case-insensitive publication_status checks are applied consistently.
  */
 export async function getDriveStreamForTextbook(
   textbookId: number,
-  isAdmin: boolean
-): Promise<{
-  stream: NodeJS.ReadableStream;
-  fileName: string;
-  mimeType: string;
-  fileSize: number;
-}> {
-  await ensureDriveTextbookLibrarySchema();
-  const res = await pool.query(`SELECT * FROM textbooks WHERE id = $1`, [textbookId]);
-  if (res.rows.length === 0) {
-    const err: any = new Error('Textbook not found.');
-    err.statusCode = 404;
-    throw err;
-  }
-
-  const row = res.rows[0];
-  if (!isAdmin && row.publication_status !== 'published') {
-    const err: any = new Error('This textbook is not published in the Student Library.');
-    err.statusCode = 403;
-    throw err;
-  }
-  if (!row.google_drive_file_id || row.drive_available === false) {
-    const err: any = new Error('Original Google Drive PDF is currently unavailable.');
-    err.statusCode = 404;
-    throw err;
-  }
-
-  const driveStream = await getFileStream(row.google_drive_file_id);
-  const rawName = String(row.file_name || `${row.book_name || 'textbook'}.pdf`).trim();
-  const safeName = rawName.toLowerCase().endsWith('.pdf') ? rawName : `${rawName}.pdf`;
-
-  return {
-    stream: driveStream.stream,
-    fileName: safeName,
-    mimeType: 'application/pdf',
-    fileSize: Number(driveStream.contentLength || row.file_size || 0),
-  };
+  isAdmin: boolean,
+  rangeHeader?: string,
+  incrementDownloadCount?: boolean
+): Promise<DrivePdfStreamResult> {
+  return await openDriveTextbookPdfStream({
+    textbookId,
+    isAdmin,
+    rangeHeader,
+    incrementDownloadCount,
+  });
 }

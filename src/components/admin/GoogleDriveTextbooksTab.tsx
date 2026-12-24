@@ -21,7 +21,9 @@ import {
   Trash2,
   X,
 } from 'lucide-react'
-import { apiFetch, getAuthenticatedApiUrl } from '../../utils/api'
+import { apiFetch } from '../../utils/api'
+import { downloadVerifiedPdf } from '../../utils/pdfViewerHelper'
+import { GoogleDrivePdfViewer, type GoogleDriveMaterialItem } from '../GoogleDrivePdfViewer'
 import { notifyStudentSync } from '../../utils/studentSync'
 import { GlassSelect } from './GlassSelect'
 import './GoogleDriveTextbooksPanel.css'
@@ -76,18 +78,57 @@ interface DriveTextbookItem {
 interface OverviewData {
   driveStatus: {
     connected: boolean
+    driveConnected?: boolean
+    driveApiVerified?: boolean
+    folderAccessible?: boolean
+    oauthRequired?: boolean
     configured: boolean
     connectionState?: string
     email?: string
     error?: string
+    liveDrivePdfCount?: number
+    liveDriveStorageBytes?: number | null
+    lastSyncAt?: string | null
+    lastSuccessfulSyncAt?: string | null
+    lastVerifiedAt?: string | null
+    lastPdfTestAt?: string | null
+    accessiblePdfsCount?: number
+    inaccessiblePdfsCount?: number
   }
   rootFolderName: string
+  driveConnected?: boolean
+  driveApiVerified?: boolean
+  countsVisible?: boolean
+  connectedAccountEmail?: string | null
+  disconnectedMessage?: string | null
+  liveDrivePdfCount?: number
+  liveDriveStorageBytes?: number | null
+  cachedMetadataCount?: number
+  cachedMetadata?: {
+    totalRecords: number
+    publishedRecords: number
+    pendingReviewRecords: number
+    unavailableRecords: number
+  } | null
+  verifiedCounts?: {
+    actualDrivePdfCount: number
+    validMetadataCount: number
+    pendingReviewCount: number
+    publishedCount: number
+    duplicateFilesCount: number
+    missingDriveFilesCount: number
+    invalidPdfCount: number
+    standardsCoveredCount: number
+  }
   totalDiscovered: number
   totalSynchronized: number
   pendingReview: number
   publishedTextbooks: number
   failedSync: number
   unavailableDriveFiles: number
+  duplicateFilesCount?: number
+  invalidPdfCount?: number
+  standardsCoveredCount?: number
   recentLogs: Array<{
     id: number
     rootFolderName: string
@@ -132,6 +173,8 @@ export const GoogleDriveTextbooksTab: React.FC<Props> = ({ token, onConnectGoogl
   // Inline Metadata Edit Modal
   const [editingBook, setEditingBook] = useState<DriveTextbookItem | null>(null)
   const [savingEdit, setSavingEdit] = useState(false)
+  const [viewerMaterial, setViewerMaterial] = useState<GoogleDriveMaterialItem | null>(null)
+  const [auditingAccess, setAuditingAccess] = useState(false)
 
   const authHeaders = { Authorization: `Bearer ${token}` }
 
@@ -169,8 +212,20 @@ export const GoogleDriveTextbooksTab: React.FC<Props> = ({ token, onConnectGoogl
       ])
       const ovJson = await ovRes.json().catch(() => ({}))
       const listJson = await listRes.json().catch(() => ({}))
-      if (ovRes.ok && ovJson.status === 'success') setOverview(ovJson.data)
-      if (listRes.ok && listJson.status === 'success') {
+      let ovVerified = false
+      if (ovRes.ok && ovJson.status === 'success') {
+        setOverview(ovJson.data)
+        ovVerified = Boolean(
+          ovJson.data?.driveStatus?.connected &&
+            (ovJson.data?.driveStatus?.driveApiVerified ?? ovJson.data?.driveStatus?.folderAccessible !== false) &&
+            ovJson.data?.countsVisible !== false
+        )
+      }
+      if (!ovVerified) {
+        setBooks([])
+        setFacets(EMPTY_LIB_FACETS)
+        setSelectedIds([])
+      } else if (listRes.ok && listJson.status === 'success') {
         setBooks(listJson.data || [])
         if (listJson.facets) {
           const nextFacets: LibraryFacets = {
@@ -335,6 +390,44 @@ export const GoogleDriveTextbooksTab: React.FC<Props> = ({ token, onConnectGoogl
     }
   }
 
+  const handleAuditAllPdfs = async () => {
+    setAuditingAccess(true)
+    setBanner(null)
+    try {
+      const res = await apiFetch('/api/textbooks/drive-library/admin/audit-access', {
+        method: 'POST',
+        headers: authHeaders,
+      })
+      const json = await res.json().catch(() => ({}))
+      if (!res.ok || json.status !== 'success') {
+        setBanner({ type: 'error', text: json.message || 'Failed to verify Google Drive PDF accessibility.' })
+        return
+      }
+      const d = json.data
+      const failureSummary =
+        d.inaccessibleCount > 0 && d.failureBreakdown
+          ? ` (${Object.entries(d.failureBreakdown)
+              .map(([k, v]) => `${k}: ${v}`)
+              .join(', ')})`
+          : ''
+      setBanner({
+        type: d.accessibleCount > 0 && d.inaccessibleCount === 0 ? 'success' : 'error',
+        text: `PDF Access Verification Complete: ${d.accessibleCount}/${d.totalChecked} PDFs accessible, ${d.inaccessibleCount} inaccessible${failureSummary}.`,
+      })
+      void loadData()
+    } catch (err: any) {
+      setBanner({ type: 'error', text: err?.message || 'PDF access verification failed.' })
+    } finally {
+      setAuditingAccess(false)
+    }
+  }
+
+  const isDriveVerified = Boolean(
+    overview?.driveStatus?.connected &&
+      (overview?.driveStatus?.driveApiVerified ?? overview?.driveStatus?.folderAccessible !== false) &&
+      overview?.countsVisible !== false
+  )
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
       {/* Connection & Root Folder Sync Bar */}
@@ -354,64 +447,128 @@ export const GoogleDriveTextbooksTab: React.FC<Props> = ({ token, onConnectGoogl
         <div>
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
             <Cloud size={18} style={{ color: '#ffd700' }} />
-            <strong style={{ color: '#f8fafc', fontSize: '1rem' }}>Google Drive Textbooks (Metadata-Only Sync)</strong>
+            <strong style={{ color: '#f8fafc', fontSize: '1rem' }}>Google Drive Connection</strong>
             <span
               style={{
                 fontSize: '0.72rem',
                 fontWeight: 700,
                 padding: '0.15rem 0.55rem',
                 borderRadius: '9999px',
-                background: overview?.driveStatus?.connected ? 'rgba(16,185,129,0.18)' : 'rgba(245,158,11,0.18)',
-                color: overview?.driveStatus?.connected ? '#34d399' : '#fbbf24',
+                background: isDriveVerified ? 'rgba(16,185,129,0.18)' : 'rgba(245,158,11,0.18)',
+                color: isDriveVerified ? '#34d399' : '#fbbf24',
               }}
             >
-              {overview?.driveStatus?.connected
-                ? `CONNECTED (${overview.driveStatus.email || 'Authorized'})`
-                : overview?.driveStatus?.connectionState || 'NOT CONNECTED'}
+              {isDriveVerified
+                ? `CONNECTED (${overview?.driveStatus?.email || 'Authorized'})`
+                : overview?.driveStatus?.connectionState || 'DISCONNECTED'}
             </span>
           </div>
-          <p style={{ margin: '0.25rem 0 0', fontSize: '0.78rem', color: '#94a3b8' }}>
-            Original PDFs remain exclusively in Google Drive. Neon PostgreSQL stores only metadata &amp; Drive file IDs.
+          <p style={{ margin: '0.35rem 0 0', fontSize: '0.82rem', color: isDriveVerified ? '#94a3b8' : '#fde68a' }}>
+            {isDriveVerified
+              ? 'Original PDFs remain exclusively in Google Drive. PostgreSQL stores metadata & Drive file IDs.'
+              : overview?.disconnectedMessage ||
+                'Connect your Google Drive account to view and manage your PDF textbooks.'}
           </p>
+          {isDriveVerified && (
+            <div style={{ marginTop: '0.45rem', display: 'flex', gap: '0.9rem', flexWrap: 'wrap', fontSize: '0.75rem', color: '#cbd5e1' }}>
+              <span>
+                Last Sync:{' '}
+                <strong>
+                  {overview?.driveStatus?.lastSyncAt ? new Date(overview.driveStatus.lastSyncAt).toLocaleString() : 'Never'}
+                </strong>
+              </span>
+              <span>
+                Last PDF Access Test:{' '}
+                <strong>
+                  {overview?.driveStatus?.lastPdfTestAt
+                    ? new Date(overview.driveStatus.lastPdfTestAt).toLocaleString()
+                    : 'Not run'}
+                </strong>
+              </span>
+              <span>
+                Accessible PDFs:{' '}
+                <strong style={{ color: '#34d399' }}>{overview?.driveStatus?.accessiblePdfsCount ?? 0}</strong>
+              </span>
+              <span>
+                Inaccessible PDFs:{' '}
+                <strong style={{ color: (overview?.driveStatus?.inaccessiblePdfsCount ?? 0) > 0 ? '#f87171' : '#94a3b8' }}>
+                  {overview?.driveStatus?.inaccessiblePdfsCount ?? 0}
+                </strong>
+              </span>
+            </div>
+          )}
+          {!isDriveVerified && overview?.driveStatus?.error && (
+            <div style={{ marginTop: '0.35rem', fontSize: '0.76rem', color: '#fca5a5' }}>
+              {overview.driveStatus.error}
+            </div>
+          )}
         </div>
 
         <div style={{ display: 'flex', gap: '0.55rem', flexWrap: 'wrap', alignItems: 'center' }}>
-          <input
-            type="text"
-            value={folderName}
-            onChange={(e) => setFolderName(e.target.value)}
-            placeholder="Root folder name"
-            style={{
-              padding: '0.45rem 0.7rem',
-              borderRadius: '8px',
-              background: 'rgba(15,23,42,0.8)',
-              border: '1px solid rgba(255,255,255,0.16)',
-              color: '#f8fafc',
-              fontSize: '0.8rem',
-              width: '220px',
-            }}
-          />
-          {!overview?.driveStatus?.connected && (
-            <button type="button" className="admin-btn admin-btn-primary" onClick={onConnectGoogleDrive}>
-              <Cloud size={14} /> Connect Google Drive
-            </button>
+          {isDriveVerified ? (
+            <>
+              <input
+                type="text"
+                value={folderName}
+                onChange={(e) => setFolderName(e.target.value)}
+                placeholder="Root folder name"
+                style={{
+                  padding: '0.45rem 0.7rem',
+                  borderRadius: '8px',
+                  background: 'rgba(15,23,42,0.8)',
+                  border: '1px solid rgba(255,255,255,0.16)',
+                  color: '#f8fafc',
+                  fontSize: '0.8rem',
+                  width: '220px',
+                }}
+              />
+              <button
+                type="button"
+                className="admin-btn admin-btn-secondary"
+                disabled={auditingAccess}
+                onClick={() => void handleAuditAllPdfs()}
+                title="Verify Drive file permissions, MIME types & accessibility across synced textbooks"
+              >
+                {auditingAccess ? <Loader2 size={14} className="spinning" /> : <ShieldCheck size={14} />}
+                <span>{auditingAccess ? 'Verifying PDFs...' : 'Verify All PDFs'}</span>
+              </button>
+              <button
+                type="button"
+                className="admin-btn admin-btn-primary"
+                disabled={syncing}
+                onClick={() => void handleSyncDrive()}
+              >
+                {syncing ? <Loader2 size={14} className="spinning" /> : <FolderSearch size={14} />}
+                <span>{syncing ? 'Scanning Drive Metadata...' : 'Sync Drive Textbooks'}</span>
+              </button>
+              <button
+                type="button"
+                className="admin-btn admin-btn-secondary"
+                onClick={() => setShowLogs((v) => !v)}
+              >
+                {showLogs ? 'Hide Sync Logs' : `Sync Logs (${overview?.recentLogs?.length ?? 0})`}
+              </button>
+            </>
+          ) : (
+            <>
+              <button type="button" className="admin-btn admin-btn-primary" onClick={onConnectGoogleDrive}>
+                <Cloud size={14} />{' '}
+                {overview?.driveStatus?.connectionState === 'TOKEN_EXPIRED' ||
+                overview?.driveStatus?.connectionState === 'REAUTHORIZATION_REQUIRED' ||
+                overview?.driveStatus?.connectionState === 'REFRESH_FAILED'
+                  ? 'Reauthorize Google Drive'
+                  : 'Connect Google Drive'}
+              </button>
+              <button
+                type="button"
+                className="admin-btn admin-btn-secondary"
+                disabled={loading}
+                onClick={() => void loadData()}
+              >
+                <RefreshCw size={14} className={loading ? 'spinning' : ''} /> Check Connection
+              </button>
+            </>
           )}
-          <button
-            type="button"
-            className="admin-btn admin-btn-primary"
-            disabled={syncing || !overview?.driveStatus?.connected}
-            onClick={() => void handleSyncDrive()}
-          >
-            {syncing ? <Loader2 size={14} className="spinning" /> : <FolderSearch size={14} />}
-            <span>{syncing ? 'Scanning Drive Metadata...' : 'Sync Drive Textbooks'}</span>
-          </button>
-          <button
-            type="button"
-            className="admin-btn admin-btn-secondary"
-            onClick={() => setShowLogs((v) => !v)}
-          >
-            {showLogs ? 'Hide Sync Logs' : `Sync Logs (${overview?.recentLogs?.length ?? 0})`}
-          </button>
         </div>
       </div>
 
@@ -434,27 +591,32 @@ export const GoogleDriveTextbooksTab: React.FC<Props> = ({ token, onConnectGoogl
         </div>
       )}
 
-      {/* 6 KPI Cards */}
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: '0.75rem' }}>
-        {[
-          { label: 'Drive PDFs Discovered', val: overview?.totalDiscovered ?? 0, color: '#38bdf8' },
-          { label: 'Synchronized Books', val: overview?.totalSynchronized ?? 0, color: '#c084fc' },
-          { label: 'Pending Review', val: overview?.pendingReview ?? 0, color: '#fbbf24' },
-          { label: 'Published Textbooks', val: overview?.publishedTextbooks ?? 0, color: '#34d399' },
-          { label: 'Failed Sync', val: overview?.failedSync ?? 0, color: '#f87171' },
-          { label: 'Unavailable Drive Files', val: overview?.unavailableDriveFiles ?? 0, color: '#fb923c' },
-        ].map((k) => (
-          <div
-            key={k.label}
-            className="glass"
-            style={{ padding: '0.85rem 1rem', borderRadius: '12px', border: '1px solid rgba(255,255,255,0.09)' }}
-          >
-            <div style={{ fontSize: '0.73rem', color: '#94a3b8' }}>{k.label}</div>
-            <div style={{ fontSize: '1.35rem', fontWeight: 800, color: k.color, marginTop: '0.15rem' }}>
-              {k.val}
-            </div>
+      {isDriveVerified && (
+      <>
+      {/* Strictly Separated Statistics: Live Google Drive vs PostgreSQL Workflow (only visible after verified connection) */}
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: '0.9rem' }}>
+        <div className="glass" style={{ padding: '0.9rem 1rem', borderRadius: '12px', border: '1px solid rgba(56,189,248,0.22)' }}>
+          <div style={{ fontSize: '0.74rem', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.04em', color: '#7dd3fc', marginBottom: '0.65rem' }}>
+            Live Google Drive Statistics • {overview?.connectedAccountEmail || overview?.driveStatus?.email || 'Connected'}
           </div>
-        ))}
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(120px, 1fr))', gap: '0.65rem' }}>
+            {[
+              { label: 'Live Drive PDF Count', val: overview?.verifiedCounts?.actualDrivePdfCount ?? overview?.liveDrivePdfCount ?? 0, color: '#38bdf8' },
+              { label: 'Drive Storage Size', val: overview?.liveDriveStorageBytes != null ? formatBytes(overview.liveDriveStorageBytes) : '—', color: '#38bdf8' },
+              { label: 'Pending Review', val: overview?.verifiedCounts?.pendingReviewCount ?? overview?.pendingReview ?? 0, color: '#fbbf24' },
+              { label: 'Published Textbooks', val: overview?.verifiedCounts?.publishedCount ?? overview?.publishedTextbooks ?? 0, color: '#34d399' },
+              { label: 'Duplicate Files', val: overview?.verifiedCounts?.duplicateFilesCount ?? overview?.duplicateFilesCount ?? 0, color: '#f472b6' },
+              { label: 'Unavailable Files', val: overview?.verifiedCounts?.missingDriveFilesCount ?? overview?.unavailableDriveFiles ?? 0, color: '#fb923c' },
+              { label: 'Invalid PDFs', val: overview?.verifiedCounts?.invalidPdfCount ?? overview?.invalidPdfCount ?? 0, color: '#f87171' },
+              { label: 'Standards Covered', val: overview?.verifiedCounts?.standardsCoveredCount ?? overview?.standardsCoveredCount ?? 0, color: '#a78bfa' },
+            ].map((k) => (
+              <div key={k.label}>
+                <div style={{ fontSize: '0.7rem', color: '#94a3b8' }}>{k.label}</div>
+                <div style={{ fontSize: '1.15rem', fontWeight: 800, color: k.color }}>{k.val}</div>
+              </div>
+            ))}
+          </div>
+        </div>
       </div>
 
       {/* Sync Logs Drawer */}
@@ -701,15 +863,41 @@ export const GoogleDriveTextbooksTab: React.FC<Props> = ({ token, onConnectGoogl
                     </td>
                     <td className="drive-col-actions">
                       <div className="drive-row-actions">
-                        <a
-                          href={getAuthenticatedApiUrl(`/api/textbooks/library/${b.id}/preview`)}
-                          target="_blank"
-                          rel="noopener noreferrer"
+                        <button
+                          type="button"
                           className="drive-act-btn drive-act-btn--view"
                           title="View PDF from Google Drive"
+                          onClick={() =>
+                            setViewerMaterial({
+                              id: b.id,
+                              fileName: b.fileName || b.bookName,
+                              subject: b.subject,
+                              standard: b.standard,
+                              term: b.standard >= 11 ? b.volume || undefined : b.term || undefined,
+                              medium: b.medium,
+                              fileSize: b.fileSize,
+                              viewUrl: `/api/textbooks/library/${b.id}/preview`,
+                              downloadUrl: `/api/textbooks/library/${b.id}/download`,
+                            })
+                          }
                         >
                           <Eye size={13} /> View
-                        </a>
+                        </button>
+                        <button
+                          type="button"
+                          className="drive-act-btn drive-act-btn--edit"
+                          title="Download PDF"
+                          onClick={() =>
+                            void downloadVerifiedPdf(
+                              `/api/textbooks/library/${b.id}/download`,
+                              b.fileName || `${b.bookName}.pdf`
+                            ).catch((e: any) =>
+                              setBanner({ type: 'error', text: e?.message || 'PDF download failed.' })
+                            )
+                          }
+                        >
+                          <FolderSearch size={13} /> Download
+                        </button>
                         <button
                           type="button"
                           className="drive-act-btn drive-act-btn--edit"
@@ -762,6 +950,8 @@ export const GoogleDriveTextbooksTab: React.FC<Props> = ({ token, onConnectGoogl
           </table>
         )}
       </div>
+      </>
+      )}
 
       {/* Edit Metadata Modal */}
       {editingBook && (
@@ -878,6 +1068,11 @@ export const GoogleDriveTextbooksTab: React.FC<Props> = ({ token, onConnectGoogl
           </form>
         </div>
       )}
+      <GoogleDrivePdfViewer
+        isOpen={Boolean(viewerMaterial)}
+        onClose={() => setViewerMaterial(null)}
+        material={viewerMaterial}
+      />
     </div>
   )
 }

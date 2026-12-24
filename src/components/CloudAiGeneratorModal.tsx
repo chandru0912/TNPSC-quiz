@@ -52,14 +52,20 @@ export const CloudAiGeneratorModal: React.FC<CloudAiGeneratorModalProps> = ({
   const [aiMode, setAiMode] = useState<CloudAiMode>(initialMode)
 
   // API Key & Provider Configuration
-  const [selectedProvider, setSelectedProvider] = useState<'claude' | 'gemini'>('claude')
+  const [selectedProvider, setSelectedProvider] = useState<'claude' | 'gemini' | 'ollama' | 'nemotron'>('claude')
   const [claudeConfigured, setClaudeConfigured] = useState<boolean>(false)
   const [geminiConfigured, setGeminiConfigured] = useState<boolean>(false)
+  const [ollamaConfigured, setOllamaConfigured] = useState<boolean>(false)
+  const [nemotronConfigured, setNemotronConfigured] = useState<boolean>(false)
   const [claudeConnected, setClaudeConnected] = useState<boolean>(false)
   const [geminiConnected, setGeminiConnected] = useState<boolean>(false)
+  const [ollamaConnected, setOllamaConnected] = useState<boolean>(false)
+  const [nemotronConnected, setNemotronConnected] = useState<boolean>(false)
   const [geminiStatusType, setGeminiStatusType] = useState<string>('READY')
   const [claudeModel, setClaudeModel] = useState<string>('claude-3-5-sonnet-20241022')
   const [geminiModel, setGeminiModel] = useState<string>('gemini-1.5-flash')
+  const [ollamaModel, setOllamaModel] = useState<string>('qwen3:8b')
+  const [nemotronModel, setNemotronModel] = useState<string>('nvidia/nemotron-3-ultra-550b-a55b')
 
   // Shared 5-Dropdown Syllabus Cascade Selector
   const aiSyllabusCascade = useSyllabusCascade({
@@ -192,6 +198,8 @@ export const CloudAiGeneratorModal: React.FC<CloudAiGeneratorModalProps> = ({
         if (Array.isArray(statuses) && statuses.length > 0) {
           const claudeInfo = statuses.find((s: any) => s.provider === 'claude')
           const geminiInfo = statuses.find((s: any) => s.provider === 'gemini')
+          const ollamaInfo = statuses.find((s: any) => s.provider === 'ollama')
+          const nemotronInfo = statuses.find((s: any) => s.provider === 'nemotron')
           if (claudeInfo) {
             setClaudeConfigured(Boolean(claudeInfo.configured))
             setClaudeConnected(Boolean(claudeInfo.connected))
@@ -203,8 +211,24 @@ export const CloudAiGeneratorModal: React.FC<CloudAiGeneratorModalProps> = ({
             setGeminiStatusType(geminiInfo.status || (geminiInfo.configured ? 'READY' : 'OFFLINE'))
             if (geminiInfo.model) setGeminiModel(geminiInfo.model)
           }
+          if (ollamaInfo) {
+            setOllamaConfigured(Boolean(ollamaInfo.configured))
+            setOllamaConnected(Boolean(ollamaInfo.connected))
+            if (ollamaInfo.model) setOllamaModel(ollamaInfo.model)
+          }
+          if (nemotronInfo) {
+            setNemotronConfigured(Boolean(nemotronInfo.configured))
+            setNemotronConnected(Boolean(nemotronInfo.connected))
+            if (nemotronInfo.model) setNemotronModel(nemotronInfo.model)
+          }
           const active = statuses.find((s: any) => s.isActive) || statuses.find((s: any) => s.provider === data?.activeProvider)
-          if (active && (active.provider === 'gemini' || active.provider === 'claude')) {
+          if (
+            active &&
+            (active.provider === 'gemini' ||
+              active.provider === 'claude' ||
+              active.provider === 'ollama' ||
+              active.provider === 'nemotron')
+          ) {
             setSelectedProvider(active.provider)
           }
         }
@@ -501,7 +525,17 @@ export const CloudAiGeneratorModal: React.FC<CloudAiGeneratorModalProps> = ({
     setNotesPreview(null)
     setFullNotesPreview(null)
     setAiNotice(null)
-    setNotesProgressStep(`Connecting to ${selectedProvider === 'claude' ? 'Claude AI' : 'Gemini AI'} & Reading Textbook...`)
+    setNotesProgressStep(
+      `Connecting to ${
+        selectedProvider === 'claude'
+          ? 'Claude AI'
+          : selectedProvider === 'ollama'
+          ? 'Ollama Local AI'
+          : selectedProvider === 'nemotron'
+          ? 'NVIDIA Nemotron 3 Ultra'
+          : 'Gemini AI'
+      } & Reading Textbook...`
+    )
     setNotesProgressPct(15)
 
     try {
@@ -793,6 +827,42 @@ export const CloudAiGeneratorModal: React.FC<CloudAiGeneratorModalProps> = ({
                     >
                       🔵 Google Gemini AI
                     </button>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedProvider('nemotron')}
+                      disabled={isNotesGenerating}
+                      style={{
+                        padding: '0.25rem 0.65rem',
+                        borderRadius: '6px',
+                        border: 'none',
+                        fontSize: '0.76rem',
+                        fontWeight: 700,
+                        cursor: isNotesGenerating ? 'not-allowed' : 'pointer',
+                        background: selectedProvider === 'nemotron' ? 'rgba(132, 204, 22, 0.28)' : 'transparent',
+                        color: selectedProvider === 'nemotron' ? '#bef264' : '#94a3b8',
+                      }}
+                    >
+                      🟢 NVIDIA Nemotron 3 Ultra
+                    </button>
+                    {typeof window !== 'undefined' && ['localhost', '127.0.0.1'].includes(window.location.hostname) && (
+                      <button
+                        type="button"
+                        onClick={() => setSelectedProvider('ollama')}
+                        disabled={isNotesGenerating}
+                        style={{
+                          padding: '0.25rem 0.65rem',
+                          borderRadius: '6px',
+                          border: 'none',
+                          fontSize: '0.76rem',
+                          fontWeight: 700,
+                          cursor: isNotesGenerating ? 'not-allowed' : 'pointer',
+                          background: selectedProvider === 'ollama' ? 'rgba(16, 185, 129, 0.3)' : 'transparent',
+                          color: selectedProvider === 'ollama' ? '#6ee7b7' : '#94a3b8',
+                        }}
+                      >
+                        🟢 Ollama Local AI
+                      </button>
+                    )}
                   </div>
                 </div>
 
@@ -811,6 +881,40 @@ export const CloudAiGeneratorModal: React.FC<CloudAiGeneratorModalProps> = ({
                     <span className="ai-api-status-badge ai-status-fallback">
                       <AlertTriangle size={12} />
                       Claude API Not Configured
+                    </span>
+                  )
+                ) : selectedProvider === 'nemotron' ? (
+                  nemotronConnected ? (
+                    <span className="ai-api-status-badge ai-status-connected" style={{ background: 'rgba(132, 204, 22, 0.16)', color: '#bef264', border: '1px solid rgba(132, 204, 22, 0.4)' }}>
+                      <Check size={12} />
+                      Nemotron Connected ({nemotronModel})
+                    </span>
+                  ) : nemotronConfigured ? (
+                    <span className="ai-api-status-badge ai-status-connected" style={{ background: 'rgba(132, 204, 22, 0.14)', color: '#a3e635', border: '1px solid rgba(132, 204, 22, 0.35)' }}>
+                      <Check size={12} />
+                      NVIDIA Nemotron Ready ({nemotronModel})
+                    </span>
+                  ) : (
+                    <span className="ai-api-status-badge ai-status-fallback">
+                      <AlertTriangle size={12} />
+                      NVIDIA API Key Not Configured
+                    </span>
+                  )
+                ) : selectedProvider === 'ollama' ? (
+                  ollamaConnected ? (
+                    <span className="ai-api-status-badge ai-status-connected" style={{ background: 'rgba(16, 185, 129, 0.15)', color: '#34d399', border: '1px solid rgba(16, 185, 129, 0.35)' }}>
+                      <Check size={12} />
+                      Ollama Connected ({ollamaModel})
+                    </span>
+                  ) : ollamaConfigured ? (
+                    <span className="ai-api-status-badge ai-status-connected" style={{ background: 'rgba(16, 185, 129, 0.15)', color: '#6ee7b7', border: '1px solid rgba(16, 185, 129, 0.35)' }}>
+                      <Check size={12} />
+                      Ollama Localhost Ready ({ollamaModel})
+                    </span>
+                  ) : (
+                    <span className="ai-api-status-badge ai-status-fallback">
+                      <AlertTriangle size={12} />
+                      Ollama Offline (127.0.0.1:11434)
                     </span>
                   )
                 ) : (

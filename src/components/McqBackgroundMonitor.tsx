@@ -6,7 +6,7 @@ export type McqJobStatus = 'QUEUED' | 'PROCESSING' | 'RETRYING' | 'COMPLETED' | 
 export interface McqGenerationJob {
   job_id: string
   admin_id: string
-  provider: 'claude' | 'gemini' | 'openai'
+  provider: 'claude' | 'gemini' | 'openai' | 'ollama' | 'nemotron'
   model: string
   group_id: string
   subject_id: string

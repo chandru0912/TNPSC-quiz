@@ -141,6 +141,10 @@ export class CloudContentOrchestrator {
         ? 'claude'
         : req.provider === 'openai'
         ? 'openai'
+        : req.provider === 'ollama'
+        ? 'ollama'
+        : req.provider === 'nemotron'
+        ? 'nemotron'
         : activeDefault.provider;
 
     const providerStatus = await AIProviderConfigService.getProviderStatus(targetProviderName);
@@ -152,6 +156,10 @@ export class CloudContentOrchestrator {
           ? 'GEMINI_API_KEY'
           : targetProviderName === 'openai'
           ? 'OPENAI_API_KEY'
+          : targetProviderName === 'ollama'
+          ? 'OLLAMA_BASE_URL (localhost only)'
+          : targetProviderName === 'nemotron'
+          ? 'NVIDIA_API_KEY'
           : 'ANTHROPIC_API_KEY';
       throw new Error(
         `${providerStatus.name} is not configured. Set ${keyName} in backend environment or Admin Panel.`
@@ -465,7 +473,7 @@ export class CloudContentOrchestrator {
                 normalized_question_hash, concept_fingerprint, duplicate_check_status, generation_batch_id,
                 quality_score, quality_breakdown, question_type, model_id, validation_status
               ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, 'staging', $17, 'study_materials', $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34::jsonb, $35, $36, $37)
-              ON CONFLICT (lesson_title, question_text) DO NOTHING`,
+              ON CONFLICT (lesson_title, question_text) WHERE COALESCE(source_type, '') <> 'bulk_unit_json' DO NOTHING`,
               [
                 q.category,
                 req.category,
@@ -483,7 +491,20 @@ export class CloudContentOrchestrator {
                 JSON.stringify(q.options),
                 q.correctAnswer,
                 q.explanation,
-                mcqSelection ? sourceRef : (textbookDetails.name || `${targetProviderName === 'gemini' ? 'Gemini AI' : 'Claude AI'} generation`),
+                mcqSelection
+                  ? sourceRef
+                  : textbookDetails.name ||
+                    `${
+                      targetProviderName === 'gemini'
+                        ? 'Gemini AI'
+                        : targetProviderName === 'nemotron'
+                        ? 'NVIDIA Nemotron 3 Ultra'
+                        : targetProviderName === 'ollama'
+                        ? 'Ollama Local AI'
+                        : targetProviderName === 'openai'
+                        ? 'OpenAI'
+                        : 'Claude AI'
+                    } generation`,
                 q.language || 'tamil',
                 q.optionA || q.options[0] || '',
                 q.optionB || q.options[1] || '',

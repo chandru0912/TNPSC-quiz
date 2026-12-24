@@ -8,6 +8,7 @@ import { initSpatialTilt } from './utils/spatialTilt'
 import StudentDashboardLayout from './layouts/StudentDashboardLayout'
 import StudentPreviewBanner from './components/StudentPreviewBanner'
 import { StudentAuthProvider } from './context/StudentAuthContext'
+import { StudyMaterialsLanguageProvider } from './context/StudyMaterialsLanguageContext'
 import { StudyMaterialsLanguageShell } from './components/study/StudyMaterialsLanguageShell'
 import { CookieConsentProvider } from './context/CookieConsentContext'
 import { ErrorBoundary } from './components/ErrorBoundary'
@@ -337,8 +338,10 @@ function App() {
       <Router>
         <CookieConsentProvider>
           <StudentAuthProvider>
-            <ScrollToTop />
-            <AppShell />
+            <StudyMaterialsLanguageProvider>
+              <ScrollToTop />
+              <AppShell />
+            </StudyMaterialsLanguageProvider>
           </StudentAuthProvider>
         </CookieConsentProvider>
       </Router>

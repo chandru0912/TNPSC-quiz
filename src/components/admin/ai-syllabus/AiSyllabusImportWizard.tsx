@@ -1,10 +1,11 @@
 import React, { useState, useEffect } from 'react';
-import { X, Sparkles, CheckCircle2, RotateCcw } from 'lucide-react';
+import { X, Sparkles, CheckCircle2, RotateCcw, ShieldCheck } from 'lucide-react';
 import type { WizardStage, CanonicalUnitDraft, GeneratedNotesDraft, GeneratedMCQDraft } from './types';
 import { PhaseASetup } from './PhaseASetup';
 import { PhaseBAlignment } from './PhaseBAlignment';
 import { PhaseCContent } from './PhaseCContent';
 import { PhaseDPublish } from './PhaseDPublish';
+import { TamilValidationPanel } from './TamilValidationPanel';
 import './AiSyllabusWizard.css';
 
 interface AiSyllabusImportWizardProps {
@@ -182,6 +183,17 @@ export const AiSyllabusImportWizard: React.FC<AiSyllabusImportWizardProps> = ({
             <span>4</span>
             <span>Review & Publish (12)</span>
           </div>
+
+          <div className="asw-stepper-divider" />
+
+          <div
+            className={`asw-step-pill ${stage === 'tamil_validation' ? 'active' : ''}`}
+            onClick={() => setStage('tamil_validation')}
+            style={{ borderColor: stage === 'tamil_validation' ? 'rgba(168, 85, 247, 0.55)' : undefined }}
+          >
+            <ShieldCheck size={14} style={{ color: '#c084fc' }} />
+            <span>Tamil Validation</span>
+          </div>
         </div>
 
         {/* Modal Body: Active Phase */}
@@ -235,6 +247,7 @@ export const AiSyllabusImportWizard: React.FC<AiSyllabusImportWizardProps> = ({
             <PhaseDPublish
               examId={examId}
               units={units}
+              setUnits={setUnits}
               notesMap={notesMap}
               mcqsMap={mcqsMap}
               onPublished={() => {
@@ -242,6 +255,14 @@ export const AiSyllabusImportWizard: React.FC<AiSyllabusImportWizardProps> = ({
                 onPublished();
               }}
               onBack={() => setStage('content')}
+            />
+          )}
+
+          {stage === 'tamil_validation' && (
+            <TamilValidationPanel
+              examId={examId}
+              draftUnits={units}
+              onDatabaseUpdated={onPublished}
             />
           )}
         </div>

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   Search,
   RefreshCw,
@@ -13,6 +13,9 @@ import {
   RotateCcw,
   ShieldCheck,
   Clock,
+  SlidersHorizontal,
+  FileText,
+  Square,
 } from 'lucide-react';
 import { apiFetch, parseApiResponse } from '../../utils/api';
 
@@ -20,9 +23,21 @@ interface CandidateMatch {
   textbookId: number;
   bookName: string;
   lessonTitle: string;
+  matchedPages?: number[];
   similarityScore: number;
   strategy: string;
   reason: string;
+}
+
+interface TextbookOption {
+  id: number;
+  standard: number;
+  subject: string;
+  medium: string;
+  term: string | null;
+  volume: string | null;
+  book_name: string;
+  content_rows: number;
 }
 
 interface LessonMappingItem {
@@ -51,6 +66,7 @@ interface LessonMappingItem {
   candidate_matches: CandidateMatch[];
   mapping_status: string;
   verification_status: string;
+  failure_reason?: string | null;
   review_notes: string | null;
   reviewed_by: string | null;
   updated_at: string;
@@ -64,8 +80,35 @@ interface MappingStatistics {
   pendingMappings: number;
   failedMappings: number;
   manuallyVerified: number;
+  autoVerified?: number;
   aiSuggested: number;
+  unmappedLessons?: number;
+  brokenReferences?: number;
   byGroup: Record<string, { total: number; mapped: number; pending: number; failed: number }>;
+}
+
+interface ExtractionProgressState {
+  totalActivePdfs: number;
+  extractedPdfs: number;
+  pendingPdfs: number;
+  blockingPendingPdfs: number;
+  failedPdfs: number;
+  totalExtractedPages: number;
+  activeJob: {
+    jobId: string;
+    status: string;
+    totalItems: number;
+    processedItems: number;
+    succeededItems: number;
+    failedItems: number;
+    summary?: {
+      currentBookName?: string;
+      pagesProcessed?: number;
+      mappingsCompleted?: number;
+      mappingsNeedsReview?: number;
+      remainingPdfs?: number;
+    };
+  } | null;
 }
 
 interface LessonMappingManagementProps {
@@ -98,6 +141,16 @@ const STATUSES = [
   { value: 'NEEDS_MANUAL_REVIEW', label: 'Needs Manual Review' },
   { value: 'FAILED', label: 'Failed' },
 ];
+const VERIFICATION_STATUSES = [
+  { value: 'all', label: 'All Verifications' },
+  { value: 'MANUALLY_VERIFIED', label: 'Manually Verified' },
+  { value: 'VERIFIED', label: 'Auto Verified' },
+  { value: 'AI_SUGGESTED', label: 'AI-Suggested' },
+  { value: 'PENDING_REVIEW', label: 'Pending Review' },
+  { value: 'REJECTED', label: 'Rejected' },
+  { value: 'FAILED', label: 'Failed' },
+];
+const PAGE_SIZE = 50;
 
 export const LessonMappingManagement: React.FC<LessonMappingManagementProps> = ({ token }) => {
   const [items, setItems] = useState<LessonMappingItem[]>([]);
@@ -115,7 +168,19 @@ export const LessonMappingManagement: React.FC<LessonMappingManagementProps> = (
   const [term, setTerm] = useState('all');
   const [unit, setUnit] = useState('');
   const [status, setStatus] = useState('all');
+  const [verificationStatus, setVerificationStatus] = useState('all');
   const [search, setSearch] = useState('');
+  const [offset, setOffset] = useState(0);
+
+  // Manual review / override editor modal state
+  const [editingItem, setEditingItem] = useState<LessonMappingItem | null>(null);
+  const [availableTextbooks, setAvailableTextbooks] = useState<TextbookOption[]>([]);
+  const [overrideTextbookId, setOverrideTextbookId] = useState<string>('');
+  const [overridePageStart, setOverridePageStart] = useState<string>('');
+  const [overridePageEnd, setOverridePageEnd] = useState<string>('');
+  const [overrideNotes, setOverrideNotes] = useState<string>('');
+  const [extractionProgress, setExtractionProgress] = useState<ExtractionProgressState | null>(null);
+  const stopExtractionRef = useRef(false);
 
   const fetchMappings = useCallback(async () => {
     setLoading(true);
@@ -128,12 +193,19 @@ export const LessonMappingManagement: React.FC<LessonMappingManagementProps> = (
       if (term !== 'all') qs.set('term', term);
       if (unit.trim()) qs.set('unit', unit.trim());
       if (status !== 'all') qs.set('status', status);
+      if (verificationStatus !== 'all') qs.set('verificationStatus', verificationStatus);
       if (search.trim()) qs.set('search', search.trim());
-      qs.set('limit', '100');
+      qs.set('limit', String(PAGE_SIZE));
+      qs.set('offset', String(offset));
 
-      const res = await apiFetch(`/api/admin/lesson-mappings?${qs.toString()}`, {
-        headers: { Authorization: `Bearer ${token}` },
-      });
+      const [res, progRes] = await Promise.all([
+        apiFetch(`/api/admin/lesson-mappings?${qs.toString()}`, {
+          headers: { Authorization: `Bearer ${token}` },
+        }),
+        apiFetch('/api/admin/lesson-mappings/extraction-progress', {
+          headers: { Authorization: `Bearer ${token}` },
+        }),
+      ]);
       const parsed = await parseApiResponse(res);
       if (!res.ok) {
         throw new Error(parsed.data?.message || 'Failed to load lesson mappings.');
@@ -141,12 +213,25 @@ export const LessonMappingManagement: React.FC<LessonMappingManagementProps> = (
       setItems(Array.isArray(parsed.data?.items) ? parsed.data.items : []);
       setTotal(Number(parsed.data?.total || 0));
       setStats(parsed.data?.statistics || null);
+
+      const progParsed = await parseApiResponse(progRes);
+      if (progRes.ok && progParsed.data) {
+        setExtractionProgress({
+          totalActivePdfs: Number(progParsed.data.totalActivePdfs || 0),
+          extractedPdfs: Number(progParsed.data.extractedPdfs || 0),
+          pendingPdfs: Number(progParsed.data.pendingPdfs || 0),
+          blockingPendingPdfs: Number(progParsed.data.blockingPendingPdfs || 0),
+          failedPdfs: Number(progParsed.data.failedPdfs || 0),
+          totalExtractedPages: Number(progParsed.data.totalExtractedPages || 0),
+          activeJob: progParsed.data.activeJob || null,
+        });
+      }
     } catch (err: any) {
       setBanner({ type: 'error', text: err?.message || 'Failed to load lesson mappings.' });
     } finally {
       setLoading(false);
     }
-  }, [token, group, subject, standard, medium, term, unit, status, search]);
+  }, [token, group, subject, standard, medium, term, unit, status, verificationStatus, search, offset]);
 
   useEffect(() => {
     void fetchMappings();
@@ -163,8 +248,8 @@ export const LessonMappingManagement: React.FC<LessonMappingManagementProps> = (
           group: group !== 'all' ? group : undefined,
           subject: subject !== 'all' ? subject : undefined,
           standard: standard !== 'all' ? Number(standard) : undefined,
-          medium: medium !== 'all' ? medium : 'English',
-          limit: 50,
+          medium: medium !== 'all' ? medium : 'all',
+          limit: 150,
         }),
       });
       const parsed = await parseApiResponse(res);
@@ -182,6 +267,89 @@ export const LessonMappingManagement: React.FC<LessonMappingManagementProps> = (
     }
   };
 
+  const handleExtractPendingPdfs = async () => {
+    stopExtractionRef.current = false;
+    setActionLoading('extract');
+    setBanner(null);
+    let currentJobId: string | undefined =
+      extractionProgress?.activeJob?.status === 'PROCESSING'
+        ? extractionProgress.activeJob.jobId
+        : undefined;
+    let totalExtracted = 0;
+    let totalPages = 0;
+    let totalMapped = 0;
+
+    try {
+      while (!stopExtractionRef.current) {
+        const res = await apiFetch('/api/admin/lesson-mappings/extract-batch', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+          body: JSON.stringify({
+            mode: 'blocking_first',
+            batchSize: 2,
+            concurrency: 2,
+            jobId: currentJobId,
+            processAllPages: true,
+          }),
+        });
+        const parsed = await parseApiResponse(res);
+        if (!res.ok) throw new Error(parsed.data?.message || 'PDF extraction batch failed.');
+        const r = parsed.data?.result || {};
+        currentJobId = r.jobId || currentJobId;
+        totalExtracted += Number(r.succeededPdfs || 0);
+        totalPages += Number(r.pagesProcessed || 0);
+        totalMapped += Number(r.mappingsCompleted || 0);
+
+        setBanner({
+          type: 'success',
+          text: r.hasMore
+            ? `Extracted ${totalExtracted} PDF(s) (${totalPages} pages, ${totalMapped} newly mapped). ${r.remainingPdfs ?? 0} unextracted PDF(s) remaining...`
+            : `PDF extraction & re-mapping complete: ${totalExtracted} PDF(s), ${totalPages} pages processed, ${totalMapped} mappings completed.`,
+        });
+        await fetchMappings();
+        if (!r.hasMore || Number(r.processedPdfs || 0) === 0) break;
+      }
+      if (stopExtractionRef.current) {
+        setBanner({
+          type: 'success',
+          text: `Paused cleanly after extracting ${totalExtracted} PDF(s) (${totalPages} pages). Resume anytime with saved checkpoint.`,
+        });
+      }
+    } catch (err: any) {
+      setBanner({ type: 'error', text: err?.message || 'PDF extraction failed.' });
+    } finally {
+      setActionLoading(null);
+    }
+  };
+
+  const handleReEvaluatePending = async () => {
+    setActionLoading('reeval');
+    setBanner(null);
+    try {
+      const res = await apiFetch('/api/admin/lesson-mappings/re-evaluate-pending', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({
+          group: group !== 'all' ? group : undefined,
+          includeRetryableFailed: true,
+          limit: 1500,
+        }),
+      });
+      const parsed = await parseApiResponse(res);
+      if (!res.ok) throw new Error(parsed.data?.message || 'Re-evaluation failed.');
+      const s = parsed.data?.summary || {};
+      setBanner({
+        type: 'success',
+        text: `Re-evaluated ${s.evaluated ?? 0} mapping(s): ${s.mapped ?? 0} fully mapped, ${s.needsReview ?? 0} moved to manual review, ${s.stillPending ?? 0} awaiting extraction.`,
+      });
+      await fetchMappings();
+    } catch (err: any) {
+      setBanner({ type: 'error', text: err?.message || 'Re-evaluation failed.' });
+    } finally {
+      setActionLoading(null);
+    }
+  };
+
   const handleRerunFailed = async () => {
     setActionLoading('rerun');
     setBanner(null);
@@ -192,7 +360,7 @@ export const LessonMappingManagement: React.FC<LessonMappingManagementProps> = (
         body: JSON.stringify({
           group: group !== 'all' ? group : undefined,
           standard: standard !== 'all' ? Number(standard) : undefined,
-          limit: 50,
+          limit: 150,
         }),
       });
       const parsed = await parseApiResponse(res);
@@ -200,11 +368,64 @@ export const LessonMappingManagement: React.FC<LessonMappingManagementProps> = (
       const s = parsed.data?.summary || {};
       setBanner({
         type: 'success',
-        text: `Re-ran ${s.rerun ?? 0} mappings: ${s.resolved ?? 0} resolved, ${s.stillFailed ?? 0} still pending/failed.`,
+        text: `Re-ran ${s.rerun ?? 0} mappings: ${s.resolved ?? 0} mapped, ${s.pending ?? 0} pending extraction/review, ${s.stillFailed ?? 0} still failed.`,
       });
       await fetchMappings();
     } catch (err: any) {
       setBanner({ type: 'error', text: err?.message || 'Failed to re-run mappings.' });
+    } finally {
+      setActionLoading(null);
+    }
+  };
+
+  const openManualReview = async (item: LessonMappingItem) => {
+    setEditingItem(item);
+    setOverrideTextbookId(item.textbook_id ? String(item.textbook_id) : '');
+    setOverridePageStart(item.source_page_start ? String(item.source_page_start) : '');
+    setOverridePageEnd(item.source_page_end ? String(item.source_page_end) : '');
+    setOverrideNotes(item.review_notes || '');
+    try {
+      const qs = new URLSearchParams({ standard: String(item.standard) });
+      const res = await apiFetch(`/api/admin/lesson-mappings/textbooks?${qs.toString()}`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const parsed = await parseApiResponse(res);
+      if (res.ok && Array.isArray(parsed.data?.textbooks)) {
+        setAvailableTextbooks(parsed.data.textbooks);
+      } else {
+        setAvailableTextbooks([]);
+      }
+    } catch {
+      setAvailableTextbooks([]);
+    }
+  };
+
+  const handleSaveManualOverride = async () => {
+    if (!editingItem) return;
+    if (!overrideTextbookId) {
+      setBanner({ type: 'error', text: 'Select a valid Textbook from Textbook Management before saving.' });
+      return;
+    }
+    setActionLoading(`approve-${editingItem.id}`);
+    setBanner(null);
+    try {
+      const res = await apiFetch(`/api/admin/lesson-mappings/${editingItem.id}/approve`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({
+          textbookId: Number(overrideTextbookId),
+          sourcePageStart: overridePageStart ? Number(overridePageStart) : undefined,
+          sourcePageEnd: overridePageEnd ? Number(overridePageEnd) : undefined,
+          reviewNotes: overrideNotes.trim() || undefined,
+        }),
+      });
+      const parsed = await parseApiResponse(res);
+      if (!res.ok) throw new Error(parsed.data?.message || 'Manual verification failed.');
+      setBanner({ type: 'success', text: `Mapping #${editingItem.id} updated and marked MANUALLY_VERIFIED.` });
+      setEditingItem(null);
+      await fetchMappings();
+    } catch (err: any) {
+      setBanner({ type: 'error', text: err?.message || 'Manual verification failed.' });
     } finally {
       setActionLoading(null);
     }
@@ -291,6 +512,73 @@ export const LessonMappingManagement: React.FC<LessonMappingManagementProps> = (
           </p>
         </div>
         <div style={{ display: 'flex', gap: '0.6rem', flexWrap: 'wrap' }}>
+          {actionLoading === 'extract' ? (
+            <button
+              type="button"
+              onClick={() => {
+                stopExtractionRef.current = true;
+              }}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '0.45rem',
+                padding: '0.55rem 0.95rem',
+                borderRadius: '9px',
+                border: '1px solid rgba(239,68,68,0.45)',
+                background: 'rgba(239,68,68,0.2)',
+                color: '#fca5a5',
+                cursor: 'pointer',
+                fontWeight: 600,
+                fontSize: '0.84rem',
+              }}
+            >
+              <Square size={15} />
+              Pause PDF Extraction
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={handleExtractPendingPdfs}
+              disabled={actionLoading !== null}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '0.45rem',
+                padding: '0.55rem 0.95rem',
+                borderRadius: '9px',
+                border: '1px solid rgba(16,185,129,0.45)',
+                background: 'rgba(16,185,129,0.18)',
+                color: '#6ee7b7',
+                cursor: 'pointer',
+                fontWeight: 600,
+                fontSize: '0.84rem',
+              }}
+            >
+              <FileText size={16} />
+              Extract Pending PDFs &amp; Re-Map
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={handleReEvaluatePending}
+            disabled={actionLoading !== null}
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: '0.45rem',
+              padding: '0.55rem 0.95rem',
+              borderRadius: '9px',
+              border: '1px solid rgba(168,85,247,0.45)',
+              background: 'rgba(168,85,247,0.16)',
+              color: '#d8b4fe',
+              cursor: 'pointer',
+              fontWeight: 600,
+              fontSize: '0.84rem',
+            }}
+          >
+            <Sparkles size={16} />
+            {actionLoading === 'reeval' ? 'Re-evaluating...' : 'Re-evaluate Pending'}
+          </button>
           <button
             type="button"
             onClick={handleBulkValidate}
@@ -377,12 +665,42 @@ export const LessonMappingManagement: React.FC<LessonMappingManagementProps> = (
       {stats && (
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(165px, 1fr))', gap: '0.85rem' }}>
           {[
-            { label: 'Total Syllabus Topics', value: stats.totalSyllabusTopics, icon: <BookOpen size={16} color="#38bdf8" /> },
-            { label: 'Successfully Mapped', value: stats.successfullyMapped, icon: <CheckCircle2 size={16} color="#34d399" /> },
-            { label: 'Pending Mappings', value: stats.pendingMappings, icon: <Clock size={16} color="#fbbf24" /> },
-            { label: 'Failed Mappings', value: stats.failedMappings, icon: <AlertTriangle size={16} color="#f87171" /> },
-            { label: 'Manually Verified', value: stats.manuallyVerified, icon: <ShieldCheck size={16} color="#a78bfa" /> },
-            { label: 'AI-Suggested', value: stats.aiSuggested, icon: <Sparkles size={16} color="#22d3ee" /> },
+            {
+              label: 'Total Syllabus Topics',
+              value: stats.totalSyllabusTopics,
+              sub: `${stats.totalSyllabusLessons.toLocaleString()} lessons • ${stats.totalMappings.toLocaleString()} tracked`,
+              icon: <BookOpen size={16} color="#38bdf8" />,
+            },
+            {
+              label: 'Successfully Mapped',
+              value: stats.successfullyMapped,
+              sub: `${stats.autoVerified ?? 0} auto • ${stats.manuallyVerified} manual`,
+              icon: <CheckCircle2 size={16} color="#34d399" />,
+            },
+            {
+              label: 'Pending Mappings',
+              value: stats.pendingMappings,
+              sub: 'Awaiting extraction or review',
+              icon: <Clock size={16} color="#fbbf24" />,
+            },
+            {
+              label: 'Failed Mappings',
+              value: stats.failedMappings,
+              sub: stats.brokenReferences ? `${stats.brokenReferences} broken ref(s)` : 'Requires textbook or review',
+              icon: <AlertTriangle size={16} color="#f87171" />,
+            },
+            {
+              label: 'Manually Verified',
+              value: stats.manuallyVerified,
+              sub: 'Protected from overwrite',
+              icon: <ShieldCheck size={16} color="#a78bfa" />,
+            },
+            {
+              label: 'AI-Suggested',
+              value: stats.aiSuggested,
+              sub: 'Tagged across pending & mapped',
+              icon: <Sparkles size={16} color="#22d3ee" />,
+            },
           ].map((kpi) => (
             <div key={kpi.label} style={cardStyle}>
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', color: '#94a3b8', fontSize: '0.78rem' }}>
@@ -392,8 +710,57 @@ export const LessonMappingManagement: React.FC<LessonMappingManagementProps> = (
               <div style={{ marginTop: '0.45rem', fontSize: '1.45rem', fontWeight: 700, color: '#f8fafc' }}>
                 {kpi.value.toLocaleString()}
               </div>
+              <div style={{ marginTop: '0.2rem', fontSize: '0.72rem', color: '#64748b' }}>
+                {kpi.sub}
+              </div>
             </div>
           ))}
+        </div>
+      )}
+
+      {/* Textbook PDF Extraction & Re-Mapping Progress */}
+      {extractionProgress && (
+        <div style={{ ...cardStyle, display: 'flex', flexDirection: 'column', gap: '0.65rem' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.75rem' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.86rem', fontWeight: 600, color: '#f8fafc' }}>
+              <FileText size={16} color="#34d399" />
+              Textbook PDF Extraction Coverage
+            </div>
+            <div style={{ display: 'flex', gap: '1rem', flexWrap: 'wrap', fontSize: '0.78rem', color: '#94a3b8' }}>
+              <span>
+                Completed PDFs: <strong style={{ color: '#6ee7b7' }}>{extractionProgress.extractedPdfs}</strong> / {extractionProgress.totalActivePdfs}
+              </span>
+              <span>
+                Remaining PDFs: <strong style={{ color: '#fcd34d' }}>{extractionProgress.pendingPdfs}</strong> ({extractionProgress.blockingPendingPdfs} blocking mappings)
+              </span>
+              <span>
+                Failed PDFs: <strong style={{ color: extractionProgress.failedPdfs > 0 ? '#fca5a5' : '#94a3b8' }}>{extractionProgress.failedPdfs}</strong>
+              </span>
+              <span>
+                Extracted Pages: <strong style={{ color: '#7dd3fc' }}>{extractionProgress.totalExtractedPages.toLocaleString()}</strong>
+              </span>
+            </div>
+          </div>
+          <div style={{ height: '7px', borderRadius: '999px', background: 'rgba(148,163,184,0.16)', overflow: 'hidden' }}>
+            <div
+              style={{
+                height: '100%',
+                width: `${extractionProgress.totalActivePdfs > 0 ? Math.min(100, Math.round((extractionProgress.extractedPdfs / extractionProgress.totalActivePdfs) * 100)) : 0}%`,
+                background: 'linear-gradient(90deg, #10b981, #38bdf8)',
+                transition: 'width 0.3s ease',
+              }}
+            />
+          </div>
+          {extractionProgress.activeJob && (
+            <div style={{ fontSize: '0.75rem', color: '#94a3b8', display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.5rem' }}>
+              <span>
+                Job <code>{extractionProgress.activeJob.jobId}</code> ({extractionProgress.activeJob.status}): {extractionProgress.activeJob.processedItems}/{extractionProgress.activeJob.totalItems} PDFs processed ({extractionProgress.activeJob.succeededItems} ok, {extractionProgress.activeJob.failedItems} failed)
+              </span>
+              {extractionProgress.activeJob.summary?.currentBookName && (
+                <span>Last/Current: {extractionProgress.activeJob.summary.currentBookName}</span>
+              )}
+            </div>
+          )}
         </div>
       )}
 
@@ -403,28 +770,31 @@ export const LessonMappingManagement: React.FC<LessonMappingManagementProps> = (
           <Filter size={14} /> Filter Mappings
         </div>
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: '0.65rem' }}>
-          <select value={group} onChange={(e) => setGroup(e.target.value)} style={selectStyle} aria-label="Filter by TNPSC Group">
+          <select value={group} onChange={(e) => { setGroup(e.target.value); setOffset(0); }} style={selectStyle} aria-label="Filter by TNPSC Group">
             {GROUPS.map((g) => <option key={g.value} value={g.value}>{g.label}</option>)}
           </select>
-          <select value={subject} onChange={(e) => setSubject(e.target.value)} style={selectStyle} aria-label="Filter by Subject">
+          <select value={subject} onChange={(e) => { setSubject(e.target.value); setOffset(0); }} style={selectStyle} aria-label="Filter by Subject">
             {SUBJECTS.map((s) => <option key={s.value} value={s.value}>{s.label}</option>)}
           </select>
-          <select value={standard} onChange={(e) => setStandard(e.target.value)} style={selectStyle} aria-label="Filter by Standard">
+          <select value={standard} onChange={(e) => { setStandard(e.target.value); setOffset(0); }} style={selectStyle} aria-label="Filter by Standard">
             {STANDARDS.map((s) => <option key={s} value={s}>{s === 'all' ? 'All Standards (6–12)' : `Standard ${s}`}</option>)}
           </select>
-          <select value={medium} onChange={(e) => setMedium(e.target.value)} style={selectStyle} aria-label="Filter by Medium">
+          <select value={medium} onChange={(e) => { setMedium(e.target.value); setOffset(0); }} style={selectStyle} aria-label="Filter by Medium">
             {MEDIUMS.map((m) => <option key={m} value={m}>{m === 'all' ? 'All Mediums' : `${m} Medium`}</option>)}
           </select>
-          <select value={term} onChange={(e) => setTerm(e.target.value)} style={selectStyle} aria-label="Filter by Term or Volume">
+          <select value={term} onChange={(e) => { setTerm(e.target.value); setOffset(0); }} style={selectStyle} aria-label="Filter by Term or Volume">
             {TERMS.map((t) => <option key={t} value={t}>{t === 'all' ? 'All Terms / Volumes' : t}</option>)}
           </select>
-          <select value={status} onChange={(e) => setStatus(e.target.value)} style={selectStyle} aria-label="Filter by Status">
+          <select value={status} onChange={(e) => { setStatus(e.target.value); setOffset(0); }} style={selectStyle} aria-label="Filter by Status">
             {STATUSES.map((s) => <option key={s.value} value={s.value}>{s.label}</option>)}
+          </select>
+          <select value={verificationStatus} onChange={(e) => { setVerificationStatus(e.target.value); setOffset(0); }} style={selectStyle} aria-label="Filter by Verification Status">
+            {VERIFICATION_STATUSES.map((s) => <option key={s.value} value={s.value}>{s.label}</option>)}
           </select>
           <input
             type="text"
             value={unit}
-            onChange={(e) => setUnit(e.target.value)}
+            onChange={(e) => { setUnit(e.target.value); setOffset(0); }}
             placeholder="Filter by Unit..."
             style={selectStyle}
           />
@@ -433,7 +803,7 @@ export const LessonMappingManagement: React.FC<LessonMappingManagementProps> = (
             <input
               type="text"
               value={search}
-              onChange={(e) => setSearch(e.target.value)}
+              onChange={(e) => { setSearch(e.target.value); setOffset(0); }}
               placeholder="Search lesson title..."
               style={{ ...selectStyle, paddingLeft: '2rem', width: '100%' }}
             />
@@ -499,8 +869,15 @@ export const LessonMappingManagement: React.FC<LessonMappingManagementProps> = (
                         )}
                       </div>
                     )}
-                    {item.review_notes && (
-                      <div style={{ fontSize: '0.74rem', color: '#94a3b8', marginTop: '0.35rem' }}>{item.review_notes}</div>
+                    {(item.failure_reason || item.review_notes) && (
+                      <div style={{ fontSize: '0.74rem', color: item.mapping_status === 'FAILED' ? '#fca5a5' : '#94a3b8', marginTop: '0.35rem' }}>
+                        {item.failure_reason || item.review_notes}
+                      </div>
+                    )}
+                    {Array.isArray(item.candidate_matches) && item.candidate_matches.length > 0 && (
+                      <div style={{ fontSize: '0.72rem', color: '#38bdf8', marginTop: '0.3rem' }}>
+                        {item.candidate_matches.length} candidate chapter match(es) — click Inspect to pick
+                      </div>
                     )}
                   </td>
                   <td style={{ padding: '0.85rem 1rem', verticalAlign: 'top' }}>
@@ -534,7 +911,27 @@ export const LessonMappingManagement: React.FC<LessonMappingManagementProps> = (
                     </div>
                   </td>
                   <td style={{ padding: '0.85rem 1rem', verticalAlign: 'top' }}>
-                    <div style={{ display: 'flex', gap: '0.4rem' }}>
+                    <div style={{ display: 'flex', gap: '0.35rem', flexWrap: 'wrap' }}>
+                      <button
+                        type="button"
+                        onClick={() => void openManualReview(item)}
+                        disabled={actionLoading !== null}
+                        title="Inspect Candidates / Override Textbook & Pages"
+                        style={{
+                          padding: '0.32rem 0.55rem',
+                          borderRadius: '7px',
+                          border: '1px solid rgba(56,189,248,0.4)',
+                          background: 'rgba(56,189,248,0.14)',
+                          color: '#7dd3fc',
+                          cursor: 'pointer',
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: '0.25rem',
+                          fontSize: '0.75rem',
+                        }}
+                      >
+                        <SlidersHorizontal size={13} /> Inspect
+                      </button>
                       <button
                         type="button"
                         onClick={() => void handleApprove(item.id)}
@@ -583,12 +980,186 @@ export const LessonMappingManagement: React.FC<LessonMappingManagementProps> = (
             )}
           </tbody>
         </table>
-        {total > items.length && (
-          <div style={{ padding: '0.75rem 1rem', fontSize: '0.78rem', color: '#94a3b8', textAlign: 'right' }}>
-            Showing {items.length} of {total} total mappings. Narrow filters to inspect specific units or lessons.
+        {total > 0 && (
+          <div style={{ padding: '0.75rem 1rem', fontSize: '0.78rem', color: '#94a3b8', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.75rem', flexWrap: 'wrap' }}>
+            <span>
+              Showing {offset + 1}–{Math.min(offset + items.length, total)} of {total.toLocaleString()} mappings
+            </span>
+            <div style={{ display: 'flex', gap: '0.5rem' }}>
+              <button
+                type="button"
+                disabled={offset === 0 || loading}
+                onClick={() => setOffset((o) => Math.max(0, o - PAGE_SIZE))}
+                style={{ ...selectStyle, cursor: offset === 0 ? 'not-allowed' : 'pointer', opacity: offset === 0 ? 0.45 : 1, padding: '0.32rem 0.7rem' }}
+              >
+                Previous
+              </button>
+              <button
+                type="button"
+                disabled={offset + items.length >= total || loading}
+                onClick={() => setOffset((o) => o + PAGE_SIZE)}
+                style={{ ...selectStyle, cursor: offset + items.length >= total ? 'not-allowed' : 'pointer', opacity: offset + items.length >= total ? 0.45 : 1, padding: '0.32rem 0.7rem' }}
+              >
+                Next
+              </button>
+            </div>
           </div>
         )}
       </div>
+
+      {/* Manual Review & Override Modal */}
+      {editingItem && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          style={{
+            position: 'fixed',
+            inset: 0,
+            background: 'rgba(2, 6, 23, 0.78)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            zIndex: 50,
+            padding: '1rem',
+          }}
+        >
+          <div style={{ ...cardStyle, width: '100%', maxWidth: '640px', maxHeight: '90vh', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '0.9rem' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '1rem' }}>
+              <div>
+                <h3 style={{ margin: 0, fontSize: '1.05rem', color: '#f8fafc' }}>
+                  Manual Verification — #{editingItem.id} ({editingItem.tnpsc_group.toUpperCase()} • Std {editingItem.standard})
+                </h3>
+                <div style={{ fontSize: '0.82rem', color: '#94a3b8', marginTop: '0.2rem' }}>
+                  {editingItem.lesson_number} — {editingItem.lesson_title}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditingItem(null)}
+                style={{ ...selectStyle, padding: '0.25rem 0.6rem', cursor: 'pointer' }}
+              >
+                Close
+              </button>
+            </div>
+
+            {Array.isArray(editingItem.candidate_matches) && editingItem.candidate_matches.length > 0 && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '0.4rem' }}>
+                <div style={{ fontSize: '0.78rem', color: '#7dd3fc', fontWeight: 600 }}>Candidate Textbook Matches (click to apply):</div>
+                {editingItem.candidate_matches.map((cm, idx) => (
+                  <button
+                    key={idx}
+                    type="button"
+                    onClick={() => {
+                      setOverrideTextbookId(String(cm.textbookId));
+                      if (Array.isArray(cm.matchedPages) && cm.matchedPages.length > 0) {
+                        setOverridePageStart(String(cm.matchedPages[0]));
+                        setOverridePageEnd(String(cm.matchedPages[cm.matchedPages.length - 1]));
+                      }
+                      setOverrideNotes(cm.reason);
+                    }}
+                    style={{
+                      textAlign: 'left',
+                      padding: '0.5rem 0.7rem',
+                      borderRadius: '8px',
+                      border: '1px solid rgba(56,189,248,0.28)',
+                      background: 'rgba(30,41,59,0.75)',
+                      color: '#e2e8f0',
+                      cursor: 'pointer',
+                      fontSize: '0.78rem',
+                    }}
+                  >
+                    <div style={{ fontWeight: 600 }}>
+                      #{cm.textbookId} {cm.bookName} — “{cm.lessonTitle}” ({cm.similarityScore}%)
+                    </div>
+                    <div style={{ color: '#94a3b8', marginTop: '0.15rem' }}>{cm.reason}</div>
+                  </button>
+                ))}
+              </div>
+            )}
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.6rem' }}>
+              <label style={{ fontSize: '0.78rem', color: '#94a3b8' }}>
+                Textbook Source (Std {editingItem.standard})
+                <select
+                  value={overrideTextbookId}
+                  onChange={(e) => setOverrideTextbookId(e.target.value)}
+                  style={{ ...selectStyle, width: '100%', marginTop: '0.25rem' }}
+                >
+                  <option value="">-- Select Textbook --</option>
+                  {availableTextbooks.map((tb) => (
+                    <option key={tb.id} value={tb.id}>
+                      #{tb.id} • {tb.subject} ({tb.medium} {tb.term || ''}) — {tb.book_name} ({tb.content_rows} pages)
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.6rem' }}>
+                <label style={{ fontSize: '0.78rem', color: '#94a3b8' }}>
+                  Start Page
+                  <input
+                    type="number"
+                    min={1}
+                    value={overridePageStart}
+                    onChange={(e) => setOverridePageStart(e.target.value)}
+                    placeholder="e.g. 5"
+                    style={{ ...selectStyle, width: '100%', marginTop: '0.25rem' }}
+                  />
+                </label>
+                <label style={{ fontSize: '0.78rem', color: '#94a3b8' }}>
+                  End Page
+                  <input
+                    type="number"
+                    min={1}
+                    value={overridePageEnd}
+                    onChange={(e) => setOverridePageEnd(e.target.value)}
+                    placeholder="e.g. 17"
+                    style={{ ...selectStyle, width: '100%', marginTop: '0.25rem' }}
+                  />
+                </label>
+              </div>
+
+              <label style={{ fontSize: '0.78rem', color: '#94a3b8' }}>
+                Review Notes
+                <textarea
+                  rows={2}
+                  value={overrideNotes}
+                  onChange={(e) => setOverrideNotes(e.target.value)}
+                  placeholder="Optional admin verification notes..."
+                  style={{ ...selectStyle, width: '100%', marginTop: '0.25rem', resize: 'vertical' }}
+                />
+              </label>
+            </div>
+
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.5rem', marginTop: '0.35rem' }}>
+              <button
+                type="button"
+                onClick={() => setEditingItem(null)}
+                style={{ ...selectStyle, cursor: 'pointer' }}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleSaveManualOverride()}
+                disabled={actionLoading !== null}
+                style={{
+                  padding: '0.5rem 0.9rem',
+                  borderRadius: '8px',
+                  border: '1px solid rgba(16,185,129,0.45)',
+                  background: 'rgba(16,185,129,0.2)',
+                  color: '#6ee7b7',
+                  cursor: 'pointer',
+                  fontWeight: 600,
+                  fontSize: '0.84rem',
+                }}
+              >
+                Save &amp; Manually Verify
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

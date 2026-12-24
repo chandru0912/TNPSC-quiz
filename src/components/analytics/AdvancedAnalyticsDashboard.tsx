@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   Calendar,
   Filter,
@@ -99,83 +99,120 @@ export const AdvancedAnalyticsDashboard: React.FC<AdvancedAnalyticsDashboardProp
     mockTests: { totalAttempts: 0, averageScore: 0, passedCount: 0 },
   });
   const [districtsList, setDistrictsList] = useState<string[]>([]);
+  const inFlightKeyRef = useRef<string | null>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const lastSseRefreshRef = useRef<number>(0);
+  const quotaBlockedRef = useRef<boolean>(false);
 
-  // Fetch all analytics datasets
-  const fetchAllAnalytics = useCallback(async (isSilent = false) => {
-    const activeToken = token || localStorage.getItem('tnpsc_admin_token') || localStorage.getItem('adminToken') || localStorage.getItem('token') || '';
-    if (!activeToken) return;
-    if (!isSilent) setIsLoading(true);
-    else setIsRefreshing(true);
-    setError(null);
-
-    const headers = { Authorization: `Bearer ${activeToken}` };
-    const query = `range=${dateRange}${districtFilter !== 'all' ? `&district=${encodeURIComponent(districtFilter)}` : ''}`;
-
-    try {
-      const [
-        resOverview,
-        resGeo,
-        resLive,
-        resTraffic,
-        resSub,
-        resStudents,
-        resPerf,
-      ] = await Promise.all([
-        apiFetch(`/api/analytics/overview?${query}`, { headers }),
-        apiFetch(`/api/analytics/geographic?range=${dateRange}`, { headers }),
-        apiFetch(`/api/analytics/live`, { headers }),
-        apiFetch(`/api/analytics/traffic?${query}`, { headers }),
-        apiFetch(`/api/analytics/subscriptions?${query}`, { headers }),
-        apiFetch(`/api/analytics/students?${query}`, { headers }),
-        apiFetch(`/api/analytics/performance?${query}`, { headers }),
-      ]);
-
-      const [dOver, dGeo, dLive, dTraff, dSub, dStud, dPerf] = await Promise.all([
-        resOverview.json().catch(() => ({})),
-        resGeo.json().catch(() => ({})),
-        resLive.json().catch(() => ({})),
-        resTraffic.json().catch(() => ({})),
-        resSub.json().catch(() => ({})),
-        resStudents.json().catch(() => ({})),
-        resPerf.json().catch(() => ({})),
-      ]);
-
-      if (!resOverview.ok) {
-        const msg = dOver?.message ? ` — ${dOver.message}` : '';
-        throw new Error(`Failed to load analytics: HTTP ${resOverview.status}${msg}`);
-      }
-
-      if (dOver.data?.cards) setOverviewData(dOver.data.cards);
-      if (dOver.data?.kpiSummary) setKpiSummary(dOver.data.kpiSummary);
-      if (dGeo.data?.districts) {
-        setGeographicData(dGeo.data.districts);
-        setDistrictsList(dGeo.data.districts.map((d: any) => d.district));
-      }
-      if (dGeo.data?.ranking) {
-        setGeographicRanking(dGeo.data.ranking);
-      }
-      if (dLive.data) setLiveData(dLive.data);
-      if (dTraff.data) setTrafficData(dTraff.data);
-      if (dSub.data) setSubscriptionData(dSub.data);
-      if (dStud.data) setStudentsData(dStud.data);
-      if (dPerf.data) setPerformanceData(dPerf.data);
-
-      setLastUpdated(new Date());
-    } catch (err: any) {
-      console.error('[Analytics Load Error]:', err);
-      setError(err.message || 'Failed to load platform analytics.');
-    } finally {
-      setIsLoading(false);
-      setIsRefreshing(false);
-    }
-  }, [token, dateRange, districtFilter]);
-
-  // Initial load
+  // Load static Tamil Nadu districts list once (zero DB queries)
   useEffect(() => {
-    fetchAllAnalytics();
+    apiFetch('/api/analytics/districts')
+      .then((r) => r.json())
+      .then((json) => {
+        if (Array.isArray(json?.districts) && json.districts.length > 0) {
+          setDistrictsList(json.districts);
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  // Fetch ONLY the active tab's analytics dataset with request deduplication & AbortController
+  const fetchAllAnalytics = useCallback(
+    async (isSilent = false, forceRefresh = false) => {
+      const activeToken =
+        token ||
+        localStorage.getItem('tnpsc_admin_token') ||
+        localStorage.getItem('adminToken') ||
+        localStorage.getItem('token') ||
+        '';
+      if (!activeToken) return;
+
+      const reqKey = `${activeTab}:${dateRange}:${districtFilter}:${forceRefresh ? '1' : '0'}`;
+      if (inFlightKeyRef.current === reqKey && !forceRefresh) {
+        return; // Deduplicate identical in-flight request
+      }
+
+      abortControllerRef.current?.abort();
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
+      inFlightKeyRef.current = reqKey;
+
+      if (!isSilent) setIsLoading(true);
+      else setIsRefreshing(true);
+      if (!isSilent || forceRefresh) setError(null);
+
+      const headers = { Authorization: `Bearer ${activeToken}` };
+      const refreshParam = forceRefresh ? '&refresh=1' : '';
+      const query = `range=${dateRange}${districtFilter !== 'all' ? `&district=${encodeURIComponent(districtFilter)}` : ''}${refreshParam}`;
+
+      try {
+        const fetchJson = async (url: string) => {
+          const res = await apiFetch(url, { headers, signal: controller.signal });
+          const body = await res.json().catch(() => ({}));
+          if (!res.ok) {
+            if (res.status === 503 && body?.code === 'DATABASE_QUOTA_EXCEEDED') {
+              quotaBlockedRef.current = true;
+            }
+            const msg = body?.message ? ` — ${body.message}` : '';
+            throw new Error(`Failed to load analytics: HTTP ${res.status}${msg}`);
+          }
+          quotaBlockedRef.current = false;
+          return body;
+        };
+
+        if (activeTab === 'overview' || activeTab === 'reports') {
+          const dOver = await fetchJson(`/api/analytics/overview?${query}`);
+          if (dOver.data?.cards) setOverviewData(dOver.data.cards);
+          if (dOver.data?.kpiSummary) setKpiSummary(dOver.data.kpiSummary);
+        } else if (activeTab === 'geographic') {
+          const dGeo = await fetchJson(`/api/analytics/geographic?range=${dateRange}${refreshParam}`);
+          if (dGeo.data?.districts) {
+            setGeographicData(dGeo.data.districts);
+            setDistrictsList(dGeo.data.districts.map((d: any) => d.district));
+          }
+          if (dGeo.data?.ranking) setGeographicRanking(dGeo.data.ranking);
+        } else if (activeTab === 'live') {
+          const dLive = await fetchJson(`/api/analytics/live${forceRefresh ? '?refresh=1' : ''}`);
+          if (dLive.data) setLiveData(dLive.data);
+        } else if (activeTab === 'traffic') {
+          const dTraff = await fetchJson(`/api/analytics/traffic?${query}`);
+          if (dTraff.data) setTrafficData(dTraff.data);
+        } else if (activeTab === 'subscriptions') {
+          const dSub = await fetchJson(`/api/analytics/subscriptions?${query}`);
+          if (dSub.data) setSubscriptionData(dSub.data);
+        } else if (activeTab === 'students') {
+          const dStud = await fetchJson(`/api/analytics/students?${query}`);
+          if (dStud.data) setStudentsData(dStud.data);
+        } else if (activeTab === 'performance') {
+          const dPerf = await fetchJson(`/api/analytics/performance?${query}`);
+          if (dPerf.data) setPerformanceData(dPerf.data);
+        }
+
+        setLastUpdated(new Date());
+      } catch (err: any) {
+        if (err?.name === 'AbortError') return;
+        console.error('[Analytics Load Error]:', err);
+        setError(err.message || 'Failed to load platform analytics.');
+      } finally {
+        if (inFlightKeyRef.current === reqKey) {
+          inFlightKeyRef.current = null;
+        }
+        setIsLoading(false);
+        setIsRefreshing(false);
+      }
+    },
+    [token, activeTab, dateRange, districtFilter]
+  );
+
+  // Load active tab dataset on mount or filter/tab change
+  useEffect(() => {
+    void fetchAllAnalytics();
+    return () => {
+      abortControllerRef.current?.abort();
+    };
   }, [fetchAllAnalytics]);
 
-  // Real-Time SSE subscription for Tamil Nadu Map Analytics & live updates (no full-page reload)
+  // Real-Time SSE subscription (throttled to at most once every 30s to prevent DB query storms)
   useEffect(() => {
     const activeToken =
       token ||
@@ -193,29 +230,11 @@ export const AdvancedAnalyticsDashboard: React.FC<AdvancedAnalyticsDashboardProp
     let closed = false;
 
     const refreshActiveTabData = async () => {
-      const headers = { Authorization: `Bearer ${activeToken}` };
-      try {
-        if (activeTab === 'geographic') {
-          const res = await apiFetch(`/api/analytics/geographic?range=${dateRange}`, { headers });
-          const json = await res.json().catch(() => ({}));
-          if (res.ok && json?.data?.districts) {
-            setGeographicData(json.data.districts);
-            if (json.data.ranking) setGeographicRanking(json.data.ranking);
-            setLastUpdated(new Date());
-          }
-        } else if (activeTab === 'live') {
-          const res = await apiFetch('/api/analytics/live', { headers });
-          const json = await res.json().catch(() => ({}));
-          if (res.ok && json?.data) {
-            setLiveData(json.data);
-            setLastUpdated(new Date());
-          }
-        } else {
-          await fetchAllAnalytics(true);
-        }
-      } catch {
-        // Silent background refresh
-      }
+      if (quotaBlockedRef.current || document.visibilityState !== 'visible') return;
+      const now = Date.now();
+      if (now - lastSseRefreshRef.current < 30_000) return;
+      lastSseRefreshRef.current = now;
+      await fetchAllAnalytics(true, false);
     };
 
     const connect = () => {
@@ -233,7 +252,7 @@ export const AdvancedAnalyticsDashboard: React.FC<AdvancedAnalyticsDashboardProp
           es?.close();
           if (closed) return;
           setSseStatus('reconnecting');
-          reconnectTimer = window.setTimeout(connect, 5000);
+          reconnectTimer = window.setTimeout(connect, 15000);
         };
       } catch {
         setSseStatus('polling');
@@ -246,23 +265,31 @@ export const AdvancedAnalyticsDashboard: React.FC<AdvancedAnalyticsDashboardProp
       es?.close();
       if (reconnectTimer) window.clearTimeout(reconnectTimer);
     };
-  }, [token, dateRange, districtFilter, activeTab, fetchAllAnalytics]);
+  }, [token, dateRange, fetchAllAnalytics]);
 
-  // Periodic polling for live monitor (every 10s if active on live tab, or every 45s generally)
+  // Lightweight polling ONLY when actively viewing the Live tab (and paused if Neon quota is blocked)
   useEffect(() => {
-    const activeToken = token || localStorage.getItem('tnpsc_admin_token') || localStorage.getItem('adminToken') || localStorage.getItem('token') || '';
-    const intervalMs = activeTab === 'live' ? 10000 : 45000;
+    if (activeTab !== 'live') return;
+    const activeToken =
+      token ||
+      localStorage.getItem('tnpsc_admin_token') ||
+      localStorage.getItem('adminToken') ||
+      localStorage.getItem('token') ||
+      '';
     const timer = setInterval(() => {
-      if (activeToken && document.visibilityState === 'visible') {
-        // Fetch live monitor lightweight
+      if (activeToken && document.visibilityState === 'visible' && !quotaBlockedRef.current) {
         apiFetch('/api/analytics/live', { headers: { Authorization: `Bearer ${activeToken}` } })
-          .then((r) => r.json())
-          .then((json) => {
-            if (json.data) setLiveData(json.data);
+          .then(async (r) => {
+            const json = await r.json().catch(() => ({}));
+            if (r.status === 503 && json?.code === 'DATABASE_QUOTA_EXCEEDED') {
+              quotaBlockedRef.current = true;
+              return;
+            }
+            if (r.ok && json.data) setLiveData(json.data);
           })
           .catch(() => {});
       }
-    }, intervalMs);
+    }, 20000);
 
     return () => clearInterval(timer);
   }, [token, activeTab]);
@@ -353,7 +380,7 @@ export const AdvancedAnalyticsDashboard: React.FC<AdvancedAnalyticsDashboardProp
           <button
             type="button"
             className={`toolbar-refresh-btn ${isRefreshing ? 'spin' : ''}`}
-            onClick={() => fetchAllAnalytics(true)}
+            onClick={() => fetchAllAnalytics(true, true)}
             title="Refresh All Analytics Datasets"
           >
             <RefreshCw size={14} />
@@ -369,7 +396,7 @@ export const AdvancedAnalyticsDashboard: React.FC<AdvancedAnalyticsDashboardProp
           <div className="error-text-wrap">
             <strong>Unable to load complete analytics:</strong> {error}
           </div>
-          <button type="button" onClick={() => fetchAllAnalytics()} className="error-retry-btn">
+          <button type="button" onClick={() => fetchAllAnalytics(false, true)} className="error-retry-btn">
             Retry
           </button>
         </div>
@@ -420,7 +447,7 @@ export const AdvancedAnalyticsDashboard: React.FC<AdvancedAnalyticsDashboardProp
           {activeTab === 'live' && (
             <LiveMonitoringTab
               liveData={liveData}
-              onRefresh={() => fetchAllAnalytics(true)}
+              onRefresh={() => fetchAllAnalytics(true, true)}
               isRefreshing={isRefreshing}
             />
           )}

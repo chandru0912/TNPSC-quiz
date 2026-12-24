@@ -16,11 +16,14 @@ import { filterDuplicates, BatchDuplicateFilterResult } from './duplicate-detect
 import { ClaudeService } from '../providers/claude/claude.service';
 import { GeminiService } from '../providers/gemini/gemini.service';
 import { OpenAIService } from '../providers/openai/openai.service';
+import { NemotronService } from '../providers/nemotron/nemotron.service';
 import { getClaudeModel } from '../providers/claude/claude.config';
 import { getGeminiModel } from '../providers/gemini/gemini.config';
 import { getOpenAiModel } from '../providers/openai/openai.config';
+import { getNvidiaModel } from '../providers/nemotron/nemotron.config';
 import { CLAUDE_DEFAULT_PROMPTS } from '../providers/claude/claude.prompts';
 import { GEMINI_DEFAULT_PROMPTS } from '../providers/gemini/gemini.prompts';
+import { NEMOTRON_DEFAULT_PROMPTS } from '../providers/nemotron/nemotron.prompts';
 import { AILogsService } from '../ai-logs.service';
 import { AIProviderName } from '../ai-provider.interface';
 
@@ -37,7 +40,7 @@ export interface McqGenerationInput {
   language?: 'tamil' | 'english' | 'Tamil' | 'English';
   count?: number;
   difficulty?: 'Easy' | 'Medium' | 'Hard' | 'Mixed';
-  provider?: 'claude' | 'gemini';
+  provider?: AIProviderName;
   model?: string;
   autoStage?: boolean;
   textbookId?: number;
@@ -82,7 +85,14 @@ export class GenerationOrchestrator {
       // Fallback to coded default
     }
 
-    const defMap = provider === 'claude' ? CLAUDE_DEFAULT_PROMPTS : provider === 'openai' ? CLAUDE_DEFAULT_PROMPTS : GEMINI_DEFAULT_PROMPTS;
+    const defMap =
+      provider === 'claude'
+        ? CLAUDE_DEFAULT_PROMPTS
+        : provider === 'openai'
+        ? CLAUDE_DEFAULT_PROMPTS
+        : provider === 'nemotron'
+        ? NEMOTRON_DEFAULT_PROMPTS
+        : GEMINI_DEFAULT_PROMPTS;
     return defMap[promptType].content;
   }
 
@@ -93,13 +103,24 @@ export class GenerationOrchestrator {
     const startTime = Date.now();
 
     // 1. Resolve Provider (Strict Isolation)
+    const rawProv = String(input.provider || 'claude').toLowerCase();
     let selectedProvider: AIProviderName =
-      (input.provider || 'claude').toLowerCase() === 'gemini'
+      rawProv === 'gemini'
         ? 'gemini'
-        : (input.provider || 'claude').toLowerCase() === 'openai'
+        : rawProv === 'openai'
         ? 'openai'
+        : rawProv === 'nemotron'
+        ? 'nemotron'
         : 'claude';
-    let selectedModel = input.model || (selectedProvider === 'claude' ? getClaudeModel() : selectedProvider === 'openai' ? getOpenAiModel() : getGeminiModel());
+    let selectedModel =
+      input.model ||
+      (selectedProvider === 'claude'
+        ? getClaudeModel()
+        : selectedProvider === 'openai'
+        ? getOpenAiModel()
+        : selectedProvider === 'nemotron'
+        ? getNvidiaModel()
+        : getGeminiModel());
 
     // 2. Resolve Syllabus Context
     const syllabus = SyllabusContextService.resolveContext({
@@ -179,6 +200,13 @@ export class GenerationOrchestrator {
           systemPrompt: systemPromptTemplate,
           maxTokens: Math.min(8192, Math.max(2048, requestedCount * 400)),
           temperature: 0.3,
+        });
+      } else if (selectedProvider === 'nemotron') {
+        rawItems = await NemotronService.generateJson<any[]>(userPrompt, {
+          systemPrompt: systemPromptTemplate,
+          modelOverride: selectedModel,
+          maxTokens: Math.min(8192, Math.max(2048, requestedCount * 400)),
+          temperature: 0.25,
         });
       } else {
         rawItems = await GeminiService.generateJson<any[]>(userPrompt, {

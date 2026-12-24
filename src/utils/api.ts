@@ -1,5 +1,4 @@
 const LOCAL_BACKEND_URL = 'http://localhost:5000';
-const PRODUCTION_BACKEND_URL = 'https://tnpsc-quiz-lval.vercel.app';
 
 function isLocalhostUrl(url: string): boolean {
   return /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?(\/|$)/i.test(url.trim());
@@ -169,10 +168,17 @@ async function apiFetchInternal(path: string, options: ApiFetchOptions = {}): Pr
 
         // Tier 1 (Production / Remote domains ONLY — never cross-route localhost to production backend):
         // If on remote or preview domain, and primary was relative or not production backend,
-        // retry against the canonical PRODUCTION_BACKEND_URL
-        if (!isBrowserOnLocalhost && PRODUCTION_BACKEND_URL && !primaryUrl.startsWith(PRODUCTION_BACKEND_URL)) {
+        // retry against the configured production backend URL from environment
+        const productionBackendUrl = (
+          (import.meta.env?.VITE_API_URL as string) ||
+          (import.meta.env?.VITE_API_BASE_URL as string) ||
+          (import.meta.env?.VITE_BACKEND_URL as string) ||
+          ''
+        ).trim();
+
+        if (!isBrowserOnLocalhost && productionBackendUrl && !primaryUrl.startsWith(productionBackendUrl)) {
           try {
-            const fallbackUrl = `${PRODUCTION_BACKEND_URL}${normalizedPath}`;
+            const fallbackUrl = `${productionBackendUrl}${normalizedPath}`;
             const fbRes = await executeFetch(fallbackUrl, activeSignal);
             const fbContentType = (fbRes.headers.get('content-type') || '').toLowerCase();
             if ((fbRes.ok && !fbContentType.includes('text/html')) || (fbRes.status !== 404 && fbRes.status !== 405 && !fbContentType.includes('text/html'))) {
@@ -390,10 +396,11 @@ export async function classifyFetchFailure(
   // request with 413 FUNCTION_PAYLOAD_TOO_LARGE before Express CORS middleware runs, causing the
   // browser to block the response and throw TypeError: Failed to fetch.
   const VERCEL_SERVERLESS_LIMIT_BYTES = 4.5 * 1024 * 1024;
+  const isVercelDeployment = typeof window !== 'undefined' && /\.vercel\.app$/i.test(window.location.hostname);
   if (
     uploadFileSizeBytes &&
     uploadFileSizeBytes > VERCEL_SERVERLESS_LIMIT_BYTES &&
-    /\.vercel\.app$/i.test(API_BASE_URL)
+    isVercelDeployment
   ) {
     try {
       const healthRes = await apiFetch('/api/health', { timeoutMs: 5000 });
@@ -406,5 +413,6 @@ export async function classifyFetchFailure(
     }
   }
 
-  return `Network Connection Failure: Unable to reach the backend server at ${API_BASE_URL}${target}. Please verify that the backend service is running and accessible.`;
+  const backendUrlForDisplay = API_BASE_URL || (typeof window !== 'undefined' ? window.location.origin : 'local development');
+  return `Network Connection Failure: Unable to reach the backend server at ${backendUrlForDisplay}${target}. Please verify that the backend service is running and accessible.`;
 }

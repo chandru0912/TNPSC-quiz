@@ -132,7 +132,9 @@ export async function ensurePreviousPapersSeeded(): Promise<void> {
       const bankRes = await pool.query(
         `SELECT id, subject, topic, question_text, option_a, option_b, option_c, option_d, options, correct_answer, explanation
          FROM questions
-         WHERE status = 'published'
+         WHERE deleted_at IS NULL
+           AND status = 'published'
+           AND COALESCE(verification_status, 'verified') <> 'rejected'
          ORDER BY id ASC
          LIMIT 200`
       );

@@ -94,10 +94,10 @@ export const StudyMaterialsPractice: React.FC = () => {
   const [isLoading, setIsLoading] = useState<boolean>(true)
   const [fetchError, setFetchError] = useState<string | null>(null)
 
-  // Learning Mode Navigation & Display State
+  // Independent Question Language State (never coupled to Page Language)
   const [currentIndex, setCurrentIndex] = useState<number>(0)
   const [showExplanation, setShowExplanation] = useState<boolean>(true)
-  const [questionLang, setQuestionLang] = useState<'en' | 'ta'>('en')
+  const [questionLanguage, setQuestionLanguage] = useState<'en' | 'ta'>('en')
 
   // 1. Resolve Hierarchy Metadata from authoritative registry
   const availableSubjects = getSubjectsForGroup(normalizedGroup)
@@ -237,26 +237,24 @@ export const StudyMaterialsPractice: React.FC = () => {
     isTranslating,
     translatedCount,
     retry: retryTranslation,
-  } = useMcqTranslations(questions, questionLang, currentIndex)
+  } = useMcqTranslations(questions, questionLanguage, currentIndex)
 
   const rawActiveQuestion = questions[currentIndex]
   const activeTranslation =
-    questionLang === 'ta' && rawActiveQuestion ? translations[rawActiveQuestion.id] : undefined
+    questionLanguage === 'ta' && rawActiveQuestion ? translations[rawActiveQuestion.id] : undefined
   const activeQuestion = useMemo(() => {
     if (!rawActiveQuestion) return undefined
-    if (questionLang !== 'ta' || !activeTranslation) return rawActiveQuestion
+    if (questionLanguage !== 'ta' || !activeTranslation) return rawActiveQuestion
     return {
       ...rawActiveQuestion,
       question: activeTranslation.question,
       options: activeTranslation.options,
       explanation: activeTranslation.explanation,
     }
-  }, [rawActiveQuestion, questionLang, activeTranslation])
+  }, [rawActiveQuestion, questionLanguage, activeTranslation])
 
   const isWaitingForTamilTranslation =
-    questionLang === 'ta' && Boolean(rawActiveQuestion) && !activeTranslation
-
-  const isTamilDisplay = questionLang === 'ta' && !isWaitingForTamilTranslation
+    questionLanguage === 'ta' && Boolean(rawActiveQuestion) && !activeTranslation
 
   // Navigation Handlers
   const handlePrevQuestion = () => {
@@ -400,26 +398,26 @@ export const StudyMaterialsPractice: React.FC = () => {
                 <Languages size={15} />
                 <span>Question Language</span>
               </span>
-              <div className="sm-lang-toggle-bar" role="group" aria-label="Select Question Language">
+              <div className="sm-lang-toggle-bar" role="group" aria-label="Select Question Language" data-no-translate="true">
                 <button
                   type="button"
-                  className={`sm-lang-btn ${questionLang === 'en' ? 'active' : ''}`}
-                  onClick={() => setQuestionLang('en')}
-                  aria-pressed={questionLang === 'en'}
+                  className={`sm-lang-btn ${questionLanguage === 'en' ? 'active' : ''}`}
+                  onClick={() => setQuestionLanguage('en')}
+                  aria-pressed={questionLanguage === 'en'}
                 >
                   English
                 </button>
                 <button
                   type="button"
-                  className={`sm-lang-btn ${questionLang === 'ta' ? 'active' : ''}`}
-                  onClick={() => setQuestionLang('ta')}
-                  aria-pressed={questionLang === 'ta'}
+                  className={`sm-lang-btn ${questionLanguage === 'ta' ? 'active' : ''}`}
+                  onClick={() => setQuestionLanguage('ta')}
+                  aria-pressed={questionLanguage === 'ta'}
                 >
                   தமிழ்
                 </button>
               </div>
-              {questionLang === 'ta' && (
-                <span className="sm-lang-progress">
+              {questionLanguage === 'ta' && (
+                <span className="sm-lang-progress" data-no-translate="true">
                   {isTranslating
                     ? `தமிழில் மொழிபெயர்க்கப்படுகிறது... (${translatedCount}/${questions.length})`
                     : `${translatedCount}/${questions.length} தமிழ்`}
@@ -427,11 +425,12 @@ export const StudyMaterialsPractice: React.FC = () => {
               )}
             </div>
 
-            {questionLang === 'ta' && !activeTranslation && (
+            {questionLanguage === 'ta' && !activeTranslation && (
               <div
                 className={`sm-translation-banner ${failedIds.includes(activeQuestion.id) || (!isTranslating && failedIds.length > 0) ? 'error' : ''}`}
                 role="status"
                 aria-live="polite"
+                data-no-translate="true"
               >
                 <span>
                   {isTranslating
@@ -455,21 +454,12 @@ export const StudyMaterialsPractice: React.FC = () => {
             <div className="sm-progress-card">
               <div className="sm-progress-header">
                 <span>
-                  {isTamilDisplay ? (
-                    <>
-                      கேள்வி <strong>{currentIndex + 1}</strong> /{' '}
-                      <strong>{questions.length}</strong>
-                    </>
-                  ) : (
-                    <>
-                      Question <strong>{currentIndex + 1}</strong> of{' '}
-                      <strong>{questions.length}</strong>
-                    </>
-                  )}
+                  Question <strong>{currentIndex + 1}</strong> of{' '}
+                  <strong>{questions.length}</strong>
                 </span>
                 <span className="sm-learning-mode-badge">
                   <BookOpen size={14} />
-                  <span>{isTamilDisplay ? 'கற்றல் முறை' : 'Learning Mode'}</span>
+                  <span>Learning Mode</span>
                 </span>
               </div>
               <div className="sm-progress-bar-track">
@@ -492,7 +482,7 @@ export const StudyMaterialsPractice: React.FC = () => {
               <div className="sm-question-header">
                 <div className="sm-question-header-left">
                   <span className="sm-q-num-pill">
-                    {isTamilDisplay ? `கேள்வி ${currentIndex + 1}` : `Question ${currentIndex + 1}`}
+                    {`Question ${currentIndex + 1}`}
                   </span>
                   {activeQuestion.topic && (
                     <span className="sm-topic-pill">{activeQuestion.topic}</span>
@@ -502,10 +492,10 @@ export const StudyMaterialsPractice: React.FC = () => {
               </div>
 
               {/* 2. Complete Question */}
-              <h2 className="sm-question-text">{activeQuestion.question}</h2>
+              <h2 className="sm-question-text" data-no-translate="true">{activeQuestion.question}</h2>
 
               {/* 3. Four Answer Options (A, B, C, D) — Correct Option Automatically Highlighted */}
-              <div className="sm-options-list" role="list" aria-label="Answer Options">
+              <div className="sm-options-list" role="list" aria-label="Answer Options" data-no-translate="true">
                 {activeQuestion.options.map((optionText, optIndex) => {
                   const optionLabel = OPTION_LETTERS[optIndex] || String(optIndex + 1)
                   const isCorrect = optIndex === correctIndex
@@ -523,7 +513,7 @@ export const StudyMaterialsPractice: React.FC = () => {
                         <span className="sm-correct-indicator">
                           <CheckCircle2 size={18} />
                           <span className="sm-correct-indicator-label">
-                            {isTamilDisplay ? 'சரியானது' : 'Correct'}
+                            Correct
                           </span>
                         </span>
                       )}
@@ -538,15 +528,15 @@ export const StudyMaterialsPractice: React.FC = () => {
                   <div className="sm-learning-answer-row">
                     <span className="sm-learning-answer-label">
                       <CheckCircle2 size={17} />
-                      <span>{isTamilDisplay ? 'சரியான விடை:' : 'Correct Answer:'}</span>
+                      <span>Correct Answer:</span>
                     </span>
                     <span className="sm-learning-answer-badge">{correctLetter}</span>
                   </div>
                   <div className="sm-learning-answer-text-row">
                     <span className="sm-learning-answer-sublabel">
-                      {isTamilDisplay ? 'விடை:' : 'Answer:'}
+                      Answer:
                     </span>
-                    <span className="sm-learning-answer-value">{correctOptionText}</span>
+                    <span className="sm-learning-answer-value" data-no-translate="true">{correctOptionText}</span>
                   </div>
                 </div>
               )}
@@ -556,7 +546,7 @@ export const StudyMaterialsPractice: React.FC = () => {
                 <div className="sm-learning-explanation-header">
                   <div className="sm-learning-explanation-title">
                     <BookOpen size={16} />
-                    <span>{isTamilDisplay ? 'விளக்கம்' : 'Explanation'}</span>
+                    <span>Explanation</span>
                   </div>
                   <button
                     type="button"
@@ -565,20 +555,14 @@ export const StudyMaterialsPractice: React.FC = () => {
                     aria-expanded={showExplanation}
                   >
                     <span>
-                      {isTamilDisplay
-                        ? showExplanation
-                          ? 'மறை'
-                          : 'காண்க'
-                        : showExplanation
-                          ? 'Hide'
-                          : 'Show'}
+                      {showExplanation ? 'Hide' : 'Show'}
                     </span>
                     {showExplanation ? <ChevronUp size={15} /> : <ChevronDown size={15} />}
                   </button>
                 </div>
 
                 {showExplanation && (
-                  <div className="sm-learning-explanation-body">
+                  <div className="sm-learning-explanation-body" data-no-translate="true">
                     {isWaitingForTamilTranslation ? (
                       <div className="sm-learning-translation-wait">
                         <p>
@@ -601,7 +585,7 @@ export const StudyMaterialsPractice: React.FC = () => {
                       <p className="sm-learning-explanation-text">{activeQuestion.explanation}</p>
                     ) : (
                       <p className="sm-learning-explanation-empty">
-                        {isTamilDisplay
+                        {questionLanguage === 'ta'
                           ? 'இந்தக் கேள்விக்கான விரிவான விளக்கம் இன்னும் பதிவு செய்யப்படவில்லை.'
                           : 'Detailed explanation is not yet available for this question.'}
                       </p>
@@ -619,7 +603,7 @@ export const StudyMaterialsPractice: React.FC = () => {
                   disabled={currentIndex === 0}
                 >
                   <ChevronLeft size={16} />
-                  <span>{isTamilDisplay ? 'முந்தையது' : 'Previous'}</span>
+                  <span>Previous</span>
                 </button>
 
                 <span className="sm-nav-position-pill">
@@ -632,7 +616,7 @@ export const StudyMaterialsPractice: React.FC = () => {
                     className="sm-submit-btn sm-next-learning-btn"
                     onClick={handleNextQuestion}
                   >
-                    <span>{isTamilDisplay ? 'அடுத்தது' : 'Next'}</span>
+                    <span>Next</span>
                     <ChevronRight size={16} />
                   </button>
                 ) : (
@@ -642,7 +626,7 @@ export const StudyMaterialsPractice: React.FC = () => {
                     onClick={handleBackToStandard}
                   >
                     <ArrowLeft size={16} />
-                    <span>{isTamilDisplay ? 'பாடங்களுக்குத் திரும்பு' : 'Back to Lessons'}</span>
+                    <span>Back to Lessons</span>
                   </button>
                 )}
               </div>

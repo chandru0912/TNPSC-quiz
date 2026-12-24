@@ -15,6 +15,7 @@ import {
   type SyllabusUnit,
 } from '../data/group1SyllabusData'
 import { dynamicSyllabusService } from '../services/dynamicSyllabusService'
+import { subscribeStudentSync } from '../utils/studentSync'
 import { compareLessons } from '../utils/naturalSort'
 import './Group1Lessons.css'
 
@@ -120,7 +121,7 @@ const Group1Lessons = () => {
             unitNumber: exactCode,
             title: exactTitle,
             tamilTitle: exactTitle,
-            questionCount: match?.question_count || base.questionCount,
+            questionCount: match ? Number(match.live_question_count ?? match.question_count ?? 0) : 0,
             chapters: dbChapters || base.chapters,
           })
         } else {
@@ -135,10 +136,14 @@ const Group1Lessons = () => {
     const unsubscribe = dynamicSyllabusService.subscribe(() => {
       loadUnitAndLessons()
     })
+    const unsubscribeSync = subscribeStudentSync(() => {
+      loadUnitAndLessons()
+    })
 
     return () => {
       isCancelled = true
       unsubscribe()
+      unsubscribeSync()
     }
   }, [parsedId, activeSubjectId])
 

@@ -16,6 +16,7 @@
 
 import { EventEmitter } from 'events';
 import crypto from 'crypto';
+import os from 'os';
 import pool from '../db';
 import {
   aiWorkflowOrchestratorService,
@@ -25,6 +26,8 @@ import {
 } from './aiWorkflowOrchestratorService';
 import { AIProviderConfigService } from './ai/ai-provider-config.service';
 import { AIProviderName } from './ai/ai-provider.interface';
+import { getOllamaModel, isLocalOllamaEnvironmentAllowed } from './ai/providers/ollama/ollama.config';
+import { getNvidiaModel } from './ai/providers/nemotron/nemotron.config';
 import { normalizeExamId, getExamFamilyIds } from './studyManagementService';
 
 export type AutomationJobStatus =
@@ -38,7 +41,10 @@ export type AutomationJobStatus =
 
 export type AutomationTaskStatus =
   | 'pending'
+  | 'recovering'
+  | 'resuming'
   | 'processing'
+  | 'verifying'
   | 'retrying'
   | 'waiting'
   | 'completed'
@@ -48,13 +54,17 @@ export type AutomationTaskStatus =
   | 'skipped';
 
 import {
+  AutomationErrorType,
+  classifyAutomationError,
   classifyFailureCategory,
   ensureQuestionIntegritySchema,
   FailureCategory,
 } from './conceptCoverageAndFingerprintService';
+import { GeminiRetryService } from './ai/providers/gemini/geminiRetryService';
 
 export const AUTOMATION_BATCH_SIZE = 25;
-export const ALLOWED_QUESTIONS_PER_LESSON = [50, 100, 200] as const;
+export const ALLOWED_QUESTIONS_PER_LESSON = [20, 30, 50, 80, 100] as const;
+export type AllowedQuestionsPerLesson = (typeof ALLOWED_QUESTIONS_PER_LESSON)[number];
 
 export const ALLOWED_GROUP_SUBJECTS: Record<string, readonly string[]> = {
   group1: ['general-studies', 'aptitude'],
@@ -62,6 +72,16 @@ export const ALLOWED_GROUP_SUBJECTS: Record<string, readonly string[]> = {
   group2a: ['general-studies', 'aptitude', 'general-english', 'general-tamil'],
   group4: ['general-studies', 'aptitude', 'general-tamil', 'general-english'],
 };
+
+export type BatchCheckpointState =
+  | 'BATCH_CREATED'
+  | 'GENERATION_STARTED'
+  | 'GEMINI_REQUEST_SENT'
+  | 'RESPONSE_RECEIVED'
+  | 'QUESTIONS_PARSED'
+  | 'QUESTIONS_VALIDATED'
+  | 'QUESTIONS_SAVED'
+  | 'BATCH_COMPLETED';
 
 export interface AutomationBatchCheckpoint {
   batchNumber: number;
@@ -76,18 +96,36 @@ export interface AutomationBatchCheckpoint {
   topUpRounds?: number;
   pendingCount?: number;
   phaseStatus?: string | null;
+  checkpointState?: BatchCheckpointState | null;
+  workerId?: string | null;
+  leaseExpiresAt?: string | null;
   failureCategory?: FailureCategory | null;
+  errorType?: AutomationErrorType | null;
+  errorSummary?: string | null;
+  recoveryAvailable?: boolean;
   stagedQuestionIds: number[];
   workflowId: string | null;
+  batchExecutionId?: string | null;
+  idempotencyKey?: string | null;
   status: 'pending' | 'running' | 'validating' | 'top_up_required' | 'retrying' | 'partial' | 'completed' | 'failed';
   retryCount: number;
   retryAttempt?: number;
+  maxRetryAttempts?: number;
+  lastHttpStatus?: number | null;
+  retryDelayMs?: number | null;
   apiResponseStatus?: string | null;
   finishReason?: string | null;
   activeModel?: string | null;
+  provider?: AIProviderName | string | null;
+  executionStageKey?: string | null;
+  endpoint?: string | null;
+  requestId?: string | null;
+  fallbackProvider?: string | null;
   durationMs?: number | null;
   nextRetryStatus?: string | null;
+  nextRetryAt?: string | null;
   lastCheckpointAt?: string | null;
+  lastHeartbeatAt?: string | null;
   errorMessage: string | null;
   updatedAt: string;
 }
@@ -96,7 +134,7 @@ export function buildBatchCheckpoints(
   targetQuestionCount: number,
   batchSize = AUTOMATION_BATCH_SIZE
 ): AutomationBatchCheckpoint[] {
-  const safeTarget = Math.max(1, Math.min(200, Math.floor(targetQuestionCount)));
+  const safeTarget = Math.max(1, Math.min(100, Math.floor(targetQuestionCount)));
   const safeBatchSize = Math.max(1, Math.min(25, Math.floor(batchSize)));
   const now = new Date().toISOString();
   const batches: AutomationBatchCheckpoint[] = [];
@@ -162,6 +200,10 @@ export interface AutomationLessonTaskRecord {
   mcqsStaged: number;
   stagedQuestionIds: number[];
   retryCount: number;
+  workerId?: string | null;
+  leaseExpiresAt?: string | null;
+  lastHeartbeatAt?: string | null;
+  lastCheckpointState?: BatchCheckpointState | null;
   startedAt: string | null;
   completedAt: string | null;
   errorDetails: string | null;
@@ -241,6 +283,7 @@ export interface AutomationJobSnapshot {
     language: 'tamil' | 'english';
     difficulty: WorkflowStartConfig['difficulty'];
     provider: AIProviderName;
+    model?: string;
   };
   standards: AutomationStandardProgressRecord[];
   tasks: AutomationLessonTaskRecord[];
@@ -323,6 +366,10 @@ const STAGE_TO_AGENT_LABEL: Record<string, string> = {
   lesson_mapping: 'Lesson Mapping Agent',
   textbook_reader: 'Textbook Reading & PDF Extraction Agent',
   gemini_mcq_generator: 'MCQ Generation Agent',
+  nvidia_nemotron_mcq_generator: 'NVIDIA Nemotron 3 Ultra MCQ Generation Agent',
+  ollama_mcq_generator: 'Ollama MCQ Generation Agent',
+  claude_mcq_generator: 'Claude MCQ Generation Agent',
+  openai_mcq_generator: 'OpenAI MCQ Generation Agent',
   quality_verifier: 'Answer Verification Agent',
   duplicate_detector: 'Duplicate Detection Agent',
   database_uploader: 'Database Upload Agent',
@@ -331,6 +378,57 @@ const STAGE_TO_AGENT_LABEL: Record<string, string> = {
   publishing_agent: 'Publishing Agent',
   live_website: 'Live Website',
 };
+
+function getAutomationProviderMeta(provider?: AIProviderName | string | null): {
+  provider: AIProviderName;
+  stageKey: string;
+  agentName: string;
+  model: string;
+  endpoint?: string;
+} {
+  const clean = String(provider || 'gemini').trim().toLowerCase();
+  if (clean === 'nemotron' || clean === 'nvidia') {
+    return {
+      provider: 'nemotron',
+      stageKey: 'nvidia_nemotron_mcq_generator',
+      agentName: 'NVIDIA Nemotron 3 Ultra MCQ Generation Agent',
+      model: getNvidiaModel(),
+      endpoint: `${String(process.env.NVIDIA_BASE_URL || 'https://integrate.api.nvidia.com/v1').replace(/\/+$/, '')}/chat/completions`,
+    };
+  }
+  if (clean === 'ollama') {
+    return {
+      provider: 'ollama',
+      stageKey: 'ollama_mcq_generator',
+      agentName: 'Ollama MCQ Generation Agent',
+      model: getOllamaModel(),
+      endpoint: `${String(process.env.OLLAMA_BASE_URL || 'http://127.0.0.1:11434').replace(/\/+$/, '')}/api/chat`,
+    };
+  }
+  if (clean === 'claude') {
+    return {
+      provider: 'claude',
+      stageKey: 'claude_mcq_generator',
+      agentName: 'Claude MCQ Generation Agent',
+      model: process.env.ANTHROPIC_MODEL || 'claude-3-5-sonnet-20241022',
+    };
+  }
+  if (clean === 'openai') {
+    return {
+      provider: 'openai',
+      stageKey: 'openai_mcq_generator',
+      agentName: 'OpenAI MCQ Generation Agent',
+      model: process.env.OPENAI_MODEL || 'gpt-4o-mini',
+    };
+  }
+  return {
+    provider: 'gemini',
+    stageKey: 'gemini_mcq_generator',
+    agentName: 'Gemini MCQ Generation Agent',
+    model: 'gemini-3.5-flash',
+    endpoint: 'https://generativelanguage.googleapis.com',
+  };
+}
 
 interface ActiveJobController {
   jobId: string;
@@ -342,11 +440,136 @@ interface ActiveJobController {
 }
 
 class FullSyllabusAutomationService {
+  readonly workerId: string = `worker_${os.hostname().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 14) || 'node'}_${process.pid}_${Math.random().toString(36).slice(2, 6)}`;
   private readonly bus = new EventEmitter();
   private readonly activeControllers = new Map<string, ActiveJobController>();
   private readonly activeLessonLocks = new Set<string>();
+  private readonly activeBatchLocks = new Set<string>();
+  private readonly leasedTaskIds = new Set<string>();
   private readonly deletedJobIds = new Set<string>();
   private schemaEnsured = false;
+  private shutdownHookRegistered = false;
+
+  /**
+   * Atomically acquires a PostgreSQL execution lease for a lesson task.
+   * Succeeds ONLY if no active unexpired lease is held by another worker.
+   */
+  async acquireTaskLease(
+    taskId: string,
+    workerId = this.workerId,
+    leaseDurationMs = 90_000
+  ): Promise<boolean> {
+    await this.ensureSchema();
+    const safeMs = Math.max(5_000, Math.min(300_000, Math.round(leaseDurationMs)));
+    const res = await pool.query(
+      `UPDATE automation_lesson_tasks
+       SET worker_id = $2,
+           lease_expires_at = CURRENT_TIMESTAMP + ($3 || ' milliseconds')::interval,
+           last_heartbeat_at = CURRENT_TIMESTAMP,
+           updated_at = CURRENT_TIMESTAMP
+       WHERE task_id = $1
+         AND (
+           worker_id IS NULL
+           OR worker_id = $2
+           OR lease_expires_at IS NULL
+           OR lease_expires_at < CURRENT_TIMESTAMP
+         )
+       RETURNING task_id`,
+      [taskId, workerId, String(safeMs)]
+    );
+    const acquired = res.rows.length > 0;
+    if (acquired && workerId === this.workerId) {
+      this.leasedTaskIds.add(taskId);
+      this.registerGracefulShutdownOnce();
+    }
+    return acquired;
+  }
+
+  /**
+   * Renews an active worker lease & heartbeat in PostgreSQL.
+   */
+  async renewTaskLease(
+    taskId: string,
+    workerId = this.workerId,
+    leaseDurationMs = 90_000
+  ): Promise<boolean> {
+    const safeMs = Math.max(5_000, Math.min(300_000, Math.round(leaseDurationMs)));
+    const res = await pool.query(
+      `UPDATE automation_lesson_tasks
+       SET lease_expires_at = CURRENT_TIMESTAMP + ($3 || ' milliseconds')::interval,
+           last_heartbeat_at = CURRENT_TIMESTAMP,
+           updated_at = CURRENT_TIMESTAMP
+       WHERE task_id = $1 AND (worker_id = $2 OR worker_id IS NULL)
+       RETURNING task_id`,
+      [taskId, workerId, String(safeMs)]
+    );
+    return res.rows.length > 0;
+  }
+
+  /**
+   * Releases a worker lease cleanly when a batch finishes or shuts down.
+   */
+  async releaseTaskLease(taskId: string, workerId = this.workerId): Promise<void> {
+    if (workerId === this.workerId) {
+      this.leasedTaskIds.delete(taskId);
+    }
+    await pool
+      .query(
+        `UPDATE automation_lesson_tasks
+         SET worker_id = NULL,
+             lease_expires_at = NULL,
+             updated_at = CURRENT_TIMESTAMP
+         WHERE task_id = $1 AND worker_id = $2`,
+        [taskId, workerId]
+      )
+      .catch(() => {});
+  }
+
+  /**
+   * Detects tasks whose worker lease has genuinely expired (verified crash/termination signal).
+   */
+  async detectExpiredLeases(jobId?: string): Promise<string[]> {
+    await this.ensureSchema();
+    const res = jobId
+      ? await pool.query(
+          `SELECT task_id FROM automation_lesson_tasks
+           WHERE job_id = $1
+             AND status IN ('processing', 'recovering', 'resuming', 'retrying')
+             AND lease_expires_at IS NOT NULL
+             AND lease_expires_at < CURRENT_TIMESTAMP`,
+          [jobId]
+        )
+      : await pool.query(
+          `SELECT task_id FROM automation_lesson_tasks
+           WHERE status IN ('processing', 'recovering', 'resuming', 'retrying')
+             AND lease_expires_at IS NOT NULL
+             AND lease_expires_at < CURRENT_TIMESTAMP`
+        );
+    return res.rows.map((r: any) => String(r.task_id));
+  }
+
+  /**
+   * Graceful shutdown: releases active worker leases while preserving all checkpoints.
+   */
+  async shutdownGracefully(reason = 'Backend graceful shutdown'): Promise<void> {
+    const taskIds = Array.from(this.leasedTaskIds);
+    for (const taskId of taskIds) {
+      await this.releaseTaskLease(taskId, this.workerId);
+    }
+    if (taskIds.length > 0) {
+      console.info(`[FullSyllabusAutomation] [${this.workerId}] ${reason}: released ${taskIds.length} active lease(s) cleanly.`);
+    }
+  }
+
+  private registerGracefulShutdownOnce(): void {
+    if (this.shutdownHookRegistered) return;
+    this.shutdownHookRegistered = true;
+    const onSignal = (sig: string) => {
+      void this.shutdownGracefully(`Received ${sig}`);
+    };
+    process.once('SIGTERM', () => onSignal('SIGTERM'));
+    process.once('SIGINT', () => onSignal('SIGINT'));
+  }
 
   /**
    * Marks a Full Syllabus Automation job as deleted so no background loop can recreate it.
@@ -530,6 +753,10 @@ class FullSyllabusAutomationService {
       ALTER TABLE automation_lesson_tasks ADD COLUMN IF NOT EXISTS batch_checkpoints_json JSONB NOT NULL DEFAULT '[]'::jsonb;
       ALTER TABLE automation_lesson_tasks ADD COLUMN IF NOT EXISTS shortfall_count INT NOT NULL DEFAULT 0;
       ALTER TABLE automation_lesson_tasks ADD COLUMN IF NOT EXISTS shortfall_reason TEXT;
+      ALTER TABLE automation_lesson_tasks ADD COLUMN IF NOT EXISTS last_heartbeat_at TIMESTAMPTZ;
+      ALTER TABLE automation_lesson_tasks ADD COLUMN IF NOT EXISTS worker_id VARCHAR(120);
+      ALTER TABLE automation_lesson_tasks ADD COLUMN IF NOT EXISTS lease_expires_at TIMESTAMPTZ;
+      ALTER TABLE automation_lesson_tasks ADD COLUMN IF NOT EXISTS last_checkpoint_state VARCHAR(60);
     `);
     this.schemaEnsured = true;
   }
@@ -547,7 +774,20 @@ class FullSyllabusAutomationService {
     for (const row of res.rows) {
       const jobId = String(row.job_id);
       if (this.activeControllers.has(jobId)) continue;
-      // Reset any in-flight 'running' or 'retrying' batch checkpoints to 'pending' while preserving 'completed' & 'partial' batches
+      // Multi-instance / serverless safety: if any processing task has a fresh heartbeat (< 3 min),
+      // another live worker instance is actively executing it — NEVER interrupt it!
+      const freshHbRes = await pool.query(
+        `SELECT 1 FROM automation_lesson_tasks
+         WHERE job_id = $1
+           AND status IN ('processing', 'recovering', 'resuming', 'retrying')
+           AND COALESCE(last_heartbeat_at, updated_at) > NOW() - INTERVAL '3 minutes'
+         LIMIT 1`,
+        [jobId]
+      );
+      if (freshHbRes.rows.length > 0) {
+        continue;
+      }
+      // Reset any stale/orphaned 'running' or 'retrying' batch checkpoints to 'pending' while preserving 'completed' & 'partial' batches
       const procTasks = await pool.query(
         `SELECT task_id, batch_checkpoints_json
          FROM automation_lesson_tasks
@@ -702,18 +942,33 @@ class FullSyllabusAutomationService {
     subjectSlug: string
   ): Promise<AutomationJobSnapshot['defaults']> {
     let provider: AIProviderName = 'gemini';
+    let model: string | undefined;
     try {
-      const geminiStatus = await AIProviderConfigService.getProviderStatus('gemini');
-      if (geminiStatus.configured) {
-        provider = 'gemini';
+      const active = await AIProviderConfigService.getActiveProvider();
+      if (active?.provider === 'ollama' && isLocalOllamaEnvironmentAllowed()) {
+        provider = 'ollama';
+        model = active.model || getOllamaModel();
+      } else if (active?.provider && active.configured) {
+        provider = active.provider;
+        model = active.model;
       } else {
-        const claudeStatus = await AIProviderConfigService.getProviderStatus('claude');
-        if (claudeStatus.configured) provider = 'claude';
+        const geminiStatus = await AIProviderConfigService.getProviderStatus('gemini');
+        if (geminiStatus.configured) {
+          provider = 'gemini';
+          model = geminiStatus.model;
+        } else {
+          const claudeStatus = await AIProviderConfigService.getProviderStatus('claude');
+          if (claudeStatus.configured) {
+            provider = 'claude';
+            model = claudeStatus.model;
+          }
+        }
       }
     } catch {
       provider = 'gemini';
     }
 
+    const meta = getAutomationProviderMeta(provider);
     const language: 'tamil' | 'english' =
       subjectSlug.toLowerCase().includes('tamil') ? 'tamil' : 'english';
 
@@ -722,12 +977,13 @@ class FullSyllabusAutomationService {
       language,
       difficulty: 'Mixed',
       provider,
+      model: model || meta.model,
     };
   }
 
   /**
    * Starts a new Sequential Full Syllabus Automation job.
-   * Supports Standard-wise mode (`standardNumber`: 6..12, `questionsPerLesson`: 50 | 100 | 200)
+   * Supports Standard-wise mode (`standardNumber`: 6..12, `questionsPerLesson`: 20 | 30 | 50 | 80 | 100)
    * as well as backward-compatible 6th-12th mode when `standardNumber` is omitted.
    * Prevents duplicate active jobs for the same (tnpscGroup, subjectSlug, selectedStandard).
    */
@@ -778,23 +1034,23 @@ class FullSyllabusAutomationService {
       throw new Error('Standard selection (6th – 12th Standard) is required.');
     }
 
-    // Validate Questions Count Per Lesson (50 / 100 / 200 in Standard-wise mode; 1..200 for legacy/tests)
+    // Validate Questions Count Per Lesson (20 / 30 / 50 / 80 / 100 in Standard-wise mode; 1..100 for legacy/tests)
     const rawPerLesson = params.questionsPerLesson ?? params.questionCount;
     let questionsPerLesson: number;
     if (params.strictStandardMode || params.questionsPerLesson !== undefined) {
       const parsedQ = Number(rawPerLesson);
-      if (!ALLOWED_QUESTIONS_PER_LESSON.includes(parsedQ as 50 | 100 | 200)) {
-        throw new Error('Questions Count Per Lesson must be 50, 100, or 200.');
+      if (!ALLOWED_QUESTIONS_PER_LESSON.includes(parsedQ as AllowedQuestionsPerLesson)) {
+        throw new Error('Questions Count Per Lesson must be 20, 30, 50, 80, or 100.');
       }
       questionsPerLesson = parsedQ;
     } else if (rawPerLesson !== undefined) {
       const parsedQ = Number(rawPerLesson);
-      if (!Number.isInteger(parsedQ) || parsedQ < 1 || parsedQ > 200) {
-        throw new Error('questionCount must be an integer between 1 and 200.');
+      if (!Number.isInteger(parsedQ) || parsedQ < 1 || parsedQ > 100) {
+        throw new Error('questionCount must be an integer between 1 and 100.');
       }
       questionsPerLesson = parsedQ;
     } else {
-      questionsPerLesson = 50;
+      questionsPerLesson = 100;
     }
 
     // Prevent duplicate running/queued job for the same (tnpsc_group, subject_slug, selected_standard)
@@ -845,11 +1101,40 @@ class FullSyllabusAutomationService {
     });
 
     const baseDefaults = await this.resolveDefaultGenerationSettings(cleanSubjectSlug);
+    const chosenProvider = params.provider || baseDefaults.provider;
+    if (chosenProvider === 'ollama' && !hooks?.workflowHooks?.mcqGenerator) {
+      if (!isLocalOllamaEnvironmentAllowed()) {
+        throw new Error(
+          'Ollama Local AI is restricted strictly to localhost environments and cannot be used in cloud/Vercel mode.'
+        );
+      }
+      const ollamaStatus = await AIProviderConfigService.getProviderStatus('ollama');
+      if (!ollamaStatus.connected) {
+        throw new Error(
+          ollamaStatus.status === 'MODEL_NOT_AVAILABLE'
+            ? `Ollama Local AI model "${ollamaStatus.model}" is missing at ${ollamaStatus.endpoint || 'http://127.0.0.1:11434'}. Run "ollama pull ${ollamaStatus.model}" before starting automation.`
+            : `Ollama Local AI is unreachable at ${ollamaStatus.endpoint || 'http://127.0.0.1:11434'}. Start Ollama locally before starting automation (silent provider fallback is disabled).`
+        );
+      }
+    } else if (chosenProvider === 'nemotron' && !hooks?.workflowHooks?.mcqGenerator) {
+      const nemotronStatus = await AIProviderConfigService.getProviderStatus('nemotron');
+      if (!nemotronStatus.configured) {
+        throw new Error(
+          'NVIDIA Nemotron 3 Ultra API key is missing. Set NVIDIA_API_KEY in backend environment variables or Admin Panel before starting automation (silent fallback is disabled).'
+        );
+      }
+    }
+    const chosenProviderMeta = getAutomationProviderMeta(chosenProvider);
+    const resolvedDefaultsModel =
+      chosenProvider === baseDefaults.provider && baseDefaults.model
+        ? baseDefaults.model
+        : chosenProviderMeta.model;
     const defaults: AutomationJobSnapshot['defaults'] = {
       questionCount: questionsPerLesson,
       language: params.language || baseDefaults.language,
       difficulty: params.difficulty || baseDefaults.difficulty,
-      provider: params.provider || baseDefaults.provider,
+      provider: chosenProvider,
+      model: resolvedDefaultsModel,
     };
 
     const batchSize = hooks?.batchSize ?? AUTOMATION_BATCH_SIZE;
@@ -1070,33 +1355,7 @@ class FullSyllabusAutomationService {
 
         if (nextRes.rows.length === 0) {
           // All pending lessons processed — compute final job status
-          await this.recomputeJobAggregates(jobId);
-          const countsRes = await pool.query(
-            `SELECT failed_lessons, completed_lessons, total_lessons FROM automation_jobs WHERE job_id = $1`,
-            [jobId]
-          );
-          const failedCnt = Number(countsRes.rows[0]?.failed_lessons || 0);
-          const finalStatus: AutomationJobStatus = failedCnt > 0 ? 'completed_with_errors' : 'completed';
-          await pool.query(
-            `UPDATE automation_jobs
-             SET status = $2,
-                 current_agent = 'Admin Review & Approval',
-                 current_stage = 'admin_review',
-                 completed_at = CURRENT_TIMESTAMP,
-                 updated_at = CURRENT_TIMESTAMP
-             WHERE job_id = $1`,
-            [jobId, finalStatus]
-          );
-          await this.appendLog(
-            jobId,
-            null,
-            failedCnt > 0 ? 'warn' : 'success',
-            failedCnt > 0
-              ? `Full Syllabus Automation finished with ${failedCnt} failed lesson(s). Retry failed lessons or review staged MCQs.`
-              : `Full Syllabus Automation completed! All lessons generated, verified, deduplicated, and staged in PostgreSQL for Admin Review (0 auto-published).`,
-            {}
-          );
-          await this.broadcastLatest(jobId, 'job.completed');
+          await this.finalizeJobIfSettled(jobId);
           return;
         }
 
@@ -1297,7 +1556,83 @@ class FullSyllabusAutomationService {
 
       cp.status = 'running';
       cp.errorMessage = null;
-      cp.updatedAt = new Date().toISOString();
+      cp.batchExecutionId = cp.batchExecutionId || `bex_${taskId}_b${cp.batchNumber}_${Date.now().toString(36)}`;
+      cp.idempotencyKey = `${taskId}:b${cp.batchNumber}:r${Number(cp.retryCount || 0) + 1}`;
+      cp.workerId = this.workerId;
+      cp.checkpointState = cp.stagedCount > 0 ? 'QUESTIONS_SAVED' : 'BATCH_CREATED';
+      cp.lastCheckpointAt = new Date().toISOString();
+      cp.updatedAt = cp.lastCheckpointAt;
+
+      // Batch-level worker mutex + atomic PostgreSQL execution lease:
+      // prevents two workers (same process OR different server instances) from executing the same batch simultaneously.
+      const batchLockKey = `${jobId}:${taskId}:b${cp.batchNumber}`;
+      if (this.activeBatchLocks.has(batchLockKey)) {
+        await this.appendLog(
+          jobId,
+          taskId,
+          'warn',
+          `Skipped duplicate concurrent worker for Batch ${cp.batchNumber}/${totalBatches} (already active in-process).`,
+          { standardNumber: stdNum, unitNumber: unitNum, lessonTitle }
+        );
+        return;
+      }
+      const leaseAcquired = await this.acquireTaskLease(taskId, this.workerId, 90_000);
+      if (!leaseAcquired) {
+        await this.appendLog(
+          jobId,
+          taskId,
+          'warn',
+          `Skipped duplicate worker for Batch ${cp.batchNumber}/${totalBatches} — active PostgreSQL lease held by another worker.`,
+          { standardNumber: stdNum, unitNumber: unitNum, lessonTitle }
+        );
+        return;
+      }
+      this.activeBatchLocks.add(batchLockKey);
+
+      const persistCheckpointState = async (state: BatchCheckpointState): Promise<void> => {
+        const nowIso = new Date().toISOString();
+        cp.checkpointState = state;
+        cp.lastCheckpointAt = nowIso;
+        cp.updatedAt = nowIso;
+        cp.workerId = this.workerId;
+        await pool
+          .query(
+            `UPDATE automation_lesson_tasks
+             SET last_checkpoint_state = $2,
+                 batch_checkpoints_json = $3::jsonb,
+                 last_heartbeat_at = CURRENT_TIMESTAMP,
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE task_id = $1`,
+            [taskId, state, JSON.stringify(checkpoints)]
+          )
+          .catch(() => {});
+      };
+
+      const reconcileBatchStagedFromDb = async (): Promise<number> => {
+        if (!cp.workflowId) return Number(cp.stagedCount || 0);
+        try {
+          const priorStaged = await pool.query(
+            `SELECT id FROM questions WHERE generation_batch_id = $1 AND status IN ('staging', 'published') ORDER BY id ASC`,
+            [cp.workflowId]
+          );
+          if (priorStaged.rows.length > 0) {
+            const merged = Array.from(
+              new Set([...(cp.stagedQuestionIds || []), ...priorStaged.rows.map((r: any) => Number(r.id))])
+            );
+            cp.stagedQuestionIds = merged;
+            cp.stagedCount = merged.length;
+            cp.pendingCount = Math.max(0, cp.targetCount - cp.stagedCount);
+          }
+        } catch {
+          // non-fatal reconciliation
+        }
+        return Number(cp.stagedCount || 0);
+      };
+
+      try {
+      // Reconcile any PostgreSQL staging rows already committed for this batch's prior workflowId
+      // before starting a retry, so a prior commit right before timeout/crash is never regenerated or duplicated.
+      await reconcileBatchStagedFromDb();
 
       await pool.query(
         `UPDATE automation_lesson_tasks
@@ -1316,12 +1651,19 @@ class FullSyllabusAutomationService {
         [jobId, cp.batchNumber, totalBatches]
       );
 
+      const providerMeta = getAutomationProviderMeta(defaults.provider || 'gemini');
+      cp.provider = providerMeta.provider;
+      cp.executionStageKey = providerMeta.stageKey;
+      cp.activeModel = cp.activeModel || (defaults as any)?.model || providerMeta.model;
+      cp.endpoint = cp.endpoint || providerMeta.endpoint || null;
+      cp.fallbackProvider = null;
+
       await this.appendLog(
         jobId,
         taskId,
         'info',
-        `Std ${stdNum} • Unit ${unitNum} • "${lessonTitle}" — Starting Batch ${cp.batchNumber}/${totalBatches} (${cp.targetCount} MCQs)`,
-        { standardNumber: stdNum, unitNumber: unitNum, lessonTitle, agentName: 'MCQ Generation Agent', stageKey: 'gemini_mcq_generator' }
+        `Std ${stdNum} • Unit ${unitNum} • "${lessonTitle}" — Starting Batch ${cp.batchNumber}/${totalBatches} (${cp.targetCount} MCQs via ${providerMeta.agentName}, model=${cp.activeModel})`,
+        { standardNumber: stdNum, unitNumber: unitNum, lessonTitle, agentName: providerMeta.agentName, stageKey: providerMeta.stageKey }
       );
       await this.broadcastLatest(jobId, 'task.batch_started');
 
@@ -1345,18 +1687,32 @@ class FullSyllabusAutomationService {
         targetSystem: 'study_materials',
       };
 
-      const maxTransientAttempts = interBatchDelayMs === 0 ? 1 : 3;
+      const configuredBatchRetries = Number(process.env.AUTOMATION_MAX_RETRY_ATTEMPTS);
+      const defaultBatchRetries =
+        Number.isFinite(configuredBatchRetries) && configuredBatchRetries >= 1
+          ? Math.min(8, Math.floor(configuredBatchRetries))
+          : 5;
+      const maxTransientAttempts = interBatchDelayMs === 0 ? 1 : defaultBatchRetries;
+      const configuredRetryDuration = Number(process.env.AUTOMATION_MAX_RETRY_DURATION_MS);
+      const maxRetryDurationMs =
+        Number.isFinite(configuredRetryDuration) && configuredRetryDuration >= 10_000
+          ? Math.min(600_000, Math.floor(configuredRetryDuration))
+          : 300_000;
+      const batchRetryScheduleMs = [2000, 5000, 10000, 20000, 40000];
+      const batchRetryWindowStartedAt = Date.now();
       const maxMissingRecoveryPasses = 2; // Regenerate ONLY missing count if a batch returns partial (e.g. 15/25 -> request 10)
       let batchSucceeded = false;
       let lastBatchErr = '';
       let isSourceContentMissing = false;
 
       for (let recoveryPass = 0; recoveryPass <= maxMissingRecoveryPasses; recoveryPass++) {
-        const currentStagedInBatch = Number(cp.stagedCount || 0);
+        const currentStagedInBatch = await reconcileBatchStagedFromDb();
         const missingForBatch = Math.max(0, cp.targetCount - currentStagedInBatch);
         if (missingForBatch === 0) {
           cp.status = 'completed';
           cp.pendingCount = 0;
+          cp.nextRetryStatus = null;
+          cp.nextRetryAt = null;
           cp.errorMessage = null;
           batchSucceeded = true;
           break;
@@ -1375,9 +1731,31 @@ class FullSyllabusAutomationService {
         const maxAttemptsThisPass = recoveryPass === 0 ? maxTransientAttempts : Math.min(2, maxTransientAttempts);
 
         for (let attempt = 1; attempt <= maxAttemptsThisPass; attempt++) {
+          // Pre-retry DB verification: before every retry attempt, verify whether the previous
+          // request already saved questions into PostgreSQL so we never generate duplicates.
+          if (attempt > 1) {
+            const stagedBeforeRetry = await reconcileBatchStagedFromDb();
+            const remainingBeforeRetry = Math.max(0, cp.targetCount - stagedBeforeRetry);
+            if (remainingBeforeRetry === 0) {
+              cp.status = 'completed';
+              cp.pendingCount = 0;
+              cp.nextRetryStatus = null;
+              cp.nextRetryAt = null;
+              cp.errorMessage = null;
+              passSucceeded = true;
+              batchSucceeded = true;
+              break;
+            }
+            passConfig.questionCount = remainingBeforeRetry;
+          }
+
           const attemptStartMs = Date.now();
           cp.retryAttempt = recoveryPass > 0 ? recoveryPass + attempt : attempt;
+          cp.maxRetryAttempts = maxAttemptsThisPass;
           cp.nextRetryStatus = null;
+          cp.nextRetryAt = null;
+          cp.retryDelayMs = null;
+          await persistCheckpointState('GENERATION_STARTED');
           try {
             const wf = await aiWorkflowOrchestratorService.startWorkflow(
               passConfig,
@@ -1398,13 +1776,44 @@ class FullSyllabusAutomationService {
 
             const unsub = aiWorkflowOrchestratorService.subscribe(wf.workflowId, (evt) => {
               if (!evt.stageKey) return;
-              const agentName = STAGE_TO_AGENT_LABEL[evt.stageKey] || evt.stageKey;
+              const effectiveStageKey =
+                evt.stageKey === 'gemini_mcq_generator' ? providerMeta.stageKey : evt.stageKey;
+              const agentName =
+                evt.payload?.agentName
+                  ? String(evt.payload.agentName)
+                  : STAGE_TO_AGENT_LABEL[effectiveStageKey] || effectiveStageKey;
+              if (evt.stageKey === 'gemini_mcq_generator' && evt.payload) {
+                if (evt.payload.model) cp.activeModel = String(evt.payload.model);
+                if (evt.payload.endpoint) cp.endpoint = String(evt.payload.endpoint);
+                if (evt.payload.requestId) cp.requestId = String(evt.payload.requestId);
+                if (evt.payload.provider) cp.provider = String(evt.payload.provider);
+                cp.executionStageKey = String(evt.payload.stageExecutionId || providerMeta.stageKey);
+              }
+              let nextCpState: BatchCheckpointState | null = null;
+              if (evt.stageKey === 'gemini_mcq_generator') {
+                if (evt.eventType === 'generator.started' || evt.eventType === 'agent.started') nextCpState = 'GEMINI_REQUEST_SENT';
+                else if (evt.eventType === 'agent.progress') nextCpState = 'RESPONSE_RECEIVED';
+                else if (evt.eventType === 'generator.completed' || evt.eventType === 'agent.completed') nextCpState = 'QUESTIONS_PARSED';
+              } else if (
+                (evt.stageKey === 'quality_verifier' || evt.stageKey === 'duplicate_detector') &&
+                evt.eventType === 'agent.completed'
+              ) {
+                nextCpState = 'QUESTIONS_VALIDATED';
+              } else if (
+                (evt.stageKey === 'database_uploader' || evt.stageKey === 'postgresql_staging') &&
+                (evt.eventType === 'agent.completed' || evt.eventType === 'staging.uploaded')
+              ) {
+                nextCpState = 'QUESTIONS_SAVED';
+              }
+              if (nextCpState && nextCpState !== cp.checkpointState) {
+                void persistCheckpointState(nextCpState);
+              }
               void pool
                 .query(
                   `UPDATE automation_lesson_tasks
-                   SET current_agent = $2, current_stage = $3, updated_at = CURRENT_TIMESTAMP
+                   SET current_agent = $2, current_stage = $3, last_heartbeat_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
                    WHERE task_id = $1`,
-                  [taskId, agentName, evt.stageKey]
+                  [taskId, agentName, effectiveStageKey]
                 )
                 .catch(() => {});
               void pool
@@ -1412,7 +1821,7 @@ class FullSyllabusAutomationService {
                   `UPDATE automation_jobs
                    SET current_agent = $2, current_stage = $3, updated_at = CURRENT_TIMESTAMP
                    WHERE job_id = $1`,
-                  [jobId, agentName, evt.stageKey]
+                  [jobId, agentName, effectiveStageKey]
                 )
                 .catch(() => {});
               this.bus.emit(`job:${jobId}`, {
@@ -1422,7 +1831,7 @@ class FullSyllabusAutomationService {
                 workflowId: wf.workflowId,
                 batchNumber: cp.batchNumber,
                 totalBatches,
-                stageKey: evt.stageKey,
+                stageKey: effectiveStageKey,
                 agentName,
                 timestamp: new Date().toISOString(),
               });
@@ -1430,7 +1839,11 @@ class FullSyllabusAutomationService {
 
             let finalSnap: WorkflowRunSnapshot | null = null;
             try {
-              finalSnap = await this.waitForChildWorkflowTerminal(wf.workflowId, ctrl);
+              finalSnap = await this.waitForChildWorkflowTerminal(wf.workflowId, ctrl, {
+                taskId,
+                batchCheckpoint: cp,
+                checkpoints,
+              });
             } finally {
               unsub();
               ctrl.activeWorkflowId = null;
@@ -1499,10 +1912,22 @@ class FullSyllabusAutomationService {
               cp.replacementCount = Number(cp.replacementCount || 0) + passRep;
               cp.topUpRounds = Number(cp.topUpRounds || 0) + passTopUpRounds;
               cp.failureCategory = null;
+              cp.errorType = null;
+              cp.errorSummary = null;
+              cp.recoveryAvailable = false;
               cp.pendingCount = Math.max(0, cp.targetCount - cp.stagedCount);
               cp.apiResponseStatus = '200 OK';
               cp.durationMs = Date.now() - attemptStartMs;
-              cp.activeModel = String((genStage?.outputSummary as any)?.model || (defaults as any)?.model || 'gemini-3.5-flash-lite');
+              cp.activeModel = String(
+                (genStage?.outputSummary as any)?.model ||
+                  (defaults as any)?.model ||
+                  providerMeta.model
+              );
+              cp.provider = String((genStage?.outputSummary as any)?.executingProvider || providerMeta.provider);
+              cp.executionStageKey = String((genStage?.outputSummary as any)?.stageExecutionId || providerMeta.stageKey);
+              cp.endpoint = (genStage?.outputSummary as any)?.endpoint || providerMeta.endpoint || null;
+              cp.requestId = (genStage?.outputSummary as any)?.requestId || cp.requestId || null;
+              cp.fallbackProvider = (genStage?.outputSummary as any)?.fallbackProvider ?? null;
               cp.nextRetryStatus = null;
               cp.lastCheckpointAt = new Date().toISOString();
               cp.updatedAt = cp.lastCheckpointAt;
@@ -1511,6 +1936,7 @@ class FullSyllabusAutomationService {
               const batchFullyFilled = cp.stagedCount >= cp.targetCount;
               cp.status = batchFullyFilled ? 'completed' : 'partial';
               cp.phaseStatus = batchFullyFilled ? 'Completed' : 'Partially Completed';
+              cp.checkpointState = batchFullyFilled ? 'BATCH_COMPLETED' : 'QUESTIONS_SAVED';
               passSucceeded = true;
 
               const agg = aggregateFromCheckpoints();
@@ -1522,9 +1948,19 @@ class FullSyllabusAutomationService {
                      mcqs_staged = $5,
                      staged_question_ids_json = $6::jsonb,
                      batch_checkpoints_json = $7::jsonb,
+                     last_checkpoint_state = $8,
                      updated_at = CURRENT_TIMESTAMP
                  WHERE task_id = $1`,
-                [taskId, agg.doneBatches, agg.gen, agg.ver, agg.stg, JSON.stringify(agg.allStagedIds), JSON.stringify(checkpoints)]
+                [
+                  taskId,
+                  agg.doneBatches,
+                  agg.gen,
+                  agg.ver,
+                  agg.stg,
+                  JSON.stringify(agg.allStagedIds),
+                  JSON.stringify(checkpoints),
+                  cp.checkpointState,
+                ]
               );
               await this.recomputeJobAggregates(jobId);
 
@@ -1549,23 +1985,71 @@ class FullSyllabusAutomationService {
                       ? `Regenerating ONLY the missing ${stillMissing} question(s)...`
                       : 'Preserving partial batch checkpoint.'
                   }`,
-                  { standardNumber: stdNum, unitNumber: unitNum, lessonTitle, agentName: 'MCQ Generation Agent', stageKey: 'gemini_mcq_generator' }
+                  { standardNumber: stdNum, unitNumber: unitNum, lessonTitle, agentName: providerMeta.agentName, stageKey: providerMeta.stageKey }
                 );
                 await this.broadcastLatest(jobId, 'task.batch_partial');
               }
               break;
             } else {
               const failedStage = finalSnap.stages.find((s) => s.status === 'FAILED');
+              const timedOutStage = finalSnap.stages.find(
+                (s) =>
+                  /timed?\s*out|504|execution ceiling|idle timeout/i.test(String(s.currentOperation || '')) ||
+                  (Array.isArray(s.logs) &&
+                    s.logs.some((l) => /timed?\s*out|504|execution ceiling|idle timeout/i.test(String(l.message || ''))))
+              );
+              const overloadedStage = finalSnap.stages.find(
+                (s) =>
+                  /\b503\b|overloaded|high demand|\b429\b|rate.?limit/i.test(String(s.currentOperation || '')) ||
+                  (Array.isArray(s.logs) &&
+                    s.logs.some((l) => /\b503\b|overloaded|high demand|\b429\b|rate.?limit/i.test(String(l.message || ''))))
+              );
+              const rawReason = failedStage?.errorMessage || finalSnap.rejectionReason || '';
+              const isTimeoutOrCeiling =
+                /timed?\s*out|504|execution ceiling|idle timeout/i.test(rawReason) || Boolean(timedOutStage);
               const errMsg =
-                failedStage?.errorMessage ||
-                finalSnap.rejectionReason ||
-                `Batch ${cp.batchNumber} workflow ended with status "${finalSnap.status}"`;
-              throw new Error(errMsg);
+                rawReason ||
+                (overloadedStage
+                  ? `Batch ${cp.batchNumber} encountered ${providerMeta.agentName} overload/rate-limit during ${overloadedStage.name || overloadedStage.key} — checkpoint preserved, safe to retry`
+                  : isTimeoutOrCeiling
+                  ? `Batch ${cp.batchNumber} timed out (504) during ${providerMeta.stageKey} (${providerMeta.model}) — checkpoint preserved, safe to resume`
+                  : finalSnap.status === 'stopped'
+                  ? `Batch ${cp.batchNumber} execution lease expired or worker process terminated — checkpoint preserved, safe to resume`
+                  : `Batch ${cp.batchNumber} workflow ended with status "${finalSnap.status}"`);
+              const rawErrStageKey = failedStage?.key || timedOutStage?.key || overloadedStage?.key || providerMeta.stageKey;
+              const effectiveErrStageKey = rawErrStageKey === 'gemini_mcq_generator' ? providerMeta.stageKey : rawErrStageKey;
+              const classifiedStageErr = classifyAutomationError(new Error(errMsg), {
+                workflowStatus: finalSnap.status,
+                stageKey: effectiveErrStageKey,
+                provider: providerMeta.provider,
+                workerTerminated: finalSnap.status === 'stopped' && !isTimeoutOrCeiling && !overloadedStage && !ctrl.stopRequested,
+                adminStopped: ctrl.stopRequested,
+              });
+              const wrappedErr: any = new Error(errMsg);
+              wrappedErr.errorType = classifiedStageErr.errorType;
+              wrappedErr.stageKey = effectiveErrStageKey;
+              wrappedErr.provider = providerMeta.provider;
+              wrappedErr.modelUsed =
+                (failedStage?.outputSummary as any)?.model ||
+                cp.activeModel ||
+                providerMeta.model;
+              wrappedErr.workflowStatus = finalSnap.status;
+              throw wrappedErr;
             }
           } catch (err: any) {
             lastBatchErr = err?.message || String(err);
             cp.durationMs = Date.now() - attemptStartMs;
-            cp.failureCategory = classifyFailureCategory(err);
+            cp.provider = providerMeta.provider;
+            cp.executionStageKey = providerMeta.stageKey;
+            cp.failureCategory = classifyFailureCategory(err, err?.stageKey || providerMeta.stageKey, providerMeta.provider);
+            const classifiedErr = classifyAutomationError(err, {
+              workflowStatus: err?.workflowStatus,
+              stageKey: err?.stageKey || providerMeta.stageKey,
+              provider: providerMeta.provider,
+            });
+            cp.errorType = classifiedErr.errorType;
+            cp.errorSummary = classifiedErr.userMessage;
+            cp.recoveryAvailable = classifiedErr.recoveryAvailable;
             // Check timeout/504 BEFORE 500 and use word boundaries so "45000ms" never misclassifies as 500
             cp.apiResponseStatus = /timed out|timeout|ETIMEDOUT|\b504\b/i.test(lastBatchErr)
               ? '504 TIMEOUT'
@@ -1577,6 +2061,10 @@ class FullSyllabusAutomationService {
               ? '502 BAD_GATEWAY'
               : /\b500\b|internal server error/i.test(lastBatchErr)
               ? '500 SERVER_ERROR'
+              : classifiedErr.errorType === 'WORKER_STOPPED'
+              ? 'WORKER_STOPPED'
+              : classifiedErr.errorType === 'DATABASE_SAVE_FAILED'
+              ? 'DB_ERROR'
               : 'ERROR';
 
             if (
@@ -1588,21 +2076,74 @@ class FullSyllabusAutomationService {
               break;
             }
 
-            const isPermanentAuthOrSafety =
-              /invalid api key|api key not valid|missing.*api key|safety|prohibited_content|permission_denied|\b401\b|\b403\b/i.test(
+            const isPermanentNonRetryable =
+              err?.retryable === false ||
+              /invalid api key|api key not valid|missing.*api key|safety|prohibited_content|permission_denied|invalid_argument|bad request|malformed request|unsupported model|invalid gemini model|invalid model name|\b400\b|\b401\b|\b403\b/i.test(
                 lastBatchErr
               );
             const isRecoverable =
-              !isPermanentAuthOrSafety &&
-              /\b429\b|rate.?limit|timeout|timed out|ECONNRESET|ETIMEDOUT|\b504\b|\b503\b|\b502\b|\b500\b|overloaded|empty content|invalid json|truncated|0 valid questions|did not return any valid questions/i.test(
+              !isPermanentNonRetryable &&
+              /\b429\b|rate.?limit|timeout|timed out|ECONNRESET|ETIMEDOUT|\b504\b|\b503\b|\b502\b|\b500\b|overloaded|high demand|service unavailable|deadlock|serialization failure|empty content|invalid json|truncated|0 valid questions|did not return any valid questions/i.test(
                 lastBatchErr
               );
 
-            if (isRecoverable && attempt < maxAttemptsThisPass && !ctrl.stopRequested) {
-              const jitter = Math.floor(Math.random() * 600);
-              const backoffMs = Math.min(12000, 1500 * Math.pow(2, attempt - 1) + jitter);
+            const extractedHttpStatus =
+              Number(err?.statusCode || err?.status || 0) ||
+              (/\b503\b|overloaded|high demand/i.test(lastBatchErr)
+                ? 503
+                : /\b429\b|rate.?limit|quota/i.test(lastBatchErr)
+                ? 429
+                : /\b504\b|timed?\s*out/i.test(lastBatchErr)
+                ? 504
+                : /\b502\b/i.test(lastBatchErr)
+                ? 502
+                : /\b500\b/i.test(lastBatchErr)
+                ? 500
+                : /\b401\b/i.test(lastBatchErr)
+                ? 401
+                : /\b403\b/i.test(lastBatchErr)
+                ? 403
+                : /\b400\b/i.test(lastBatchErr)
+                ? 400
+                : null);
+            const retryAfterSecMatch = lastBatchErr.match(/retry[- ]after[:\s=]+(\d+(?:\.\d+)?)/i);
+            const retryAfterSeconds =
+              typeof err?.retryAfterSeconds === 'number' && err.retryAfterSeconds > 0
+                ? err.retryAfterSeconds
+                : retryAfterSecMatch
+                ? Math.ceil(Number(retryAfterSecMatch[1]))
+                : undefined;
+            const modelForLog = String(
+              err?.modelUsed ||
+                (cp.activeModel && !/^gemini/i.test(cp.activeModel) ? cp.activeModel : null) ||
+                (providerMeta.provider === 'gemini' ? cp.activeModel : null) ||
+                (defaults as any)?.model ||
+                providerMeta.model
+            );
+            cp.lastHttpStatus = extractedHttpStatus;
+            cp.activeModel = modelForLog;
+
+            const remainingRetryBudgetMs = maxRetryDurationMs - (Date.now() - batchRetryWindowStartedAt);
+
+            if (
+              isRecoverable &&
+              attempt < maxAttemptsThisPass &&
+              remainingRetryBudgetMs > 500 &&
+              !ctrl.stopRequested
+            ) {
+              const baseBackoffMs =
+                batchRetryScheduleMs[attempt - 1] ?? batchRetryScheduleMs[batchRetryScheduleMs.length - 1] ?? 40_000;
+              const backoffMs = GeminiRetryService.computeRetryDelayMs(
+                baseBackoffMs,
+                retryAfterSeconds,
+                remainingRetryBudgetMs
+              );
+              const nextRetryAtIso = new Date(Date.now() + backoffMs).toISOString();
               cp.status = 'retrying';
-              cp.nextRetryStatus = `Retrying in ${Math.round(backoffMs / 1000)}s (attempt ${attempt + 1}/${maxAttemptsThisPass})`;
+              cp.retryDelayMs = backoffMs;
+              cp.nextRetryAt = nextRetryAtIso;
+              cp.maxRetryAttempts = maxAttemptsThisPass;
+              cp.nextRetryStatus = `Retrying attempt ${attempt + 1}/${maxAttemptsThisPass} in ${Math.max(1, Math.ceil(backoffMs / 1000))}s (HTTP ${extractedHttpStatus || 'ERR'} • ${modelForLog})`;
               cp.errorMessage = lastBatchErr.slice(0, 500);
               cp.updatedAt = new Date().toISOString();
               await pool
@@ -1613,20 +2154,36 @@ class FullSyllabusAutomationService {
                        error_details = $3,
                        updated_at = CURRENT_TIMESTAMP
                    WHERE task_id = $1`,
-                  [taskId, JSON.stringify(checkpoints), `Retrying Batch ${cp.batchNumber}/${totalBatches}: ${lastBatchErr}`.slice(0, 1000)]
+                  [taskId, JSON.stringify(checkpoints), `Retrying Batch ${cp.batchNumber}/${totalBatches} (HTTP ${extractedHttpStatus || 'ERR'}, model ${modelForLog}, delay ${Math.round(backoffMs / 1000)}s): ${lastBatchErr}`.slice(0, 1000)]
                 )
                 .catch(() => {});
               await this.appendLog(
                 jobId,
                 taskId,
                 'warn',
-                `Recoverable error on Batch ${cp.batchNumber}/${totalBatches} (attempt ${attempt}/${maxAttemptsThisPass}): ${lastBatchErr.slice(0, 180)}. Retrying in ${backoffMs}ms...`,
-                { standardNumber: stdNum, unitNumber: unitNum, lessonTitle }
+                `Transient HTTP ${extractedHttpStatus || 'ERR'} on Batch ${cp.batchNumber}/${totalBatches} (model="${modelForLog}", attempt ${attempt}/${maxAttemptsThisPass}, retryDelay=${backoffMs}ms${retryAfterSeconds ? `, Retry-After=${retryAfterSeconds}s` : ''}): ${lastBatchErr.slice(0, 180)}`,
+                {
+                  standardNumber: stdNum,
+                  unitNumber: unitNum,
+                  lessonTitle,
+                  metadata: {
+                    httpStatus: extractedHttpStatus,
+                    model: modelForLog,
+                    retryDelayMs: backoffMs,
+                    retryAfterSeconds: retryAfterSeconds ?? null,
+                    attempt,
+                    maxAttempts: maxAttemptsThisPass,
+                    nextRetryAt: nextRetryAtIso,
+                  },
+                }
               );
               await this.broadcastLatest(jobId, 'task.batch_retrying');
               await new Promise((r) => setTimeout(r, backoffMs));
               continue;
             }
+            console.error(
+              `[FullSyllabusAutomation] Batch ${cp.batchNumber}/${totalBatches} exhausted/non-retryable: HTTP=${extractedHttpStatus || 'ERR'} Model="${modelForLog}" Attempt=${attempt}/${maxAttemptsThisPass} Error="${lastBatchErr.slice(0, 260)}"`
+            );
             break;
           }
         }
@@ -1701,6 +2258,10 @@ class FullSyllabusAutomationService {
       if (interBatchDelayMs > 0 && i < checkpoints.length - 1 && !ctrl.stopRequested && !ctrl.pauseRequested) {
         await new Promise((r) => setTimeout(r, interBatchDelayMs));
       }
+      } finally {
+        this.activeBatchLocks.delete(batchLockKey);
+        await this.releaseTaskLease(taskId, this.workerId);
+      }
     }
 
     // All batches processed — mark 'completed' ONLY when target is reached; otherwise 'partially_completed'
@@ -1764,10 +2325,29 @@ class FullSyllabusAutomationService {
   private async waitForChildWorkflowTerminal(
     workflowId: string,
     ctrl: ActiveJobController,
-    timeoutMs = 10 * 60 * 1000
+    options?: {
+      taskId?: string;
+      batchCheckpoint?: AutomationBatchCheckpoint;
+      checkpoints?: AutomationBatchCheckpoint[];
+      idleTimeoutMs?: number;
+      maxDurationMs?: number;
+    }
   ): Promise<WorkflowRunSnapshot | null> {
+    const envIdle = Number(process.env.AUTOMATION_WORKFLOW_IDLE_TIMEOUT_MS);
+    const envMax = Number(process.env.AUTOMATION_WORKFLOW_MAX_DURATION_MS);
+    const idleTimeoutMs =
+      options?.idleTimeoutMs ??
+      (Number.isFinite(envIdle) && envIdle >= 10_000 ? envIdle : 5 * 60 * 1000);
+    const maxDurationMs =
+      options?.maxDurationMs ??
+      (Number.isFinite(envMax) && envMax >= 30_000 ? envMax : 20 * 60 * 1000);
+
     const start = Date.now();
-    while (Date.now() - start < timeoutMs) {
+    let lastActivityMs = start;
+    let lastObservedUpdatedAt = '';
+    let lastHeartbeatDbWriteMs = 0;
+
+    while (Date.now() - start < maxDurationMs) {
       if (ctrl.stopRequested) {
         await aiWorkflowOrchestratorService.stopWorkflow(workflowId, 'Stopped by Full Syllabus Automation').catch(() => {});
       }
@@ -1775,9 +2355,45 @@ class FullSyllabusAutomationService {
       if (snap && ['awaiting_approval', 'completed', 'failed', 'stopped', 'rejected'].includes(snap.status)) {
         return snap;
       }
+
+      const now = Date.now();
+      const observedUpdatedAt = String(snap?.updatedAt || '');
+      if (observedUpdatedAt && observedUpdatedAt !== lastObservedUpdatedAt) {
+        lastObservedUpdatedAt = observedUpdatedAt;
+        lastActivityMs = now;
+      }
+
+      // Refresh worker heartbeat & renew PostgreSQL execution lease every 15s while child workflow is progressing
+      if (options?.taskId && now - lastHeartbeatDbWriteMs >= 15_000) {
+        lastHeartbeatDbWriteMs = now;
+        const hbIso = new Date(now).toISOString();
+        if (options.batchCheckpoint) {
+          options.batchCheckpoint.lastHeartbeatAt = hbIso;
+          options.batchCheckpoint.workerId = this.workerId;
+          options.batchCheckpoint.leaseExpiresAt = new Date(now + 90_000).toISOString();
+        }
+        await this.renewTaskLease(options.taskId, this.workerId, 90_000).catch(() => {});
+      }
+
+      if (now - lastActivityMs >= idleTimeoutMs) {
+        await aiWorkflowOrchestratorService
+          .stopWorkflow(
+            workflowId,
+            `Lesson workflow idle timeout: no worker heartbeat for ${Math.round(idleTimeoutMs / 1000)}s`
+          )
+          .catch(() => {});
+        return await aiWorkflowOrchestratorService.getWorkflow(workflowId);
+      }
+
       await new Promise((r) => setTimeout(r, 250));
     }
-    await aiWorkflowOrchestratorService.stopWorkflow(workflowId, 'Lesson workflow timed out').catch(() => {});
+
+    await aiWorkflowOrchestratorService
+      .stopWorkflow(
+        workflowId,
+        `Lesson workflow exceeded max execution ceiling (${Math.round(maxDurationMs / 1000)}s)`
+      )
+      .catch(() => {});
     return await aiWorkflowOrchestratorService.getWorkflow(workflowId);
   }
 
@@ -1910,6 +2526,54 @@ class FullSyllabusAutomationService {
   }
 
   /**
+   * Sets the terminal job status once every lesson task has finished (completed, partially
+   * completed, failed, or skipped). Shared by the sequential runner and isolated lesson recovery
+   * so a retry never leaves the job stuck in `running`. Never overrides paused/stopped.
+   */
+  private async finalizeJobIfSettled(jobId: string): Promise<boolean> {
+    const openRes = await pool.query(
+      `SELECT COUNT(*)::int AS open_count
+       FROM automation_lesson_tasks
+       WHERE job_id = $1
+         AND status IN ('pending', 'recovering', 'resuming', 'processing', 'verifying', 'retrying', 'waiting')`,
+      [jobId]
+    );
+    if (Number(openRes.rows[0]?.open_count || 0) > 0) return false;
+
+    await this.recomputeJobAggregates(jobId);
+    const countsRes = await pool.query(
+      `SELECT failed_lessons FROM automation_jobs WHERE job_id = $1`,
+      [jobId]
+    );
+    const failedCnt = Number(countsRes.rows[0]?.failed_lessons || 0);
+    const finalStatus: AutomationJobStatus = failedCnt > 0 ? 'completed_with_errors' : 'completed';
+    const updated = await pool.query(
+      `UPDATE automation_jobs
+       SET status = $2,
+           current_agent = 'Admin Review & Approval',
+           current_stage = 'admin_review',
+           completed_at = CURRENT_TIMESTAMP,
+           updated_at = CURRENT_TIMESTAMP
+       WHERE job_id = $1 AND status = 'running'
+       RETURNING job_id`,
+      [jobId, finalStatus]
+    );
+    if (updated.rows.length === 0) return false; // paused/stopped/queued — leave untouched
+
+    await this.appendLog(
+      jobId,
+      null,
+      failedCnt > 0 ? 'warn' : 'success',
+      failedCnt > 0
+        ? `Full Syllabus Automation finished with ${failedCnt} failed lesson(s). Retry failed lessons or review staged MCQs.`
+        : `Full Syllabus Automation completed! All lessons generated, verified, deduplicated, and staged in PostgreSQL for Admin Review (0 auto-published).`,
+      {}
+    );
+    await this.broadcastLatest(jobId, 'job.completed');
+    return true;
+  }
+
+  /**
    * Pause: finishes the currently executing safe operation and pauses before starting the next lesson.
    */
   async pauseJob(jobId: string): Promise<AutomationJobSnapshot> {
@@ -2011,8 +2675,107 @@ class FullSyllabusAutomationService {
   }
 
   /**
-   * Retry Failed Batch: retries ONLY failed batch(es) within a lesson task,
-   * preserving all already-completed batches and their staged MCQs.
+   * Executes ONLY the specified single lesson task in complete isolation.
+   * Never restarts completed lessons, Unit 1/2, or other pending lessons, and uses
+   * `activeLessonLocks` to prevent duplicate concurrent executions on repeated clicks.
+   */
+  private async launchIsolatedSingleTaskRecovery(
+    jobId: string,
+    taskId: string,
+    adminUser: string,
+    hooks?: FullSyllabusExecutionHooks
+  ): Promise<AutomationJobSnapshot> {
+    const lockKey = `${jobId}:${taskId}`;
+    if (this.activeLessonLocks.has(lockKey)) {
+      throw new Error('Recovery is already running for this lesson. Please wait for it to finish.');
+    }
+
+    // Mark ONLY this task as recovering -> resuming (never altering other lessons)
+    await pool.query(
+      `UPDATE automation_lesson_tasks
+       SET status = 'recovering',
+           current_agent = 'Recovery Coordinator',
+           updated_at = CURRENT_TIMESTAMP
+       WHERE job_id = $1 AND task_id = $2`,
+      [jobId, taskId]
+    );
+    // Retry re-opens a terminal job, so reflect RUNNING immediately instead of leaving it completed/completed_with_errors.
+    await pool.query(
+      `UPDATE automation_jobs
+       SET status = 'running', updated_at = CURRENT_TIMESTAMP
+       WHERE job_id = $1 AND status IN ('completed', 'completed_with_errors', 'failed')`,
+      [jobId]
+    );
+    await this.recomputeJobAggregates(jobId);
+    await this.broadcastLatest(jobId, 'task.recovering');
+
+    const isolatedCtrl: ActiveJobController = {
+      jobId,
+      pauseRequested: false,
+      stopRequested: false,
+      activeWorkflowId: null,
+      runningPromise: undefined,
+      hooks,
+    };
+
+    const runPromise = (async () => {
+      try {
+        await pool.query(
+          `UPDATE automation_lesson_tasks
+           SET status = 'resuming',
+               current_agent = 'Checkpoint Loader',
+               updated_at = CURRENT_TIMESTAMP
+           WHERE job_id = $1 AND task_id = $2`,
+          [jobId, taskId]
+        );
+        await this.broadcastLatest(jobId, 'task.resuming');
+
+        const freshTaskRes = await pool.query(
+          `SELECT * FROM automation_lesson_tasks WHERE job_id = $1 AND task_id = $2`,
+          [jobId, taskId]
+        );
+        if (freshTaskRes.rows.length === 0) return;
+        await this.executeSingleLessonTask(isolatedCtrl, freshTaskRes.rows[0], adminUser);
+      } catch (err: any) {
+        console.error(`[FullSyllabusAutomation] Isolated recovery error for ${taskId}:`, err?.message || err);
+        await this.appendLog(
+          jobId,
+          taskId,
+          'error',
+          `Isolated lesson recovery failed: ${err?.message || err}`,
+          {}
+        ).catch(() => {});
+        // Keep the task terminal so the job can settle instead of staying stuck in `running`.
+        await pool.query(
+          `UPDATE automation_lesson_tasks
+           SET status = CASE WHEN mcqs_staged > 0 THEN 'partially_completed' ELSE 'failed' END,
+               error_details = $3,
+               updated_at = CURRENT_TIMESTAMP
+           WHERE job_id = $1 AND task_id = $2
+             AND status IN ('pending', 'recovering', 'resuming', 'processing', 'verifying', 'retrying', 'waiting')`,
+          [jobId, taskId, `Isolated lesson recovery failed: ${err?.message || err}`.slice(0, 1000)]
+        ).catch(() => {});
+      } finally {
+        await this.recomputeJobAggregates(jobId).catch(() => {});
+        await this.finalizeJobIfSettled(jobId).catch(() => {});
+        await this.broadcastLatest(jobId, 'task.recovery_finished').catch(() => {});
+      }
+    })();
+
+    isolatedCtrl.runningPromise = runPromise;
+    // Allow tests to await completion cleanly while HTTP requests return immediately
+    if ((hooks as any)?.awaitSingleTask) {
+      await runPromise;
+    }
+
+    const snap = await this.getJobSnapshot(jobId);
+    if (!snap) throw new Error(`Automation job "${jobId}" not found.`);
+    return snap;
+  }
+
+  /**
+   * Retry Failed Batch: retries ONLY failed batch(es) within the selected lesson task,
+   * preserving all already-completed batches and never affecting any other lesson.
    */
   async retryFailedBatch(
     jobId: string,
@@ -2032,6 +2795,9 @@ class FullSyllabusAutomationService {
       throw new Error('Specified lesson task was not found in this automation job.');
     }
     const row = res.rows[0];
+    if (row.status === 'completed') {
+      throw new Error(`Lesson "${row.lesson_title}" is already completed and cannot be reset.`);
+    }
     const checkpoints: AutomationBatchCheckpoint[] = Array.isArray(row.batch_checkpoints_json)
       ? row.batch_checkpoints_json
       : [];
@@ -2044,7 +2810,7 @@ class FullSyllabusAutomationService {
         return {
           ...cp,
           status: 'pending' as const,
-          nextRetryStatus: 'Queued for batch retry',
+          nextRetryStatus: 'Recovering failed batch from last checkpoint',
           errorMessage: null,
           updatedAt: new Date().toISOString(),
         };
@@ -2062,10 +2828,10 @@ class FullSyllabusAutomationService {
 
     await pool.query(
       `UPDATE automation_lesson_tasks
-       SET status = 'pending',
+       SET status = 'recovering',
            retry_count = retry_count + 1,
            error_details = NULL,
-           current_agent = NULL,
+           current_agent = 'Recovery Coordinator',
            current_stage = NULL,
            batch_checkpoints_json = $3::jsonb,
            updated_at = CURRENT_TIMESTAMP
@@ -2078,18 +2844,17 @@ class FullSyllabusAutomationService {
       taskId,
       'info',
       batchNumber != null
-        ? `Queued Batch #${batchNumber} of lesson "${row.lesson_title}" for independent retry (completed batches preserved).`
-        : `Queued ${resetCount || 1} failed batch(es) of lesson "${row.lesson_title}" for independent retry (completed batches preserved).`,
+        ? `Resuming ONLY Failed Batch #${batchNumber} of lesson "${row.lesson_title}" from saved checkpoint (other lessons & completed batches untouched).`
+        : `Resuming ONLY failed batch(es) of lesson "${row.lesson_title}" from saved checkpoint (other lessons untouched).`,
       {}
     );
 
-    await this.recomputeJobAggregates(jobId);
-    return await this.resumeJob(jobId, adminUser, hooks);
+    return await this.launchIsolatedSingleTaskRecovery(jobId, taskId, adminUser, hooks);
   }
 
   /**
-   * Resume Lesson Task: resumes an interrupted, failed, or partially completed lesson
-   * from its exact last saved batch checkpoint without touching completed batches.
+   * Resume Lesson Task: resumes ONLY the selected interrupted/failed/partial lesson
+   * from its exact last saved batch checkpoint without touching any other lesson.
    */
   async resumeLessonTask(
     jobId: string,
@@ -2126,10 +2891,10 @@ class FullSyllabusAutomationService {
 
     await pool.query(
       `UPDATE automation_lesson_tasks
-       SET status = 'pending',
+       SET status = 'recovering',
            retry_count = retry_count + 1,
            error_details = NULL,
-           current_agent = NULL,
+           current_agent = 'Recovery Coordinator',
            current_stage = NULL,
            batch_checkpoints_json = $3::jsonb,
            updated_at = CURRENT_TIMESTAMP
@@ -2141,17 +2906,17 @@ class FullSyllabusAutomationService {
       jobId,
       taskId,
       'info',
-      `Resuming lesson "${row.lesson_title}" from last saved checkpoint (completed batches preserved).`,
+      `Resuming ONLY lesson "${row.lesson_title}" from last saved checkpoint (completed batches & other lessons preserved).`,
       {}
     );
 
-    await this.recomputeJobAggregates(jobId);
-    return await this.resumeJob(jobId, adminUser, hooks);
+    return await this.launchIsolatedSingleTaskRecovery(jobId, taskId, adminUser, hooks);
   }
 
   /**
-   * Retry Failed Lesson: retries ONLY a specific failed/partial lesson (or all failed/partial lessons in the job),
-   * never touching already-completed lessons or already-completed batches within a lesson.
+   * Retry Failed Lesson: when `taskId` is provided, retries ONLY that single failed/partial lesson
+   * in complete isolation (never restarting other lessons). When `taskId` is omitted, queues all
+   * failed lessons and resumes the job loop.
    */
   async retryFailedLesson(
     jobId: string,
@@ -2191,7 +2956,7 @@ class FullSyllabusAutomationService {
         : [];
       await pool.query(
         `UPDATE automation_lesson_tasks
-         SET status = 'pending',
+         SET status = $4,
              retry_count = retry_count + 1,
              error_details = NULL,
              current_agent = NULL,
@@ -2199,7 +2964,7 @@ class FullSyllabusAutomationService {
              batch_checkpoints_json = $3::jsonb,
              updated_at = CURRENT_TIMESTAMP
          WHERE job_id = $1 AND task_id = $2`,
-        [jobId, row.task_id, JSON.stringify(checkpoints)]
+        [jobId, row.task_id, JSON.stringify(checkpoints), taskId ? 'recovering' : 'pending']
       );
     }
 
@@ -2208,10 +2973,14 @@ class FullSyllabusAutomationService {
       taskId ?? null,
       'info',
       taskId
-        ? `Queued failed lesson "${targetRes.rows[0].lesson_title}" for independent retry (completed batches preserved).`
+        ? `Retrying ONLY failed lesson "${targetRes.rows[0].lesson_title}" from last safe checkpoint (other lessons untouched).`
         : `Queued ${targetRes.rows.length} failed lesson(s) for independent retry (completed lessons & batches preserved).`,
       {}
     );
+
+    if (taskId) {
+      return await this.launchIsolatedSingleTaskRecovery(jobId, taskId, adminUser, hooks);
+    }
 
     await this.recomputeJobAggregates(jobId);
     return await this.resumeJob(jobId, adminUser, hooks);
@@ -2313,6 +3082,10 @@ class FullSyllabusAutomationService {
         mcqsStaged: Number(t.mcqs_staged || 0),
         stagedQuestionIds: Array.isArray(t.staged_question_ids_json) ? t.staged_question_ids_json.map(Number) : [],
         retryCount: Number(t.retry_count || 0),
+        workerId: t.worker_id ? String(t.worker_id) : null,
+        leaseExpiresAt: t.lease_expires_at ? new Date(t.lease_expires_at).toISOString() : null,
+        lastHeartbeatAt: t.last_heartbeat_at ? new Date(t.last_heartbeat_at).toISOString() : null,
+        lastCheckpointState: t.last_checkpoint_state ? (String(t.last_checkpoint_state) as BatchCheckpointState) : null,
         startedAt: t.started_at ? new Date(t.started_at).toISOString() : null,
         completedAt: t.completed_at ? new Date(t.completed_at).toISOString() : null,
         errorDetails: t.error_details ? String(t.error_details) : null,
@@ -2523,14 +3296,15 @@ class FullSyllabusAutomationService {
       lessonTitle?: string | null;
       agentName?: string | null;
       stageKey?: string | null;
+      metadata?: Record<string, unknown> | null;
     }
   ): Promise<void> {
     await pool
       .query(
         `INSERT INTO automation_execution_logs (
-           job_id, task_id, level, standard_number, unit_number, lesson_title, agent_name, stage_key, message
+           job_id, task_id, level, standard_number, unit_number, lesson_title, agent_name, stage_key, message, metadata_json
          )
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb)`,
         [
           jobId,
           taskId,
@@ -2541,6 +3315,7 @@ class FullSyllabusAutomationService {
           meta.agentName ?? null,
           meta.stageKey ?? null,
           message,
+          JSON.stringify(meta.metadata ?? {}),
         ]
       )
       .catch(() => {});

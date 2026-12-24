@@ -49,6 +49,7 @@ export type AdminSectionType =
   | 'claude'
   | 'ai-agent-workflow'
   | 'ai-aspirant-orbit'
+  | 'elite-mcq-skill'
   | 'dashboard-view';
 
 export type AnalyticsTabType =
@@ -471,11 +472,11 @@ export const AdminSidebar: React.FC<AdminSidebarProps> = ({
                   type="button"
                   className={`nav-tree-btn ${isItemActive('/admin/ai-private-hub') ? 'active' : ''}`}
                   onClick={() => handleNavClick('/admin/ai-private-hub')}
-                  title="AI Private Hub (Claude & Gemini)"
+                  title="AI Private Hub (Claude, Gemini, Ollama & NVIDIA Nemotron)"
                 >
                   <Cpu size={17} className="btn-lead-icon" />
                   <span className="btn-label-text">AI Private Hub</span>
-                  <span className="btn-tag purple">AI Dual</span>
+                  <span className="btn-tag purple">AI Hub</span>
                 </button>
               </li>
               <li>
@@ -500,6 +501,18 @@ export const AdminSidebar: React.FC<AdminSidebarProps> = ({
                   <Orbit size={17} className="btn-lead-icon" />
                   <span className="btn-label-text">AI Assistant Orbit</span>
                   <span className="btn-tag purple">3D</span>
+                </button>
+              </li>
+              <li>
+                <button
+                  type="button"
+                  className={`nav-tree-btn ${isItemActive('/admin/elite-mcq-skill') ? 'active' : ''}`}
+                  onClick={() => handleNavClick('/admin/elite-mcq-skill')}
+                  title="TNPSC Elite Question Intelligence & Generation Skill (Unified Multi-Provider)"
+                >
+                  <Cpu size={17} className="btn-lead-icon" />
+                  <span className="btn-label-text">TNPSC Elite MCQ Skill</span>
+                  <span className="btn-tag green">Nemotron</span>
                 </button>
               </li>
             </ul>

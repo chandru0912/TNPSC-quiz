@@ -11,6 +11,7 @@ import {
   computeNormalizedQuestionHash,
 } from './questionValidator';
 import { invalidateCachePrefix } from '../utils/cache';
+import { invalidateQuestionCountCaches } from './questionCountService';
 
 let schemaEnsured = false;
 
@@ -478,7 +479,7 @@ export async function stageSessionQuestionsSequentially(
     );
 
     if (anyNewlyInserted) {
-      invalidateCachePrefix('metrics:questions:');
+      invalidateQuestionCountCaches();
     }
 
     const insertedIds = results

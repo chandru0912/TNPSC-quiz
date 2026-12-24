@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import pool from '../db';
 import { AIProviderFactory } from './ai/ai-provider.factory';
 import { IAIProvider } from './ai/ai-provider.interface';
+import { TamilSyllabusSpellChecker, FOREIGN_SCRIPT_IN_TAMIL_REGEX } from './TamilSyllabusSpellChecker';
 
 /**
  * Study Materials Global Language Translation Engine (English <-> Tamil)
@@ -35,12 +36,17 @@ export interface StudyMaterialTranslationResult {
 }
 
 const MAX_ITEMS_PER_REQUEST = 150;
-const SHORT_BATCH_SIZE = 12;
+const SHORT_BATCH_SIZE = 10;
 const SPLIT_BATCH_SIZE = 3;
-const MAX_CONCURRENCY = 3;
+const MAX_CONCURRENCY = 2;
+const TRANSIENT_MAX_RETRIES = 3;
 const LONG_MARKDOWN_THRESHOLD = 1600;
-const AI_TIMEOUT_MS = Number(process.env.TRANSLATION_TIMEOUT_MS) || 35000;
+const AI_TIMEOUT_MS = Number(process.env.TRANSLATION_TIMEOUT_MS) || 60000;
 const MEMORY_CACHE_MAX_ENTRIES = 10000;
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 const TAMIL_CHAR_REGEX = /[\u0B80-\u0BFF]/;
 const LATIN_WORD_REGEX = /[A-Za-z]{2,}/;
@@ -88,6 +94,10 @@ export async function ensureStudyMaterialTranslationSchema(): Promise<void> {
     });
   }
   await schemaEnsuredPromise;
+}
+
+export function clearStudyMaterialsTranslationCache(): void {
+  memoryCache.clear();
 }
 
 function getMemoryCached(cacheKey: string): string | null {
@@ -144,6 +154,26 @@ function isRateLimitError(err: any): boolean {
   );
 }
 
+function isTransientError(err: any): boolean {
+  const msg = String(err?.message || '').toLowerCase();
+  return (
+    isRateLimitError(err) ||
+    msg.includes('timeout') ||
+    msg.includes('timed out') ||
+    msg.includes('aborted') ||
+    msg.includes('etimedout') ||
+    msg.includes('econnreset') ||
+    msg.includes('network') ||
+    msg.includes('overloaded') ||
+    msg.includes('unavailable') ||
+    msg.includes('500') ||
+    msg.includes('502') ||
+    msg.includes('503') ||
+    msg.includes('504') ||
+    msg.includes('json')
+  );
+}
+
 function isFatalProviderError(err: any): boolean {
   const msg = String(err?.message || '').toLowerCase();
   return (
@@ -152,6 +182,8 @@ function isFatalProviderError(err: any): boolean {
     msg.includes('insufficient credits') ||
     msg.includes('unpaid invoice') ||
     msg.includes('billing') ||
+    msg.includes('free tier') ||
+    msg.includes('limit: 0') ||
     msg.includes('invalid_api_key') ||
     msg.includes('authentication') ||
     msg.includes('unauthorized') ||
@@ -182,7 +214,7 @@ async function getOrderedConfiguredProviders(): Promise<IAIProvider[]> {
     // Fallback scan below
   }
 
-  for (const name of ['gemini', 'claude', 'openai'] as const) {
+  for (const name of ['nemotron', 'gemini', 'claude', 'openai', 'ollama'] as const) {
     try {
       addIfConfigured(AIProviderFactory.getProvider(name));
     } catch {
@@ -262,6 +294,8 @@ async function callProviderForBatch(
   failed: Set<string>;
   providerName: string;
   modelName: string | null;
+  fatal: boolean;
+  transient: boolean;
 }> {
   const translated = new Map<string, string>();
   const failed = new Set<string>();
@@ -285,7 +319,7 @@ STRICT RULES:
 2. Preserve EVERY item index "i" accurately — translate all ${items.length} items completely without omitting or merging any item.
 3. Preserve exact formatting: Markdown headings (##, ###), bullet lists (-, *), numbered lists, Markdown tables (| col |), bold (**text**), and line breaks.
 4. Preserve all numbers, dates, years, percentages, formulas, chemical symbols, SI units (e.g., cm³, kg/m³, m/s², H₂O, CO₂), and standard abbreviations (TNPSC, VAO, SI, DNA, RNA, RBI, ISRO, Article 21).
-5. Use accurate, natural TNPSC educational Tamil terminology (never conversational slang, never awkward literal transliteration when standard Tamil textbook terms exist).
+5. Use accurate, pure Unicode Tamil (Samacheer Kalvi / TNPSC academic terminology). NEVER output Hindi Devanagari, Chinese/Japanese/Korean Hanzi/Kanji, Vietnamese accented letters, or garbled scripts inside Tamil translations.
 6. For short UI labels/buttons/headings, keep the translation concise so it fits cleanly in UI buttons and badges.
 7. Never translate internal codes or database IDs.
 
@@ -296,7 +330,7 @@ Expected JSON output:
 {"translations":[{"i":0,"text":"translated content here"}]}`;
 
   try {
-    const aiResult = await provider.generateJson<{ translations?: Array<{ i: number; text: string }> }>(
+    const aiResult = await provider.generateJson<Array<{ i: number; text: string }> | { translations?: Array<{ i: number; text: string }> }>(
       prompt,
       {
         systemPrompt:
@@ -309,7 +343,11 @@ Expected JSON output:
       }
     );
 
-    const returned = Array.isArray(aiResult?.translations) ? aiResult.translations : [];
+    const returned = Array.isArray(aiResult)
+      ? aiResult
+      : Array.isArray(aiResult?.translations)
+      ? aiResult.translations
+      : [];
     const byIdx = new Map<number, string>();
     for (const entry of returned) {
       const idx = Number(entry?.i);
@@ -320,10 +358,19 @@ Expected JSON output:
 
     for (let idx = 0; idx < items.length; idx++) {
       const item = items[idx];
-      const tr = byIdx.get(idx);
+      let tr = byIdx.get(idx);
       if (!tr) {
         failed.add(item.hash);
         continue;
+      }
+      if (targetLang === 'ta') {
+        const cleaned = TamilSyllabusSpellChecker.runDeterministicRules(tr);
+        tr = cleaned.correctedText;
+        if (FOREIGN_SCRIPT_IN_TAMIL_REGEX.test(tr)) {
+          console.warn(`[StudyMaterialsTranslation] Rejecting foreign-script contamination in Tamil translation for "${item.text.slice(0, 60)}"`);
+          failed.add(item.hash);
+          continue;
+        }
       }
       // Basic sanity check: ensure Tamil output actually contains Tamil script when translating prose to Tamil
       if (targetLang === 'ta' && LATIN_WORD_REGEX.test(item.text) && !TAMIL_CHAR_REGEX.test(tr) && item.text.length > 6) {
@@ -333,12 +380,15 @@ Expected JSON output:
       translated.set(item.hash, tr);
     }
 
-    return { translated, failed, providerName: provider.name, modelName };
+    return { translated, failed, providerName: provider.name, modelName, fatal: false, transient: false };
   } catch (err: any) {
-    if (isFatalProviderError(err)) {
+    const fatal = isFatalProviderError(err);
+    const rateLimited = !fatal && isRateLimitError(err);
+    const transient = !fatal && isTransientError(err);
+    if (fatal) {
       markProviderCooldown(provider.name, 5 * 60 * 1000, err?.message || 'Auth/Billing error');
-    } else if (isRateLimitError(err)) {
-      markProviderCooldown(provider.name, 30 * 1000, 'Rate limited');
+    } else if (rateLimited) {
+      markProviderCooldown(provider.name, 20 * 1000, 'Rate limited');
     }
 
     console.warn(`[StudyMaterialsTranslation] Provider "${provider.name}" batch failed:`, {
@@ -347,7 +397,7 @@ Expected JSON output:
     });
 
     for (const item of items) failed.add(item.hash);
-    return { translated, failed, providerName: provider.name, modelName };
+    return { translated, failed, providerName: provider.name, modelName, fatal, transient };
   }
 }
 
@@ -372,7 +422,8 @@ async function translateBatchWithFailover(
     if (isProviderInCooldown(provider.name) && providers.some((p) => !isProviderInCooldown(p.name))) {
       continue;
     }
-    const outcome = await callProviderForBatch(provider, remaining, sourceLang, targetLang);
+
+    let outcome = await callProviderForBatch(provider, remaining, sourceLang, targetLang);
     lastProvider = outcome.providerName;
     lastModel = outcome.modelName;
 
@@ -380,23 +431,47 @@ async function translateBatchWithFailover(
       combined.set(hash, text);
     }
     remaining = remaining.filter((item) => !combined.has(item.hash));
-  }
 
-  // Split-batch recovery if a large batch partially failed
-  if (remaining.length > SPLIT_BATCH_SIZE && providers.length > 0) {
-    const activeProvider = providers.find((p) => !isProviderInCooldown(p.name)) || providers[0];
-    const stillMissing: BatchWorkItem[] = [];
-    for (let i = 0; i < remaining.length; i += SPLIT_BATCH_SIZE) {
-      const subBatch = remaining.slice(i, i + SPLIT_BATCH_SIZE);
-      const subOutcome = await callProviderForBatch(activeProvider, subBatch, sourceLang, targetLang);
-      for (const [hash, text] of subOutcome.translated.entries()) {
+    let attempt = 1;
+    while (
+      remaining.length > 0 &&
+      !outcome.fatal &&
+      outcome.transient &&
+      attempt < TRANSIENT_MAX_RETRIES &&
+      !providers.some((p) => p.name !== provider.name && !isProviderInCooldown(p.name))
+    ) {
+      const backoffMs = Math.min(10000, 1200 * Math.pow(2, attempt - 1)) + Math.floor(Math.random() * 350);
+      await delay(backoffMs);
+      attempt++;
+      outcome = await callProviderForBatch(provider, remaining, sourceLang, targetLang);
+      for (const [hash, text] of outcome.translated.entries()) {
         combined.set(hash, text);
       }
-      for (const item of subBatch) {
-        if (!combined.has(item.hash)) stillMissing.push(item);
-      }
+      remaining = remaining.filter((item) => !combined.has(item.hash));
     }
-    remaining = stillMissing;
+
+    if (outcome.fatal) continue;
+
+    // Split-batch failed-only recovery down to SPLIT_BATCH_SIZE then 1 item
+    if (remaining.length > 0) {
+      const subSize = remaining.length > SPLIT_BATCH_SIZE ? SPLIT_BATCH_SIZE : 1;
+      for (let i = 0; i < remaining.length; i += subSize) {
+        const subBatch = remaining.slice(i, i + subSize);
+        const subOutcome = await callProviderForBatch(provider, subBatch, sourceLang, targetLang);
+        for (const [hash, text] of subOutcome.translated.entries()) {
+          combined.set(hash, text);
+        }
+        if (subBatch.length > 1) {
+          for (const single of subBatch.filter((item) => !combined.has(item.hash))) {
+            const singleOutcome = await callProviderForBatch(provider, [single], sourceLang, targetLang);
+            for (const [hash, text] of singleOutcome.translated.entries()) {
+              combined.set(hash, text);
+            }
+          }
+        }
+      }
+      remaining = remaining.filter((item) => !combined.has(item.hash));
+    }
   }
 
   return {
@@ -422,34 +497,42 @@ async function persistTranslations(
   if (rows.length === 0) return;
   try {
     await ensureStudyMaterialTranslationSchema();
-    for (const row of rows) {
-      await pool.query(
-        `INSERT INTO study_material_translations (
-           content_hash, source_lang, target_lang, content_type,
-           source_text, translated_text, provider, model_name,
-           status, retry_count, last_error, updated_at
-         )
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'approved', 0, NULL, NOW())
-         ON CONFLICT (content_hash, target_lang)
-         DO UPDATE SET
-           translated_text = EXCLUDED.translated_text,
-           provider = EXCLUDED.provider,
-           model_name = EXCLUDED.model_name,
-           status = 'approved',
-           last_error = NULL,
-           updated_at = NOW()`,
-        [
-          row.hash,
-          row.sourceLang,
-          row.targetLang,
-          row.type,
-          row.sourceText,
-          row.translatedText,
-          row.providerName,
-          row.modelName,
-        ]
-      );
-    }
+    const hashes = rows.map((r) => r.hash);
+    const srcLangs = rows.map((r) => r.sourceLang);
+    const tgtLangs = rows.map((r) => r.targetLang);
+    const types = rows.map((r) => r.type);
+    const srcTexts = rows.map((r) => r.sourceText);
+    const trTexts = rows.map((r) => r.translatedText);
+    const provs = rows.map((r) => r.providerName);
+    const models = rows.map((r) => r.modelName);
+
+    await pool.query(
+      `INSERT INTO study_material_translations (
+         content_hash, source_lang, target_lang, content_type,
+         source_text, translated_text, provider, model_name,
+         status, retry_count, last_error, updated_at
+       )
+       SELECT
+         t.content_hash, t.source_lang, t.target_lang, t.content_type,
+         t.source_text, t.translated_text, t.provider, t.model_name,
+         'approved', 0, NULL, NOW()
+       FROM UNNEST(
+         $1::text[], $2::text[], $3::text[], $4::text[],
+         $5::text[], $6::text[], $7::text[], $8::text[]
+       ) AS t(
+         content_hash, source_lang, target_lang, content_type,
+         source_text, translated_text, provider, model_name
+       )
+       ON CONFLICT (content_hash, target_lang)
+       DO UPDATE SET
+         translated_text = EXCLUDED.translated_text,
+         provider = EXCLUDED.provider,
+         model_name = EXCLUDED.model_name,
+         status = 'approved',
+         last_error = NULL,
+         updated_at = NOW()`,
+      [hashes, srcLangs, tgtLangs, types, srcTexts, trTexts, provs, models]
+    );
   } catch (err) {
     console.warn('[StudyMaterialsTranslation] Failed to persist translations to PostgreSQL:', err);
   }
@@ -506,6 +589,7 @@ export async function translateStudyMaterialBatch(
   options: {
     targetLang: StudyMaterialLang;
     sourceLang?: StudyMaterialLang;
+    providersOverride?: IAIProvider[];
   }
 ): Promise<StudyMaterialTranslationResult> {
   const targetLang: StudyMaterialLang = options.targetLang === 'en' ? 'en' : 'ta';
@@ -615,7 +699,10 @@ export async function translateStudyMaterialBatch(
 
   // Step 4: Translate truly missing items via AI providers
   if (toTranslate.length > 0) {
-    const providers = await getOrderedConfiguredProviders();
+    const providers =
+      Array.isArray(options.providersOverride) && options.providersOverride.length > 0
+        ? options.providersOverride
+        : await getOrderedConfiguredProviders();
     if (providers.length === 0) {
       for (const entry of toTranslate) {
         for (const k of entry.keys) failedKeys.push(k);

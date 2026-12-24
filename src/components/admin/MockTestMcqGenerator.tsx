@@ -437,7 +437,7 @@ export const MockTestMcqGenerator: React.FC<MockTestMcqGeneratorProps> = ({
     if (availability && availability.totalAvailable < totalQuestions) {
       setFeedback({
         type: 'warning',
-        text: `Only ${availability.totalAvailable} eligible questions match your Question Bank filters, but ${totalQuestions} were requested.`,
+        text: `Only ${availability.totalAvailable} approved question${availability.totalAvailable === 1 ? '' : 's'} are available in the selected category, but ${totalQuestions} were requested.`,
       })
       return
     }

@@ -568,6 +568,7 @@ export async function processAutomaticPdfExtraction(options: {
   materialId?: number;
   retryOnlyFailed?: boolean;
   forceReExtract?: boolean;
+  deferScanned?: boolean;
   onProgress?: (progress: ExtractionProgressUpdate) => void;
   maxDurationMs?: number;
   pageLimit?: number;
@@ -591,6 +592,7 @@ export async function processAutomaticPdfExtraction(options: {
     materialId: inputMatId,
     retryOnlyFailed = false,
     forceReExtract = false,
+    deferScanned = false,
     onProgress,
     maxDurationMs = DEFAULT_MAX_DURATION_MS,
     pageLimit = DEFAULT_PAGE_LIMIT,
@@ -966,6 +968,32 @@ export async function processAutomaticPdfExtraction(options: {
         }
       }
 
+      // Defer genuinely scanned PDFs cleanly when deferScanned is enabled so native textbooks finish rapidly first
+      if (deferScanned && batchStart === 0 && nativeCount === 0 && batchNums.length >= 5) {
+        const nativeInFirstSlice = batchNums.filter((pn) => meaningfulCharCount(rawTextByPage.get(pn) || '') >= 40).length;
+        if (nativeInFirstSlice === 0) {
+          await pool
+            .query(`UPDATE textbooks SET pdf_type = 'SCANNED', total_pages = $2, page_count = $2, updated_at = CURRENT_TIMESTAMP WHERE id = $1`, [textbookId, totalPages])
+            .catch(() => {});
+          await pool
+            .query(`UPDATE pdf_extractions SET pdf_type = 'SCANNED', total_pages = $2, extraction_status = 'PROCESSING', updated_at = CURRENT_TIMESTAMP WHERE id = $1`, [jobId, totalPages])
+            .catch(() => {});
+          return {
+            success: true,
+            pdfType: 'SCANNED',
+            totalPages,
+            nativePagesCount: nativeCount,
+            ocrPagesCount: ocrCount,
+            failedPagesCount: failedCount,
+            extractedPagesCount: nativeCount + ocrCount,
+            status: 'PROCESSING',
+            inProgress: true,
+            nextPage: cursor,
+            remainingPages: Math.max(0, totalPages - (nativeCount + ocrCount)),
+          };
+        }
+      }
+
       const batchRowsToUpsert: any[] = [];
 
       for (const pageNum of batchNums) {
@@ -993,7 +1021,7 @@ export async function processAutomaticPdfExtraction(options: {
           try {
             const shot = await parser.getScreenshot({
               partial: [pageNum],
-              desiredWidth: 1600,
+              desiredWidth: 1200,
               imageBuffer: true,
               imageDataUrl: false,
             });
@@ -1086,6 +1114,7 @@ export async function processAutomaticPdfExtraction(options: {
           fileName,
           standard,
           subject,
+          medium,
           term,
           materialId || null,
           retryCount,
@@ -1106,7 +1135,7 @@ export async function processAutomaticPdfExtraction(options: {
 
       // Single batched multi-row UPSERT for this entire slice (25x fewer DB round-trips)
       if (batchRowsToUpsert.length > 0) {
-        const colsPerRow = 19;
+        const colsPerRow = 20;
         const placeholders: string[] = [];
         const flatParams: any[] = [];
         for (let rIdx = 0; rIdx < batchRowsToUpsert.length; rIdx++) {
@@ -1122,7 +1151,7 @@ export async function processAutomaticPdfExtraction(options: {
             textbook_id, page_number, unit_id, unit_title, lesson_title, topic,
             content, text_length, is_ocr, extraction_method, ocr_confidence,
             extraction_status, extraction_error, file_name, standard, subject,
-            term, material_id, retry_count, processing_timestamp
+            medium, term, material_id, retry_count, processing_timestamp
           ) VALUES ${placeholders.join(', ')}
           ON CONFLICT (textbook_id, page_number) DO UPDATE SET
             unit_id = EXCLUDED.unit_id,
@@ -1139,6 +1168,7 @@ export async function processAutomaticPdfExtraction(options: {
             file_name = EXCLUDED.file_name,
             standard = EXCLUDED.standard,
             subject = EXCLUDED.subject,
+            medium = EXCLUDED.medium,
             term = EXCLUDED.term,
             material_id = EXCLUDED.material_id,
             retry_count = EXCLUDED.retry_count,
@@ -1599,6 +1629,7 @@ export async function getExtractedPages(options: {
  */
 export async function getOverallExtractionOverview(): Promise<{
   totalFiles: number;
+  extractedPdfCount: number;
   totalPages: number;
   extractedPages: number;
   skippedPages: number;
@@ -1607,6 +1638,7 @@ export async function getOverallExtractionOverview(): Promise<{
   nativePages: number;
   ocrPages: number;
   completionPercentage: number;
+  isComplete: boolean;
   statusBreakdown: {
     completed: number;
     partiallyCompleted: number;
@@ -1706,13 +1738,20 @@ export async function getOverallExtractionOverview(): Promise<{
 
   const accountedPages = Math.min(totalPages || extractedPages + skippedPages, extractedPages + skippedPages);
   const pendingPages = Math.max(0, totalPages - accountedPages - failedPages);
-  const knownPagePct = totalPages > 0 ? Math.min(100, Math.round((accountedPages / totalPages) * 100)) : 0;
-  const processedFilesPct = totalFiles > 0 ? Math.round(((countCompleted + countPartial) / totalFiles) * 100) : 0;
-  // Never display misleading high progress (e.g. 75%) when pending PDFs still have unknown total_pages = 0
+  const hasIncompleteWork = failedPages > 0 || pendingPages > 0 || countPending > 0 || countFailed > 0 || (totalPages > 0 && extractedPages + skippedPages < totalPages);
+  const rawPagePct = totalPages > 0 ? Math.min(100, (accountedPages / totalPages) * 100) : 0;
+  // Never round e.g. 26593/26599 (= 99.977%) up to 100% when any failed/pending pages exist
+  const knownPagePct = totalPages <= 0
+    ? 0
+    : hasIncompleteWork
+    ? Math.min(99.9, Math.floor(rawPagePct * 10) / 10)
+    : 100;
+  const processedFilesPct = totalFiles > 0 ? Math.min(hasIncompleteWork ? 99.9 : 100, Math.round(((countCompleted + countPartial) / totalFiles) * 100)) : 0;
   const pct = countPending > 0 ? Math.min(knownPagePct, processedFilesPct) : knownPagePct;
 
   return {
     totalFiles,
+    extractedPdfCount: totalFiles,
     totalPages,
     extractedPages,
     skippedPages,
@@ -1721,6 +1760,7 @@ export async function getOverallExtractionOverview(): Promise<{
     nativePages: Number(row.native_pages || 0),
     ocrPages: Number(row.ocr_pages || 0),
     completionPercentage: pct,
+    isComplete: !hasIncompleteWork && totalFiles > 0 && totalPages > 0,
     statusBreakdown: {
       completed: countCompleted,
       partiallyCompleted: countPartial,

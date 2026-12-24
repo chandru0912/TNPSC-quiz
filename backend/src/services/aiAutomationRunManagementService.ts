@@ -19,6 +19,7 @@ import pool from '../db';
 import { aiWorkflowOrchestratorService } from './aiWorkflowOrchestratorService';
 import { fullSyllabusAutomationService } from './fullSyllabusAutomationService';
 import { invalidateCachePrefix } from '../utils/cache';
+import { invalidateQuestionCountCaches } from './questionCountService';
 
 export type UnifiedRunType = 'full_syllabus' | 'single_lesson';
 
@@ -345,22 +346,9 @@ class AiAutomationRunManagementService {
           }
         }
 
-        // Delete ONLY exclusively-owned `status = 'staging'` questions (NEVER published!)
-        let deletedStagingQuestions = 0;
-        const stagedArr = Array.from(stagedIdsSet);
-        if (stagedArr.length > 0 || childWfIds.length > 0) {
-          const dq = await client.query(
-            `DELETE FROM questions
-             WHERE status = 'staging'
-               AND (
-                 ($1::int[] IS NOT NULL AND id = ANY($1::int[]))
-                 OR ($2::text[] IS NOT NULL AND generation_batch_id = ANY($2::text[]))
-               )
-             RETURNING id`,
-            [stagedArr.length > 0 ? stagedArr : null, childWfIds.length > 0 ? childWfIds : null]
-          );
-          deletedStagingQuestions = dq.rowCount ?? 0;
-        }
+        // DATA-LOSS PREVENTION: Deleting an automation run/history MUST NEVER delete
+        // generated MCQs in the Question Bank (neither staging nor published!).
+        const deletedStagingQuestions = 0;
 
         // Foreign-key-safe deletion order
         await client.query(`DELETE FROM automation_execution_logs WHERE job_id = $1`, [jobId]);
@@ -374,7 +362,7 @@ class AiAutomationRunManagementService {
         }
 
         await client.query('COMMIT');
-        invalidateCachePrefix('metrics:questions:');
+        invalidateQuestionCountCaches();
 
         return {
           ok: true,
@@ -428,24 +416,14 @@ class AiAutomationRunManagementService {
         }
         const exclusiveStagedIds = stagedArr.filter((id: number) => !otherOwnedIds.has(id));
 
-        let deletedStagingQuestions = 0;
-        const dq = await client.query(
-          `DELETE FROM questions
-           WHERE status = 'staging'
-             AND (
-               generation_batch_id = $1
-               OR ($2::int[] IS NOT NULL AND id = ANY($2::int[]))
-             )
-           RETURNING id`,
-          [jobId, exclusiveStagedIds.length > 0 ? exclusiveStagedIds : null]
-        );
-        deletedStagingQuestions = dq.rowCount ?? 0;
+        // DATA-LOSS PREVENTION: Deleting a workflow run MUST NEVER delete Question Bank MCQs.
+        const deletedStagingQuestions = 0;
 
         await client.query(`DELETE FROM ai_workflow_events WHERE workflow_id = $1`, [jobId]);
         await client.query(`DELETE FROM ai_workflow_runs WHERE workflow_id = $1`, [jobId]);
 
         await client.query('COMMIT');
-        invalidateCachePrefix('metrics:questions:');
+        invalidateQuestionCountCaches();
 
         return {
           ok: true,
@@ -553,22 +531,9 @@ class AiAutomationRunManagementService {
         }
       }
 
-      // Delete ONLY staging MCQs exclusively owned by these automation runs (NEVER published or unrelated!)
-      let deletedStagingQuestions = 0;
-      const stagedIds = Array.from(stagedIdSet);
-      if (stagedIds.length > 0 || allWfIds.length > 0) {
-        const dq = await client.query(
-          `DELETE FROM questions
-           WHERE status = 'staging'
-             AND (
-               ($1::int[] IS NOT NULL AND id = ANY($1::int[]))
-               OR ($2::text[] IS NOT NULL AND generation_batch_id = ANY($2::text[]))
-             )
-           RETURNING id`,
-          [stagedIds.length > 0 ? stagedIds : null, allWfIds.length > 0 ? allWfIds : null]
-        );
-        deletedStagingQuestions = dq.rowCount ?? 0;
-      }
+      // DATA-LOSS PREVENTION: Deleting automation run history MUST NEVER delete
+      // generated MCQs in the Question Bank (staged OR published remain 100% preserved).
+      const deletedStagingQuestions = 0;
 
       // Foreign-key-safe deletion of all automation execution records (never TRUNCATE!)
       if (allJobIds.length > 0) {
@@ -584,7 +549,7 @@ class AiAutomationRunManagementService {
       }
 
       await client.query('COMMIT');
-      invalidateCachePrefix('metrics:questions:');
+      invalidateQuestionCountCaches();
 
       return {
         ok: true,

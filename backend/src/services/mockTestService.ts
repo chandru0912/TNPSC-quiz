@@ -347,7 +347,7 @@ export async function searchQuestionBankForMockTest(filters: {
   limit?: number;
   offset?: number;
 }) {
-  const where: string[] = [`status <> 'archived'`];
+  const where: string[] = [`deleted_at IS NULL`, `status <> 'archived'`];
   const params: any[] = [];
   let idx = 1;
 
@@ -441,6 +441,7 @@ export async function autoSelectQuestionsForMockTest(params: {
 }) {
   const requestedCount = Math.max(1, Math.min(200, Number(params.count) || 25));
   const where: string[] = [
+    `deleted_at IS NULL`,
     `status <> 'archived'`,
     `COALESCE(verification_status, 'verified') <> 'rejected'`,
     `correct_answer BETWEEN 0 AND 3`,
@@ -1265,7 +1266,8 @@ export async function getSyllabusOptionsForMockTests(filters?: {
     pool.query(
       `SELECT DISTINCT TRIM(subject) AS val
        FROM questions
-       WHERE status <> 'archived'
+       WHERE deleted_at IS NULL
+         AND status <> 'archived'
          AND subject IS NOT NULL AND TRIM(subject) <> ''
          AND ($1::text[] IS NULL OR LOWER(COALESCE(category, '')) = ANY($1::text[]))
        ORDER BY val ASC`,
@@ -1274,7 +1276,8 @@ export async function getSyllabusOptionsForMockTests(filters?: {
     pool.query(
       `SELECT DISTINCT class_id AS val
        FROM questions
-       WHERE status <> 'archived'
+       WHERE deleted_at IS NULL
+         AND status <> 'archived'
          AND class_id BETWEEN 6 AND 12
          AND ($1::text[] IS NULL OR LOWER(COALESCE(category, '')) = ANY($1::text[]))
        ORDER BY val ASC`,
@@ -1283,7 +1286,8 @@ export async function getSyllabusOptionsForMockTests(filters?: {
     pool.query(
       `SELECT DISTINCT unit_id AS val
        FROM questions
-       WHERE status <> 'archived'
+       WHERE deleted_at IS NULL
+         AND status <> 'archived'
          AND unit_id IS NOT NULL AND unit_id > 0
          AND ($1::text[] IS NULL OR LOWER(COALESCE(category, '')) = ANY($1::text[]))
        ORDER BY val ASC`,
@@ -1292,7 +1296,8 @@ export async function getSyllabusOptionsForMockTests(filters?: {
     pool.query(
       `SELECT DISTINCT TRIM(lesson_title) AS val
        FROM questions
-       WHERE status <> 'archived'
+       WHERE deleted_at IS NULL
+         AND status <> 'archived'
          AND lesson_title IS NOT NULL AND TRIM(lesson_title) <> ''
          AND ($1::text[] IS NULL OR LOWER(COALESCE(category, '')) = ANY($1::text[]))
          AND ($2::text IS NULL OR LOWER(COALESCE(subject, '')) LIKE $2)
@@ -2334,6 +2339,8 @@ function buildGeneratorPoolWhere(filters: GeneratorPoolFilter): { whereSql: stri
     : `status = 'published'`;
   const where: string[] = [
     statusClause,
+    // Question Bank is the master source: soft-deleted rows must never be selectable.
+    `deleted_at IS NULL`,
     `COALESCE(verification_status, 'verified') <> 'rejected'`,
     `correct_answer BETWEEN 0 AND 3`,
   ];
@@ -2734,6 +2741,133 @@ export async function getGeneratorQuestionBankList(
   };
 }
 
+export interface QuestionBankReconciliationFilters {
+  group?: string;
+  subject?: string;
+  standard?: number;
+  unit?: number;
+  lesson?: string;
+  targetSystem?: string;
+}
+
+/**
+ * Admin diagnostic report: reconciles the Question Bank (master source) with the
+ * Mock Test MCQ Generator eligibility rules and existing mock-test question links.
+ * Read-only. Counts use the same predicates as the generator (deleted/staging/rejected excluded).
+ */
+export async function getQuestionBankReconciliationReport(
+  filters: QuestionBankReconciliationFilters = {}
+) {
+  const conditions: string[] = [];
+  const params: any[] = [];
+  let idx = 1;
+
+  const groupMatches = normalizeQuestionCategoryMatch(filters.group);
+  if (groupMatches) {
+    conditions.push(`LOWER(COALESCE(category, '')) = ANY($${idx}::text[])`);
+    params.push(groupMatches);
+    idx++;
+  }
+  if (filters.subject && filters.subject !== 'all') {
+    conditions.push(`LOWER(COALESCE(subject, '')) LIKE $${idx}`);
+    params.push(`%${filters.subject.trim().toLowerCase()}%`);
+    idx++;
+  }
+  if (Number.isInteger(filters.standard) && Number(filters.standard) > 0) {
+    conditions.push(`COALESCE(standard_id, class_id) = $${idx}`);
+    params.push(Number(filters.standard));
+    idx++;
+  }
+  if (Number.isInteger(filters.unit) && Number(filters.unit) > 0) {
+    conditions.push(`unit_id = $${idx}`);
+    params.push(Number(filters.unit));
+    idx++;
+  }
+  if (filters.lesson?.trim()) {
+    conditions.push(`LOWER(COALESCE(lesson_title, '')) = $${idx}`);
+    params.push(filters.lesson.trim().toLowerCase());
+    idx++;
+  }
+  if (filters.targetSystem === 'study_materials') {
+    conditions.push(`target_system = 'study_materials'`);
+  } else if (filters.targetSystem === 'main_practice') {
+    conditions.push(`(target_system = 'main_practice' OR target_system IS NULL)`);
+  }
+
+  const scopeWhere = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
+  const activeWhere = conditions.length
+    ? `WHERE deleted_at IS NULL AND ${conditions.join(' AND ')}`
+    : `WHERE deleted_at IS NULL`;
+
+  const [questionsRes, duplicateRes, mockRes] = await Promise.all([
+    pool.query(
+      `SELECT
+         COUNT(*)::int AS total_rows,
+         COUNT(*) FILTER (WHERE deleted_at IS NULL)::int AS total_questions,
+         COUNT(*) FILTER (WHERE deleted_at IS NULL AND status = 'published'
+           AND COALESCE(verification_status, 'verified') <> 'rejected')::int AS approved_questions,
+         COUNT(*) FILTER (WHERE deleted_at IS NULL AND status = 'staging')::int AS staging_questions,
+         COUNT(*) FILTER (WHERE deleted_at IS NULL AND status = 'archived')::int AS archived_questions,
+         COUNT(*) FILTER (WHERE deleted_at IS NOT NULL)::int AS deleted_questions,
+         COUNT(*) FILTER (WHERE deleted_at IS NULL AND status = 'published'
+           AND COALESCE(verification_status, 'verified') <> 'rejected'
+           AND correct_answer BETWEEN 0 AND 3)::int AS mock_test_eligible,
+         COUNT(*) FILTER (WHERE deleted_at IS NULL AND status = 'published'
+           AND COALESCE(verification_status, 'verified') <> 'rejected'
+           AND (correct_answer IS NULL OR correct_answer NOT BETWEEN 0 AND 3))::int AS invalid_answer_key
+       FROM questions ${scopeWhere}`,
+      params
+    ),
+    pool.query(
+      `SELECT COALESCE(SUM(n - 1), 0)::int AS duplicate_questions
+       FROM (
+         SELECT LOWER(TRIM(question_text)) AS normalized_text, COUNT(*)::int AS n
+         FROM questions ${activeWhere}
+         GROUP BY 1
+         HAVING COUNT(*) > 1
+       ) d`,
+      params
+    ),
+    pool.query(
+      `SELECT
+         (SELECT COUNT(*)::int FROM mock_test_questions) AS mock_test_question_links,
+         (SELECT COUNT(*)::int FROM mock_test_questions mtq
+            LEFT JOIN questions q ON q.id = mtq.question_id
+          WHERE q.id IS NULL) AS invalid_references,
+         (SELECT COUNT(*)::int FROM mock_test_attempts) AS historical_attempts`
+    ),
+  ]);
+
+  const q = questionsRes.rows[0] || {};
+  const m = mockRes.rows[0] || {};
+  const links = Number(m.mock_test_question_links || 0);
+  const invalidReferences = Number(m.invalid_references || 0);
+
+  return {
+    filters: {
+      group: filters.group || 'all',
+      subject: filters.subject || 'all',
+      standard: filters.standard ?? 'all',
+      unit: filters.unit ?? 'all',
+      lesson: filters.lesson || 'all',
+      targetSystem: filters.targetSystem || 'all',
+    },
+    totalQuestionBankQuestions: Number(q.total_questions || 0),
+    deletedQuestions: Number(q.deleted_questions || 0),
+    approvedQuestions: Number(q.approved_questions || 0),
+    stagingQuestions: Number(q.staging_questions || 0),
+    archivedQuestions: Number(q.archived_questions || 0),
+    mockTestEligibleQuestions: Number(q.mock_test_eligible || 0),
+    invalidAnswerKeyQuestions: Number(q.invalid_answer_key || 0),
+    duplicateQuestions: Number(duplicateRes.rows[0]?.duplicate_questions || 0),
+    mockTestQuestionLinks: links,
+    // All generator output is stored as references to questions.id; unresolved links are not an independent bank.
+    independentMockTestQuestions: 0,
+    invalidReferences,
+    historicalMockTestAttempts: Number(m.historical_attempts || 0),
+  };
+}
+
 export async function validateSelectedMockTestQuestions(
   questionIds: number[],
   includeStaging = false
@@ -2767,7 +2901,7 @@ export async function validateSelectedMockTestQuestions(
   const res = await pool.query(
     `SELECT id, status, COALESCE(verification_status, 'verified') AS verification_status, correct_answer
      FROM questions
-     WHERE id = ANY($1::int[])`,
+     WHERE id = ANY($1::int[]) AND deleted_at IS NULL`,
     [uniqueIds]
   );
 

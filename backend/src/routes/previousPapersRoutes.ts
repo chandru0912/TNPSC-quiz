@@ -13,6 +13,7 @@ import {
   getGeminiTextJob,
   processSourceTextWithGemini,
   retryFailedBatchesForTextJob,
+  updateGeminiTextJobQuestionsAction,
   validateAndNormalizeJsonSource,
   validateSourceTextInput,
 } from '../services/previousPaperAIService';
@@ -605,6 +606,42 @@ adminPreviousPapersRouter.post('/ai/jobs/:jobId(\\d+)/cancel', async (req: Reque
     return res.status(200).json({ status: 'success', data: updated });
   } catch (err: any) {
     return res.status(500).json({ status: 'error', message: err.message || 'Cancel failed.' });
+  }
+});
+
+// PATCH /api/admin/previous-papers/ai/jobs/:jobId/questions (Persist Approve / Approve All Verified / Reject / Delete / Edit)
+adminPreviousPapersRouter.patch('/ai/jobs/:jobId(\\d+)/questions', async (req: Request, res: Response) => {
+  try {
+    const jobId = Number(req.params.jobId);
+    const b = req.body || {};
+    const actionType = String(b.type || b.action || '').trim();
+    let payload: Parameters<typeof updateGeminiTextJobQuestionsAction>[1];
+
+    if (actionType === 'approve_all') {
+      payload = { type: 'approve_all' };
+    } else if (actionType === 'approve_all_verified') {
+      payload = { type: 'approve_all_verified' };
+    } else if (actionType === 'approve' && Array.isArray(b.clientIds)) {
+      payload = { type: 'approve', clientIds: b.clientIds.map((x: any) => String(x)) };
+    } else if (actionType === 'reject' && Array.isArray(b.clientIds)) {
+      payload = { type: 'reject', clientIds: b.clientIds.map((x: any) => String(x)) };
+    } else if (actionType === 'delete' && Array.isArray(b.clientIds)) {
+      payload = { type: 'delete', clientIds: b.clientIds.map((x: any) => String(x)) };
+    } else if (actionType === 'update_question' && b.clientId && b.patch && typeof b.patch === 'object') {
+      payload = { type: 'update_question', clientId: String(b.clientId), patch: b.patch };
+    } else if (actionType === 'mark_duplicates' && Array.isArray(b.duplicates)) {
+      payload = { type: 'mark_duplicates', duplicates: b.duplicates };
+    } else {
+      return res.status(400).json({ status: 'error', message: 'Invalid question update action payload.' });
+    }
+
+    const result = await updateGeminiTextJobQuestionsAction(jobId, payload);
+    return res.status(200).json({ status: 'success', data: result });
+  } catch (err: any) {
+    return res.status(Number(err?.statusCode) || 500).json({
+      status: 'error',
+      message: err?.message || 'Failed to update job question status.',
+    });
   }
 });
 

@@ -83,6 +83,11 @@ export async function runMigration() {
       ALTER TABLE study_notes ADD COLUMN IF NOT EXISTS generation_status TEXT DEFAULT 'completed';
       ALTER TABLE study_notes ADD COLUMN IF NOT EXISTS generation_meta JSONB;
       ALTER TABLE study_notes ADD COLUMN IF NOT EXISTS note_format VARCHAR(20) DEFAULT 'short' CHECK (note_format IN ('short', 'full'));
+      ALTER TABLE study_notes ADD COLUMN IF NOT EXISTS description TEXT;
+      ALTER TABLE study_notes ADD COLUMN IF NOT EXISTS pdf_filename TEXT;
+      ALTER TABLE study_notes ADD COLUMN IF NOT EXISTS pdf_path TEXT;
+      ALTER TABLE study_notes ADD COLUMN IF NOT EXISTS pdf_mime_type VARCHAR(100);
+      ALTER TABLE study_notes ADD COLUMN IF NOT EXISTS pdf_size_bytes BIGINT;
       CREATE INDEX IF NOT EXISTS idx_study_notes_format ON study_notes (note_format);
       CREATE INDEX IF NOT EXISTS idx_study_notes_content_hash ON study_notes (content_hash);
       CREATE INDEX IF NOT EXISTS idx_study_notes_lesson_status ON study_notes (category, subject, unit_id, lesson_id, status);
@@ -304,7 +309,6 @@ export async function runMigration() {
 
       CREATE INDEX IF NOT EXISTS idx_mcq_translations_fast_lookup
       ON mcq_question_translations (question_id, source_language, translation_language, translation_version, translation_status);
-
     `);
 
     // Backfill existing questions: set study_materials for textbook-grounded or lesson-mapped questions

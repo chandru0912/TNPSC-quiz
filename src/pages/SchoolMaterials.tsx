@@ -18,7 +18,8 @@ import {
   X,
 } from 'lucide-react'
 import { useLocation, useNavigate, useSearchParams } from 'react-router-dom'
-import { apiFetch, getAuthenticatedApiUrl } from '../utils/api'
+import { apiFetch } from '../utils/api'
+import { downloadVerifiedPdf } from '../utils/pdfViewerHelper'
 import { GoogleDrivePdfViewer, type GoogleDriveMaterialItem } from '../components/GoogleDrivePdfViewer'
 import { GlassSelect } from '../components/admin/GlassSelect'
 import { useStudyTimeTracker } from '../hooks/useStudyTimeTracker'
@@ -104,6 +105,13 @@ const SchoolMaterials = () => {
   const [loadingFilters, setLoadingFilters] = useState(true)
   const [loadingBooks, setLoadingBooks] = useState(true)
   const [loadError, setLoadError] = useState<string | null>(null)
+  const [downloadError, setDownloadError] = useState<string | null>(null)
+  const [driveStatus, setDriveStatus] = useState<{
+    driveConnected: boolean
+    oauthStatus?: string
+    availabilityMessage?: string | null
+  } | null>(null)
+  const [downloadingBookId, setDownloadingBookId] = useState<number | null>(null)
   const [viewerMaterial, setViewerMaterial] = useState<GoogleDriveMaterialItem | null>(null)
   const standardSliderRef = useRef<HTMLDivElement | null>(null)
   const [canScrollStdLeft, setCanScrollStdLeft] = useState(false)
@@ -201,6 +209,9 @@ const SchoolMaterials = () => {
         throw new Error(json?.message || 'Failed to load published textbooks.')
       }
       setBooks(Array.isArray(json.data) ? json.data : [])
+      if (json.driveStatus) {
+        setDriveStatus(json.driveStatus)
+      }
     } catch (err: any) {
       setLoadError(err?.message || 'Unable to load Textbook Library.')
     } finally {
@@ -259,6 +270,7 @@ const SchoolMaterials = () => {
   }
 
   const openPdfReader = (book: PublishedTextbookCard) => {
+    setDownloadError(null)
     setViewerMaterial({
       id: book.id,
       fileName: book.fileName || book.bookName,
@@ -270,6 +282,22 @@ const SchoolMaterials = () => {
       viewUrl: book.previewUrl,
       downloadUrl: book.downloadUrl,
     })
+  }
+
+  const handleDownloadBook = async (book: PublishedTextbookCard) => {
+    if (!isAuthenticated) {
+      redirectToLogin()
+      return
+    }
+    setDownloadError(null)
+    setDownloadingBookId(book.id)
+    try {
+      await downloadVerifiedPdf(book.downloadUrl, book.fileName || `${book.bookName}.pdf`)
+    } catch (err: any) {
+      setDownloadError(err?.message || `Failed to download "${book.bookName}". Please retry.`)
+    } finally {
+      setDownloadingBookId(null)
+    }
   }
 
   const tamilCount = filtersMeta.mediums.find((m) => m.medium === 'Tamil')?.count ?? 0
@@ -497,6 +525,40 @@ const SchoolMaterials = () => {
               </span>
             </div>
 
+            {driveStatus && !driveStatus.driveConnected && (
+              <div
+                className="library-state-card glass"
+                style={{
+                  marginBottom: '1rem',
+                  padding: '0.85rem 1rem',
+                  flexDirection: 'row',
+                  justifyContent: 'flex-start',
+                  gap: '0.65rem',
+                  border: '1px solid rgba(245, 158, 11, 0.45)',
+                  background: 'rgba(245, 158, 11, 0.08)',
+                  color: '#fde68a',
+                }}
+              >
+                <AlertCircle size={18} style={{ color: '#fbbf24', flexShrink: 0 }} />
+                <span style={{ fontSize: '0.88rem', lineHeight: 1.45 }}>
+                  {driveStatus.availabilityMessage ||
+                    'Google Drive PDF streaming is currently disconnected. Textbook catalog metadata is shown below, and PDF preview/download will resume once an Admin reconnects Google Drive.'}
+                </span>
+              </div>
+            )}
+
+            {downloadError && (
+              <div className="library-state-card glass library-error" style={{ marginBottom: '1rem', padding: '0.75rem 1rem', flexDirection: 'row', justifyContent: 'space-between' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                  <AlertCircle size={18} />
+                  <span>{downloadError}</span>
+                </div>
+                <button type="button" className="medium-filter-btn" style={{ padding: '0.25rem 0.55rem' }} onClick={() => setDownloadError(null)}>
+                  <X size={14} />
+                </button>
+              </div>
+            )}
+
             <div
               style={{
                 display: 'grid',
@@ -505,7 +567,7 @@ const SchoolMaterials = () => {
               }}
             >
               {books.map((book) => {
-                const dlUrl = getAuthenticatedApiUrl(book.downloadUrl)
+                const isDownloading = downloadingBookId === book.id
                 const periodBadge = book.volume || book.term
                 return (
                   <motion.article
@@ -562,21 +624,16 @@ const SchoolMaterials = () => {
                         <Eye size={14} />
                         <span>View PDF</span>
                       </button>
-                      <a
-                        href={isAuthenticated ? dlUrl : '#'}
-                        download={isAuthenticated ? (book.fileName || `${book.bookName}.pdf`) : undefined}
+                      <button
+                        type="button"
                         className="pdf-action-btn pdf-download-btn"
                         style={{ flex: 1, justifyContent: 'center' }}
-                        onClick={(e) => {
-                          if (!isAuthenticated) {
-                            e.preventDefault()
-                            redirectToLogin()
-                          }
-                        }}
+                        disabled={isDownloading}
+                        onClick={() => void handleDownloadBook(book)}
                       >
-                        <Download size={14} />
-                        <span>Download PDF</span>
-                      </a>
+                        {isDownloading ? <Loader2 size={14} className="spin" /> : <Download size={14} />}
+                        <span>{isDownloading ? 'Downloading...' : 'Download PDF'}</span>
+                      </button>
                     </div>
                   </motion.article>
                 )

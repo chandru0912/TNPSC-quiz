@@ -142,10 +142,29 @@ const UNIT_TEXTBOOK_SUBJECTS: MappedSubjects = {
 const SUBJECT_ALIASES: Record<string, string> = {
   generalstudies: 'general-studies',
   generalstudiesgs: 'general-studies',
+  science: 'science',
+  generalscience: 'science',
+  physics: 'physics',
+  chemistry: 'chemistry',
+  biology: 'biology',
+  botany: 'botany',
+  zoology: 'zoology',
+  socialscience: 'social-science',
+  social: 'social-science',
+  history: 'history',
+  geography: 'geography',
+  civics: 'civics',
+  polity: 'polity',
+  indianpolity: 'polity',
+  economics: 'economics',
+  economy: 'economics',
+  indianeconomy: 'economics',
   aptitudeandmentalability: 'aptitude',
   aptitudementalability: 'aptitude',
   aptitude: 'aptitude',
   mentalability: 'aptitude',
+  mathematics: 'aptitude',
+  maths: 'aptitude',
   generalenglish: 'general-english',
   english: 'general-english',
   generaltamil: 'general-tamil',
@@ -168,8 +187,68 @@ function normalizeSubjectName(value: string): string {
   return String(value || '').toLowerCase().replace(/[^a-z0-9]/g, '');
 }
 
-export function getMappedTextbookSubjects(subject: string, unitId: number, lessonTitle?: string): string[] {
+const SCIENCE_KEYWORDS = [
+  'அறிவியல்', 'இயற்பியல்', 'வேதியியல்', 'உயிரியல்', 'தாவர', 'விலங்கு', 'மரபியல்',
+  'ஒளியியல்', 'ஒலியியல்', 'வெப்பவியல்', 'இயக்கவியல்', 'உந்தம்', 'அமிலம்', 'காரம்', 'உப்பு',
+  'science', 'physics', 'chemistry', 'biology', 'botany', 'zoology',
+  'measurement', 'si unit', 'vernier', 'screw gauge',
+  'motion', 'movement', 'force', 'momentum', 'kinematics', 'inertia', 'gravitation', 'mechanics', 'pressure',
+  'matter', 'living world', 'cell', 'tissue', 'organ system', 'plant anatomy', 'plant physiology', 'human physiology',
+  'heat', 'thermal', 'ideal gas', 'light', 'optics', 'lenses', 'human eye',
+  'sound', 'acoustics', 'doppler', 'sonar',
+  'electricity', 'ohm law', 'magnetism', 'electromagnetism',
+  'nuclear', 'radioactivity', 'laser', 'electronics',
+  'nutrition', 'hygiene', 'microorganism', 'periodic', 'element', 'chemical', 'stoichiometry', 'hydrocarbon',
+  'acid', 'base', 'salt', 'solution', 'solubility', 'ph scale', 'metallurgy', 'adulterant',
+  'heredity', 'dna', 'evolution', 'breeding', 'biotechnology', 'ecology', 'environment',
+];
+
+const PHYSICS_KEYWORDS = [
+  'physics', 'இயற்பியல்', 'measurement', 'si unit', 'vernier', 'screw gauge', 'அளவீடு',
+  'motion', 'movement', 'force', 'momentum', 'kinematics', 'inertia', 'gravitation', 'mechanics', 'pressure',
+  'விசை', 'இயக்கம்', 'உந்தம்',
+  'heat', 'thermal', 'temperature', 'ideal gas', 'வெப்ப',
+  'light', 'optics', 'lens', 'human eye', 'ஒளி',
+  'sound', 'acoustics', 'doppler', 'sonar', 'ஒலி',
+  'electric', 'electricity', 'ohm', 'magnet', 'மின்', 'காந்த',
+  'nuclear', 'radioactivity', 'laser', 'thermodynamics', 'properties of matter', 'fluid',
+];
+
+const CHEMISTRY_KEYWORDS = [
+  'chemistry', 'வேதியியல்', 'acid', 'base', 'salt', 'அமிலம்', 'காரம்', 'உப்பு',
+  'matter', 'பருப்பொருள்', 'atom', 'அணு', 'molecule', 'periodic', 'element',
+  'chemical', 'stoichiometry', 'hydrocarbon', 'solution', 'solubility', 'ph scale',
+  'metallurgy', 'fertilizer', 'pesticide', 'polymer', 'carbon compound',
+];
+
+const BOTANY_KEYWORDS = [
+  'botany', 'தாவரவியல்', 'plant', 'தாவர', 'photosynthesis', 'ஒளிச்சேர்க்கை',
+  'cell biology', 'biomolecule', 'plant anatomy', 'plant physiology',
+];
+
+const ZOOLOGY_KEYWORDS = [
+  'zoology', 'விலங்கியல்', 'animal', 'விலங்கு', 'human physiology', 'digestion', 'respiration',
+  'excretion', 'nervous system', 'hormon', 'heredity', 'dna', 'evolution', 'disease', 'hygiene', 'nutrition',
+];
+
+const SOCIAL_KEYWORDS = [
+  'வரலாறு', 'புவியியல்', 'குடிமையியல்', 'பொருளியல்', 'சமூக அறிவியல்', 'அரசியலமைப்பு', 'பஞ்சாயத்து',
+  'social science', 'history', 'geography', 'civics', 'economics', 'economy', 'polity',
+  'constitution', 'parliament', 'indus', 'harappa', 'vedic', 'maurya', 'gupta', 'delhi sultanate',
+  'mughal', 'maratha', 'vijayanagar', 'bahmani', 'chola', 'pandya', 'pallava', 'sangam',
+  'atmosphere', 'lithosphere', 'hydrosphere', 'ocean', 'continent', 'land and ocean',
+  'resources', 'climate', 'monsoon', 'disaster', 'drainage', 'relief', 'location',
+  'agriculture', 'taxation', 'taxes', 'gst', 'inflation', 'gdp', 'gross domestic product',
+  'globalization', 'food security', 'national income', 'banking', 'rbi', 'panchayat',
+  'foreign policy', 'international relations', 'state government', 'central government',
+  'freedom struggle', 'gandhi', 'velu nachiyar', 'vellore', 'justice party', 'periyar', 'dravidian', 'reform movement',
+  'bhakti', 'sufi', 'alvar', 'nayanmar',
+];
+
+export function getMappedTextbookSubjects(subject: string, unitId: number, lessonTitle?: string, standard?: number): string[] {
   const subjectKey = normalizeSubjectKey(subject);
+  const lTitle = String(lessonTitle || '').toLowerCase();
+  const isHigherSec = Number(standard || 0) >= 11;
 
   // General Tamil: Always maps to Tamil textbooks
   if (subjectKey === 'general-tamil' || subjectKey === 'tamil') {
@@ -186,52 +265,84 @@ export function getMappedTextbookSubjects(subject: string, unitId: number, lesso
     return ['mathematics', 'maths', 'aptitude', 'mental ability'];
   }
 
-  // General Studies: Analyze lesson title and unit for precise textbook mapping
-  if (subjectKey === 'general-studies') {
-    const lTitle = String(lessonTitle || '').toLowerCase();
+  // Explicit Science / Physics / Chemistry / Biology subjects (NEVER map to Social Science!)
+  if (['science', 'physics', 'chemistry', 'biology', 'botany', 'zoology'].includes(subjectKey)) {
+    if (subjectKey === 'science') {
+      if (isHigherSec) {
+        if (PHYSICS_KEYWORDS.some((kw) => lTitle.includes(kw))) return ['physics'];
+        if (CHEMISTRY_KEYWORDS.some((kw) => lTitle.includes(kw))) return ['chemistry'];
+        if (BOTANY_KEYWORDS.some((kw) => lTitle.includes(kw))) return ['botany', 'biology'];
+        if (ZOOLOGY_KEYWORDS.some((kw) => lTitle.includes(kw))) return ['zoology', 'biology'];
+        return ['physics', 'chemistry', 'botany', 'zoology', 'biology'];
+      }
+      return ['science', 'general science'];
+    }
+    return [subjectKey];
+  }
 
-    // Check for explicit Science keywords
-    const scienceKeywords = [
-      'அறிவியல்', 'இயற்பியல்', 'வேதியியல்', 'உயிரியல்', 'தாவர', 'விலங்கு',
-      'science', 'physics', 'chemistry', 'biology', 'measurement', 'motion',
-      'force', 'matter', 'living world', 'cell', 'heat', 'light', 'sound',
-      'electricity', 'magnetism', 'nutrition', 'hygiene', 'microorganism',
-      'periodic', 'element', 'acid', 'base', 'ecology', 'organ system', 'genetics'
-    ];
-    if (scienceKeywords.some((kw) => lTitle.includes(kw))) {
-      return ['science', 'general science', 'physics', 'chemistry', 'biology'];
+  // Explicit Social Science / History / Geography / Civics / Polity / Economics subjects (NEVER map to Science!)
+  if (['social-science', 'history', 'geography', 'civics', 'polity', 'economics'].includes(subjectKey)) {
+    if (subjectKey === 'social-science') {
+      return isHigherSec
+        ? ['history', 'geography', 'political science', 'economics', 'social science']
+        : ['social science', 'history', 'geography', 'civics', 'economics', 'political science'];
+    }
+    return ['social science', subjectKey, ...(subjectKey === 'polity' ? ['civics', 'political science'] : [])];
+  }
+
+  // General Studies: Analyze explicit lesson keywords first, then Unit mapping
+  if (subjectKey === 'general-studies') {
+    const isExplicitScience = SCIENCE_KEYWORDS.some((kw) => lTitle.includes(kw));
+    const isExplicitSocial = SOCIAL_KEYWORDS.some((kw) => lTitle.includes(kw));
+    const isStrongPolityOrHistory =
+      /foreign policy|nuclear doctrine|international relations|diplomacy|constitution|parliament|anti-colonial|freedom struggle|national movement|neighborhood policy/i.test(
+        lTitle
+      );
+
+    // Only treat as Science if science keywords hit AND not an economy/social/polity/history title
+    if (
+      isExplicitScience &&
+      !isStrongPolityOrHistory &&
+      !(isExplicitSocial && (Number(unitId) >= 2 || /national income|gdp|tax|economy/i.test(lTitle)))
+    ) {
+      if (isHigherSec) {
+        if (PHYSICS_KEYWORDS.some((kw) => lTitle.includes(kw))) return ['physics'];
+        if (CHEMISTRY_KEYWORDS.some((kw) => lTitle.includes(kw))) return ['chemistry'];
+        if (BOTANY_KEYWORDS.some((kw) => lTitle.includes(kw))) return ['botany', 'biology'];
+        if (ZOOLOGY_KEYWORDS.some((kw) => lTitle.includes(kw))) return ['zoology', 'biology'];
+        return ['physics', 'chemistry', 'botany', 'zoology', 'science'];
+      }
+      return ['science', 'general science'];
     }
 
-    // Check for explicit Social Science / History / Geography / Civics / Economics keywords
-    const socialKeywords = [
-      'வரலாறு', 'புவியியல்', 'குடிமையியல்', 'பொருளியல்', 'சமூக அறிவியல்',
-      'social science', 'history', 'geography', 'civics', 'economics', 'polity',
-      'constitution', 'parliament', 'indus', 'vedic', 'gupta', 'delhi sultanate',
-      'mughal', 'maratha', 'vijayanagar', 'chola', 'pandya', 'sangam', 'atmosphere',
-      'lithosphere', 'hydrosphere', 'resources', 'climate', 'disaster', 'drainage',
-      'agriculture', 'taxation', 'inflation', 'gdp', 'banking', 'rbi', 'panchayat'
-    ];
-    if (socialKeywords.some((kw) => lTitle.includes(kw))) {
-      return ['social science', 'history', 'geography', 'civics', 'economics'];
+    if (isExplicitSocial || isStrongPolityOrHistory) {
+      if (isHigherSec) {
+        if (/geography|climate|ocean|climatology|biogeography|disaster|drainage/i.test(lTitle)) return ['geography', 'social science'];
+        if (/polity|constitution|parliament|government|panchayat|political|election|foreign policy|nuclear doctrine|international relations/i.test(lTitle)) return ['political science', 'civics', 'social science'];
+        if (/econom|gdp|tax|banking|fiscal|globalization|income/i.test(lTitle)) return ['economics', 'social science'];
+        if (/history|indus|vedic|mughal|maratha|chola|pandya|sangam|gandhi|freedom|anti-colonial/i.test(lTitle)) return ['history', 'social science'];
+      }
+      return ['social science', 'history', 'geography', 'civics', 'political science', 'economics'];
     }
 
     // Check for Mathematics keywords in General Studies
-    const mathsKeywords = ['கணிதம்', 'எண்கள்', 'mathematics', 'maths', 'number'];
+    const mathsKeywords = ['கணிதம்', 'எண்கள்', 'mathematics', 'maths', 'matrices', 'combinatorics', 'probability'];
     if (mathsKeywords.some((kw) => lTitle.includes(kw))) {
       return ['mathematics', 'maths', 'aptitude', 'mental ability'];
     }
 
     // Unit-based mapping fallback
+    if (Number(unitId) === 1) {
+      return isHigherSec
+        ? ['physics', 'chemistry', 'botany', 'zoology']
+        : ['science', 'general science'];
+    }
     const unitMap = UNIT_TEXTBOOK_SUBJECTS['general-studies']?.[Number(unitId)];
     if (unitMap && unitMap.length > 0) {
       return unitMap;
     }
 
-    // Default for General Studies: Science (Unit 1) or Social Science (Units 2-9)
-    if (Number(unitId) === 1) {
-      return ['science', 'general science', 'physics', 'chemistry', 'biology'];
-    }
-    return ['social science', 'history', 'geography', 'civics', 'economics'];
+    return ['social science', 'history', 'geography', 'civics', 'political science', 'economics'];
   }
 
   return UNIT_TEXTBOOK_SUBJECTS[subjectKey]?.[Number(unitId)] || [subjectKey];

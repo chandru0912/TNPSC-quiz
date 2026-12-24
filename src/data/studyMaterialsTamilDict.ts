@@ -104,6 +104,73 @@ export const STUDY_MATERIALS_TA_DICT: Record<string, string> = {
   'Term 2': 'பருவம் 2',
   'Term 3': 'பருவம் 3',
   'Full Year': 'முழு ஆண்டு',
+
+  // Global Website Navigation & Student Dashboard Chrome
+  'Dashboard': 'டாஷ்போர்டு',
+  'Overview': 'மேலோட்டம்',
+  'MCQ Practice': 'MCQ பயிற்சி',
+  'Mock Tests': 'மாதிரித் தேர்வுகள்',
+  'Previous Papers': 'முந்தைய ஆண்டு வினாத்தாள்கள்',
+  'Previous Year Papers': 'முந்தைய ஆண்டு வினாத்தாள்கள்',
+  'Previous Year Questions': 'முந்தைய ஆண்டு கேள்விகள்',
+  'Textbook Library': 'பாடப்புத்தக நூலகம்',
+  'Performance Analytics': 'செயல்திறன் பகுப்பாய்வு',
+  'Mark List': 'மதிப்பெண் பட்டியல்',
+  'Progress Tracker': 'முன்னேற்றக் கண்காணிப்பு',
+  'Login': 'உள்நுழைக',
+  'Register': 'பதிவு செய்க',
+  'Sign In': 'உள்நுழைக',
+  'Sign Out': 'வெளியேறு',
+  'Logout': 'வெளியேறு',
+  'My Profile': 'என் சுயவிவரம்',
+  'Settings': 'அமைப்புகள்',
+  'Help & Support': 'உதவி & ஆதரவு',
+  'Privacy Policy': 'தனியுரிமைக் கொள்கை',
+  'Terms of Service': 'சேவை விதிமுறைகள்',
+  'About Us': 'எங்களைப் பற்றி',
+  'Aspirant Orbit': 'ஆஸ்பிரண்ட் ஆர்பிட்',
+  'TNPSC Premium': 'TNPSC பிரீமியம்',
+
+  // MCQ, Mock Test & Practice Controls
+  'Question Language': 'கேள்வி மொழி',
+  'Previous': 'முந்தையது',
+  'Next': 'அடுத்தது',
+  'Save & Next': 'சேமி & அடுத்து',
+  'Clear Response': 'விடையை அழி',
+  'Mark for Review': 'மதிப்பாய்வுக்குக் குறி',
+  'Marked for Review': 'மதிப்பாய்வுக்குக் குறிக்கப்பட்டது',
+  'Submit Test': 'தேர்வைச் சமர்ப்பி',
+  'Submit Practice': 'பயிற்சியைச் சமர்ப்பி',
+  'Question Palette': 'கேள்விப் பட்டியல்',
+  'Review Answers': 'விடைகளை மதிப்பாய்வு செய்',
+  'Review All Answers': 'அனைத்து விடைகளையும் பார்',
+  'Hide Answer Key': 'விடைக்குறிப்பை மறை',
+  'Retake Practice': 'மீண்டும் பயிற்சி செய்',
+  'Back to Scorecard': 'மதிப்பெண் அட்டைக்குத் திரும்பு',
+  'Practice Completed': 'பயிற்சி முடிந்தது',
+  'Practice Completed!': 'பயிற்சி நிறைவடைந்தது!',
+  'Correct': 'சரி',
+  'Incorrect': 'தவறு',
+  'Answered': 'பதிலளித்தது',
+  'Not Answered': 'பதிலளிக்காதது',
+  'Unanswered': 'பதிலளிக்காதது',
+  'Marked': 'குறிக்கப்பட்டது',
+  'Not Visited': 'பார்க்காதது',
+  'Total Questions': 'மொத்த கேள்விகள்',
+  'Final Score': 'இறுதி மதிப்பெண்',
+  'Accuracy': 'துல்லியம்',
+  'Time Taken': 'எடுத்துக்கொண்ட நேரம்',
+  'Explanation:': 'விளக்கம்:',
+  'Correct Answer': 'சரியான விடை',
+  'Your Answer': 'உங்கள் விடை',
+  'Exit': 'வெளியேறு',
+  'Palette': 'பட்டியல்',
+  'Unit Wise Test': 'அலகு வாரியான தேர்வு',
+  'Full-Length Mock Tests': 'முழு நீள மாதிரித் தேர்வுகள்',
+  'Full-length Mock Tests': 'முழு நீள மாதிரித் தேர்வுகள்',
+  'Learning Mode': 'கற்றல் முறை',
+  'Loading Practice Questions...': 'பயிற்சி வினாக்கள் ஏற்றப்படுகின்றன...',
+  'Loading Study Questions...': 'பாட வினாக்கள் ஏற்றப்படுகின்றன...',
 };
 
 /**
@@ -171,6 +238,24 @@ export function translateCommonStudyPattern(rawText: string): string | null {
   const codeMatch = trimmed.match(/^Syllabus\s+Code:\s*(.+)$/i);
   if (codeMatch) {
     return `பாடத்திட்டக் குறியீடு: ${codeMatch[1]}`;
+  }
+
+  // "Question 1 of 20"
+  const qOfMatch = trimmed.match(/^Question\s+(\d+)\s+of\s+(\d+)$/i);
+  if (qOfMatch) {
+    return `கேள்வி ${qOfMatch[1]} / ${qOfMatch[2]}`;
+  }
+
+  // "Question 1"
+  const qNumMatch = trimmed.match(/^Question\s+(\d+)$/i);
+  if (qNumMatch) {
+    return `கேள்வி ${qNumMatch[1]}`;
+  }
+
+  // "5 / 20 Answered"
+  const ansMatch = trimmed.match(/^(\d+)\s*\/\s*(\d+)\s+Answered$/i);
+  if (ansMatch) {
+    return `${ansMatch[1]} / ${ansMatch[2]} பதிலளித்தது`;
   }
 
   return null;

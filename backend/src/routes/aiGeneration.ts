@@ -17,6 +17,11 @@ import { AIProviderConfigService } from '../services/ai/ai-provider-config.servi
 import { AIPromptsService } from '../services/ai/ai-prompts.service';
 import { AILogsService } from '../services/ai/ai-logs.service';
 import { AIProviderName, AIPromptType } from '../services/ai/ai-provider.interface';
+import { AIAgentRegistryService } from '../services/ai/ai-agent-registry.service';
+import { AISkillRegistryService } from '../services/ai/ai-skill-registry.service';
+import { getOllamaBaseUrl } from '../services/ai/providers/ollama/ollama.config';
+import { getNvidiaBaseUrl } from '../services/ai/providers/nemotron/nemotron.config';
+import { aiWorkflowOrchestratorService } from '../services/aiWorkflowOrchestratorService';
 
 const router = Router();
 
@@ -28,7 +33,7 @@ router.get('/', (_req: Request, res: Response) => {
   return res.status(200).json({
     status: 'online',
     service: 'TNPSC Aspirant Orbit AI Generation Engine',
-    providers: ['claude', 'gemini', 'openai'],
+    providers: ['claude', 'gemini', 'openai', 'ollama', 'nemotron'],
     endpoints: {
       providers: 'GET /api/ai/providers',
       setActiveProvider: 'POST /api/ai/providers/active',
@@ -70,14 +75,35 @@ router.get('/providers', async (_req: Request, res: Response) => {
 router.post('/providers/active', requireAdminAuth, async (req: Request, res: Response) => {
   try {
     const { provider } = req.body || {};
-    if (!provider || (provider !== 'claude' && provider !== 'gemini' && provider !== 'openai')) {
+    if (
+      !provider ||
+      (provider !== 'claude' &&
+        provider !== 'gemini' &&
+        provider !== 'openai' &&
+        provider !== 'ollama' &&
+        provider !== 'nemotron')
+    ) {
       return res.status(400).json({
         status: 'error',
-        message: 'Invalid provider. Must be one of "claude", "gemini", or "openai".',
+        message: 'Invalid provider. Must be one of "claude", "gemini", "openai", "ollama", or "nemotron".',
       });
     }
 
     const updated = await AIProviderConfigService.updateProviderConfig(provider as AIProviderName, { isActive: true });
+    await AIAgentRegistryService.setAgentEnabled(updated.provider, true).catch(() => {});
+    const statusInfo = await AIProviderConfigService.getProviderStatus(updated.provider).catch(() => null);
+    aiWorkflowOrchestratorService.broadcastActiveProviderChanged({
+      provider: updated.provider,
+      name: updated.name,
+      model: updated.model,
+      endpoint:
+        updated.provider === 'ollama'
+          ? statusInfo?.endpoint || getOllamaBaseUrl()
+          : updated.provider === 'nemotron'
+          ? statusInfo?.endpoint || `${getNvidiaBaseUrl()}/chat/completions`
+          : undefined,
+      connected: Boolean(statusInfo?.connected),
+    });
     return res.status(200).json({
       status: 'ok',
       message: `Active AI provider switched to ${updated.name}.`,
@@ -90,6 +116,145 @@ router.post('/providers/active', requireAdminAuth, async (req: Request, res: Res
 });
 
 /**
+ * GET /api/ai/agents
+ * Returns all registered AI Private Hub agents with health, workflow status, and registry diagnostics.
+ */
+router.get('/agents', async (_req: Request, res: Response) => {
+  try {
+    const agents = await AIAgentRegistryService.getRegisteredAgents();
+    const diagnostics = await AIAgentRegistryService.getDiagnostics(agents);
+    const activeProvider = await AIProviderConfigService.getActiveProvider();
+    return res.status(200).json({
+      status: 'ok',
+      activeProvider: activeProvider.provider,
+      agents,
+      diagnostics,
+    });
+  } catch (error: any) {
+    return res.status(500).json({ status: 'error', message: error.message });
+  }
+});
+
+/**
+ * GET /api/ai/agents/diagnostics
+ * Audits registered AI agents for missing, duplicate, disabled, or misconfigured entries.
+ */
+router.get('/agents/diagnostics', async (_req: Request, res: Response) => {
+  try {
+    const diagnostics = await AIAgentRegistryService.getDiagnostics();
+    return res.status(200).json({
+      status: 'ok',
+      diagnostics,
+    });
+  } catch (error: any) {
+    return res.status(500).json({ status: 'error', message: error.message });
+  }
+});
+
+/**
+ * POST /api/ai/agents/:agentId/toggle (Protected)
+ * Enables or disables a registered AI agent in PostgreSQL without erasing configuration.
+ */
+router.post('/agents/:agentId/toggle', requireAdminAuth, async (req: Request, res: Response) => {
+  try {
+    const { agentId } = req.params;
+    const { enabled } = req.body || {};
+    if (typeof enabled !== 'boolean') {
+      return res.status(400).json({ status: 'error', message: 'enabled boolean is required.' });
+    }
+    const agent = await AIAgentRegistryService.setAgentEnabled(agentId, enabled);
+    const diagnostics = await AIAgentRegistryService.getDiagnostics();
+    return res.status(200).json({
+      status: 'ok',
+      message: `${agent.name} ${enabled ? 'enabled' : 'disabled'}.`,
+      agent,
+      diagnostics,
+    });
+  } catch (error: any) {
+    return res.status(400).json({ status: 'error', message: error.message });
+  }
+});
+
+/**
+ * POST /api/ai/agents/:agentId/test (Protected)
+ * Runs live connection & readiness verification for a registered AI agent.
+ */
+router.post('/agents/:agentId/test', requireAdminAuth, async (req: Request, res: Response) => {
+  try {
+    const { agentId } = req.params;
+    const { agent, testResult } = await AIAgentRegistryService.testAgent(agentId);
+    const diagnostics = await AIAgentRegistryService.getDiagnostics();
+    return res.status(testResult.success ? 200 : 400).json({
+      status: testResult.success ? 'ok' : 'error',
+      success: testResult.success,
+      agent,
+      testResult,
+      diagnostics,
+    });
+  } catch (error: any) {
+    return res.status(500).json({ status: 'error', success: false, message: error.message });
+  }
+});
+
+/**
+ * GET /api/ai/skills
+ * Returns all permanent AI Private Hub Skills Library entries with live readiness indicators.
+ */
+router.get('/skills', async (_req: Request, res: Response) => {
+  try {
+    const skills = await AISkillRegistryService.getRegisteredSkills();
+    const diagnostics = await AISkillRegistryService.getDiagnostics(skills);
+    return res.status(200).json({
+      status: 'ok',
+      skills,
+      diagnostics,
+    });
+  } catch (error: any) {
+    return res.status(500).json({ status: 'error', message: error.message });
+  }
+});
+
+/**
+ * GET /api/ai/skills/:skillId
+ * Returns detailed status for a single skill in the AI Private Hub Skills Library.
+ */
+router.get('/skills/:skillId', async (req: Request, res: Response) => {
+  try {
+    const skill = await AISkillRegistryService.getSkillById(String(req.params.skillId));
+    if (!skill) {
+      return res.status(404).json({ status: 'error', message: `Skill "${req.params.skillId}" not found.` });
+    }
+    return res.status(200).json({ status: 'ok', skill });
+  } catch (error: any) {
+    return res.status(500).json({ status: 'error', message: error.message });
+  }
+});
+
+/**
+ * POST /api/ai/skills/:skillId/toggle (Protected)
+ * Persists skill Active/Disabled state inside AI Private Hub Skills Library.
+ */
+router.post('/skills/:skillId/toggle', requireAdminAuth, async (req: Request, res: Response) => {
+  try {
+    const skillId = String(req.params.skillId);
+    const { enabled } = req.body || {};
+    if (typeof enabled !== 'boolean') {
+      return res.status(400).json({ status: 'error', message: 'enabled boolean is required.' });
+    }
+    const skill = await AISkillRegistryService.setSkillEnabled(skillId, enabled);
+    const diagnostics = await AISkillRegistryService.getDiagnostics();
+    return res.status(200).json({
+      status: 'ok',
+      message: `${skill.skillName} ${enabled ? 'activated' : 'disabled'}.`,
+      skill,
+      diagnostics,
+    });
+  } catch (error: any) {
+    return res.status(400).json({ status: 'error', message: error.message });
+  }
+});
+
+/**
  * GET /api/ai/prompts (Protected)
  * Retrieves prompts for a specific provider.
  * Query params: ?provider=claude|gemini&promptType=...&history=true
@@ -97,7 +262,17 @@ router.post('/providers/active', requireAdminAuth, async (req: Request, res: Res
 router.get('/prompts', requireAdminAuth, async (req: Request, res: Response) => {
   try {
     const rawProvider = String(req.query.provider || 'claude').toLowerCase();
-    const provider = (rawProvider === 'gemini' ? 'gemini' : rawProvider === 'openai' ? 'openai' : 'claude') as AIProviderName;
+    const provider = (
+      rawProvider === 'gemini'
+        ? 'gemini'
+        : rawProvider === 'openai'
+        ? 'openai'
+        : rawProvider === 'ollama'
+        ? 'ollama'
+        : rawProvider === 'nemotron'
+        ? 'nemotron'
+        : 'claude'
+    ) as AIProviderName;
     const promptType = req.query.promptType as AIPromptType | undefined;
     const history = req.query.history === 'true';
 
@@ -121,8 +296,15 @@ router.post('/prompts', requireAdminAuth, async (req: Request, res: Response) =>
   try {
     const { provider, promptType, title, content } = req.body || {};
 
-    if (!provider || (provider !== 'claude' && provider !== 'gemini' && provider !== 'openai')) {
-      return res.status(400).json({ status: 'error', message: 'provider must be "claude", "gemini", or "openai".' });
+    if (
+      !provider ||
+      (provider !== 'claude' &&
+        provider !== 'gemini' &&
+        provider !== 'openai' &&
+        provider !== 'ollama' &&
+        provider !== 'nemotron')
+    ) {
+      return res.status(400).json({ status: 'error', message: 'provider must be "claude", "gemini", "openai", "ollama", or "nemotron".' });
     }
     if (!promptType || typeof promptType !== 'string') {
       return res.status(400).json({ status: 'error', message: 'promptType is required.' });
@@ -156,8 +338,15 @@ router.post('/prompts/restore', requireAdminAuth, async (req: Request, res: Resp
   try {
     const { provider, promptType, version } = req.body || {};
 
-    if (!provider || (provider !== 'claude' && provider !== 'gemini' && provider !== 'openai')) {
-      return res.status(400).json({ status: 'error', message: 'provider must be "claude", "gemini", or "openai".' });
+    if (
+      !provider ||
+      (provider !== 'claude' &&
+        provider !== 'gemini' &&
+        provider !== 'openai' &&
+        provider !== 'ollama' &&
+        provider !== 'nemotron')
+    ) {
+      return res.status(400).json({ status: 'error', message: 'provider must be "claude", "gemini", "openai", "ollama", or "nemotron".' });
     }
     if (!promptType || !version) {
       return res.status(400).json({ status: 'error', message: 'promptType and version are required.' });
@@ -342,9 +531,9 @@ router.post('/generate', requireAdminAuth, aiGenerationLimiter, async (req: Requ
     }
 
     if (mode === 'mcq') {
-      const allowedCounts = [5, 10, 15, 20, 25, 30, 50, 80, 100, 200];
-      if (!allowedCounts.includes(Number(questionCount))) {
-        const message = `questionCount must be one of ${allowedCounts.join(', ')} for MCQ generation.`;
+      const qCount = Number(questionCount);
+      if (!Number.isFinite(qCount) || !Number.isInteger(qCount) || qCount < 1 || qCount > 100) {
+        const message = 'questionCount must be an integer between 1 and 100 for MCQ generation.';
         if (isStream) {
           sendStreamEvent({ status: 'error', error: message });
           return res.end();
@@ -362,7 +551,18 @@ router.post('/generate', requireAdminAuth, aiGenerationLimiter, async (req: Requ
     }
 
     const payload: UnifiedGenerationRequest = {
-      provider: provider === 'gemini' ? 'gemini' : (provider === 'claude' ? 'claude' : (provider === 'openai' ? 'openai' : undefined)),
+      provider:
+        provider === 'gemini'
+          ? 'gemini'
+          : provider === 'claude'
+          ? 'claude'
+          : provider === 'openai'
+          ? 'openai'
+          : provider === 'ollama'
+          ? 'ollama'
+          : provider === 'nemotron'
+          ? 'nemotron'
+          : undefined,
       category: String(category).toLowerCase(),
       standard: Number(standard) || 6,
       subject: String(subject),
@@ -416,7 +616,16 @@ router.post('/generate', requireAdminAuth, aiGenerationLimiter, async (req: Requ
 
     // Log the failed attempt independently
     await AILogsService.logGeneration({
-      provider: provider === 'gemini' ? 'gemini' : provider === 'openai' ? 'openai' : 'claude',
+      provider:
+        provider === 'gemini'
+          ? 'gemini'
+          : provider === 'openai'
+          ? 'openai'
+          : provider === 'ollama'
+          ? 'ollama'
+          : provider === 'nemotron'
+          ? 'nemotron'
+          : 'claude',
       model: 'unknown',
       generationType: mode,
       groupId: category,

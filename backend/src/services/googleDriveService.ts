@@ -15,7 +15,13 @@ import { Readable } from 'stream';
 import pool from '../db';
 import { getPdfParseClass, cleanText, normalizeTamilPdfText, isClass6TamilTextbook } from './pdfProcessor';
 import { CLASS_6_TAMIL_TERM_1_PAGES } from './class6TamilTerm1Corpus';
-import { getAuthenticatedDriveClient } from './driveOAuthService';
+import {
+  disconnectDriveConnection,
+  getAuthenticatedDriveClient,
+  getDriveConnectionSummary,
+  streamDriveFileById,
+  verifyLiveDriveConnection,
+} from './driveOAuthService';
 
 export const TARGET_FOLDER_NAME = 'TNPSC Study Hub Materials';
 export const DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.file';
@@ -28,6 +34,10 @@ export type DriveConnectionState =
   | 'CONNECTED'
   | 'DISCONNECTED'
   | 'AUTHORIZATION_REQUIRED'
+  | 'REAUTHORIZATION_REQUIRED'
+  | 'REFRESH_FAILED'
+  | 'DRIVE_PERMISSION_ERROR'
+  | 'DRIVE_API_UNAVAILABLE'
   | 'INVALID_CLIENT_SECRET'
   | 'TOKEN_EXPIRED'
   | 'QUOTA_EXCEEDED'
@@ -718,8 +728,21 @@ export async function saveTokens(params: {
 
 /**
  * Obtains an authenticated Google OAuth2 client with automatic access-token refresh.
+ * Prefers the unified encrypted `google_drive_connections` table (`driveOAuthService`)
+ * so Admin re-authorization immediately powers all textbook viewing, syncing, and AI extraction;
+ * falls back to legacy `google_drive_tokens` only when `google_drive_connections` has no record.
  */
 export async function getAuthenticatedClient(redirectUri?: string) {
+  try {
+    const modern = await getAuthenticatedDriveClient();
+    return modern.client as any;
+  } catch (modernErr: any) {
+    // Only fall back to legacy table when no connection exists in google_drive_connections
+    if (modernErr?.uiStatus !== 'NOT_CONNECTED') {
+      throw modernErr;
+    }
+  }
+
   const { clientId, clientSecret, isPlaceholderSecret } = resolveDriveOAuthCredentials();
 
   if (!clientId || isPlaceholderSecret || !clientSecret) {
@@ -1189,10 +1212,7 @@ export async function getConnectionStatus(forceRefresh = false): Promise<{
     hasFormattingIssue: boolean;
   };
 }> {
-  if (!forceRefresh && statusCache.payload && Date.now() < statusCache.expiresAt) {
-    return statusCache.payload;
-  }
-
+  // Check authoritative modern OAuth summary in PostgreSQL first (fast DB query, never stale)
   const {
     clientId,
     clientSecret,
@@ -1229,6 +1249,72 @@ export async function getConnectionStatus(forceRefresh = false): Promise<{
       clientInfo,
       error: errorMsg,
     };
+  }
+
+  // Prefer the active encrypted OAuth connection in google_drive_connections so unified status
+  // never shows stale legacy TOKEN_EXPIRED warnings after Admin has reconnected Google Drive.
+  try {
+    const modernSummary = forceRefresh
+      ? await verifyLiveDriveConnection()
+      : await getDriveConnectionSummary();
+    if (modernSummary.status !== 'NOT_CONNECTED') {
+      const mappedState: DriveConnectionState =
+        modernSummary.connected && modernSummary.driveApiAccessible && modernSummary.folderAccessible
+          ? 'CONNECTED'
+          : modernSummary.oauthStatus === 'DRIVE_PERMISSION_ERROR' || modernSummary.status === 'DRIVE_PERMISSION_ERROR'
+          ? 'DRIVE_PERMISSION_ERROR'
+          : modernSummary.status === 'TOKEN_EXPIRED'
+          ? 'TOKEN_EXPIRED'
+          : modernSummary.status === 'REAUTHORIZATION_REQUIRED'
+          ? 'REAUTHORIZATION_REQUIRED'
+          : modernSummary.status === 'REFRESH_FAILED'
+          ? 'REFRESH_FAILED'
+          : modernSummary.status === 'DRIVE_API_UNAVAILABLE'
+          ? 'DRIVE_API_UNAVAILABLE'
+          : 'CONNECTION_ERROR';
+
+      const result = {
+        connected: Boolean(
+          modernSummary.connected &&
+            modernSummary.oauthVerified &&
+            modernSummary.driveApiAccessible &&
+            modernSummary.folderAccessible
+        ),
+        configured: modernSummary.configured,
+        connectionState: mappedState,
+        errorSource: mappedState === 'CONNECTED' ? undefined : ('oauth' as const),
+        remediationHint:
+          mappedState === 'CONNECTED'
+            ? undefined
+            : 'Click "Connect Google Drive" to refresh or re-authorize your Google Drive connection.',
+        email: modernSummary.accountEmail || undefined,
+        folderName: modernSummary.folderName || TARGET_FOLDER_NAME,
+        folderId: modernSummary.folderId || undefined,
+        error: modernSummary.lastError || undefined,
+        redirectUri: modernSummary.redirectUri || redirectUri,
+        lastSyncAt: modernSummary.lastSyncAt,
+        lastVerifiedAt: modernSummary.lastVerifiedAt,
+        lastPdfTestAt: modernSummary.lastPdfTestAt,
+        accessiblePdfsCount: modernSummary.accessiblePdfsCount,
+        inaccessiblePdfsCount: modernSummary.inaccessiblePdfsCount,
+        clientInfo,
+      };
+      return result;
+    }
+  } catch (modernErr: any) {
+    if (modernErr?.uiStatus && modernErr.uiStatus !== 'NOT_CONNECTED') {
+      return {
+        connected: false,
+        configured: true,
+        connectionState: modernErr.uiStatus as DriveConnectionState,
+        errorSource: 'oauth',
+        remediationHint: 'Click "Connect Google Drive" to re-authorize OAuth access.',
+        folderName: TARGET_FOLDER_NAME,
+        redirectUri,
+        clientInfo,
+        error: modernErr.message,
+      };
+    }
   }
 
   let stored: Awaited<ReturnType<typeof getStoredTokens>> = null;
@@ -1449,15 +1535,34 @@ export async function getFileStream(
   contentType: string;
   statusCode: number;
 }> {
+  try {
+    const modernStream = await streamDriveFileById({ fileId, rangeHeader });
+    return {
+      stream: modernStream.stream,
+      contentLength: modernStream.contentLength ?? (modernStream.fileSize > 0 ? modernStream.fileSize : undefined),
+      contentRange: modernStream.contentRange,
+      contentType: modernStream.mimeType,
+      statusCode: modernStream.statusCode,
+    };
+  } catch (modernErr: any) {
+    if (modernErr?.uiStatus !== 'NOT_CONNECTED') {
+      throw modernErr;
+    }
+  }
+
   const authClient = await getAuthenticatedClient();
   const drive = google.drive({ version: 'v3', auth: authClient });
 
   // 1. Get metadata for content length and mimeType
   const meta = await drive.files.get({
     fileId,
-    fields: 'id, name, size, mimeType',
+    fields: 'id, name, size, mimeType, trashed',
     supportsAllDrives: true,
   });
+
+  if (meta.data.trashed) {
+    throw new Error('PDF file has been trashed in Google Drive.');
+  }
 
   const totalSize = meta.data.size ? parseInt(String(meta.data.size), 10) : 0;
   const contentType = meta.data.mimeType || 'application/pdf';
@@ -1548,7 +1653,8 @@ export async function uploadFileToDrive(params: {
  * Disconnects Google Drive by clearing stored tokens.
  */
 export async function disconnectGoogleDrive(): Promise<void> {
-  await pool.query(`DELETE FROM google_drive_tokens`);
+  await pool.query(`DELETE FROM google_drive_tokens`).catch(() => {});
+  await disconnectDriveConnection().catch(() => {});
   invalidateDriveStatusCache();
   subfolderCache.clear();
 }

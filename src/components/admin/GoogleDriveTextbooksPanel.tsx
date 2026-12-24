@@ -29,22 +29,25 @@ import {
   Trash2,
   Unplug,
   X,
-  XCircle,
-  ZoomIn,
-  ZoomOut,
 } from 'lucide-react'
-import { apiFetch, getAuthenticatedApiUrl } from '../../utils/api'
+import { apiFetch } from '../../utils/api'
+import { GoogleDrivePdfViewer, type GoogleDriveMaterialItem } from '../GoogleDrivePdfViewer'
 import { notifyStudentSync } from '../../utils/studentSync'
 import { GlassSelect } from './GlassSelect'
 import './GoogleDriveTextbooksPanel.css'
 
 type DriveUiStatus =
   | 'NOT_CONNECTED'
+  | 'DISCONNECTED'
   | 'CONNECTING'
   | 'CONNECTED'
   | 'VERIFIED'
   | 'TOKEN_EXPIRED'
   | 'REAUTHORIZATION_REQUIRED'
+  | 'REFRESH_FAILED'
+  | 'DRIVE_PERMISSION_ERROR'
+  | 'QUOTA_EXCEEDED'
+  | 'DRIVE_API_UNAVAILABLE'
   | 'CONNECTION_FAILED'
 
 type SelectionMode = 'manual' | 'filtered' | 'all'
@@ -53,9 +56,12 @@ type BulkScope = 'selected' | 'filtered' | 'all' | 'pending_review' | 'published
 interface DriveStatusData {
   status: DriveUiStatus
   connected: boolean
+  driveApiVerified?: boolean
+  countsVisible?: boolean
   verified: boolean
   configured: boolean
   accountEmail: string | null
+  disconnectedMessage?: string | null
   oauthVerified: boolean
   driveApiAccessible: boolean
   tokenStatus: 'VALID' | 'EXPIRED' | 'REVOKED' | 'MISSING'
@@ -65,6 +71,16 @@ interface DriveStatusData {
   connectedAt: string | null
   lastSyncAt: string | null
   lastError: string | null
+  verifiedCounts?: {
+    actualDrivePdfCount: number
+    validMetadataCount: number
+    pendingReviewCount: number
+    publishedCount: number
+    duplicateFilesCount: number
+    missingDriveFilesCount: number
+    invalidPdfCount: number
+    standardsCoveredCount: number
+  }
 }
 
 interface TextbookCounts {
@@ -265,7 +281,6 @@ export const GoogleDriveTextbooksPanel: React.FC<Props> = ({ token, onSyncComple
   const [editingBook, setEditingBook] = useState<DriveTextbookItem | null>(null)
   const [savingEdit, setSavingEdit] = useState(false)
   const [previewBook, setPreviewBook] = useState<DriveTextbookItem | null>(null)
-  const [previewZoom, setPreviewZoom] = useState(100)
 
   const authHeaders = useMemo<Record<string, string>>(() => {
     const headers: Record<string, string> = {}
@@ -799,6 +814,12 @@ export const GoogleDriveTextbooksPanel: React.FC<Props> = ({ token, onSyncComple
 
   const uiStatus: DriveUiStatus = connecting ? 'CONNECTING' : statusData?.status || 'NOT_CONNECTED'
   const isGreen = uiStatus === 'VERIFIED' || uiStatus === 'CONNECTED'
+  const isDriveVerified = Boolean(
+    isGreen &&
+      statusData?.connected &&
+      (statusData?.driveApiVerified ?? statusData?.folderAccessible !== false) &&
+      statusData?.countsVisible !== false
+  )
   const startRow = totalFiltered === 0 ? 0 : (page - 1) * pageSize + 1
   const endRow = Math.min(totalFiltered, page * pageSize)
 
@@ -844,7 +865,9 @@ export const GoogleDriveTextbooksPanel: React.FC<Props> = ({ token, onSyncComple
           </div>
         </div>
 
-        {/* Folder Sync Row */}
+        {/* Folder Sync Row (only visible once Google Drive is connected & verified) */}
+        {isDriveVerified && (
+        <>
         <div style={{ display: 'flex', gap: '0.55rem', flexWrap: 'wrap', alignItems: 'center', marginTop: '0.9rem', paddingTop: '0.85rem', borderTop: '1px solid rgba(148,163,184,0.14)' }}>
           <input
             type="text"
@@ -893,34 +916,85 @@ export const GoogleDriveTextbooksPanel: React.FC<Props> = ({ token, onSyncComple
             ))}
           </div>
         )}
+        </>
+        )}
 
-        {/* Real-Time PostgreSQL KPI Grid */}
+        {!loading && !isDriveVerified && (
+          <div
+            style={{
+              marginTop: '0.85rem',
+              padding: '0.8rem 1rem',
+              borderRadius: '10px',
+              background: 'rgba(245,158,11,0.12)',
+              border: '1px solid rgba(251,191,36,0.38)',
+              color: '#fde68a',
+              fontSize: '0.84rem',
+              display: 'flex',
+              alignItems: 'center',
+              gap: '0.5rem',
+            }}
+          >
+            <AlertCircle size={16} />
+            <strong>
+              {statusData?.disconnectedMessage ||
+                'Connect your Google Drive account to view and manage your PDF textbooks.'}
+            </strong>
+          </div>
+        )}
+
+        {/* Real-Time Drive-Verified KPI Grid (hidden until verified Drive connection) */}
+        {isDriveVerified && (
         <div className="drive-kpi-grid" style={{ marginTop: '0.95rem' }}>
           <div className="drive-kpi-card">
-            <span className="drive-kpi-label">Total Textbooks</span>
-            <span className="drive-kpi-val" style={{ color: '#f8fafc' }}>{counts.totalTextbooks}</span>
+            <span className="drive-kpi-label">Actual Drive PDFs</span>
+            <span className="drive-kpi-val" style={{ color: '#38bdf8' }}>
+              {statusData?.connected ? (statusData?.verifiedCounts?.actualDrivePdfCount ?? counts.totalTextbooks) : '—'}
+            </span>
+          </div>
+          <div className="drive-kpi-card">
+            <span className="drive-kpi-label">Valid Metadata</span>
+            <span className="drive-kpi-val" style={{ color: '#f8fafc' }}>
+              {statusData?.connected ? counts.totalTextbooks : '—'}
+            </span>
           </div>
           <div className="drive-kpi-card">
             <span className="drive-kpi-label">Pending Review</span>
-            <span className="drive-kpi-val" style={{ color: '#fbbf24' }}>{counts.pendingReview}</span>
+            <span className="drive-kpi-val" style={{ color: '#fbbf24' }}>
+              {statusData?.connected ? counts.pendingReview : '—'}
+            </span>
           </div>
           <div className="drive-kpi-card">
             <span className="drive-kpi-label">Published Textbooks</span>
-            <span className="drive-kpi-val" style={{ color: '#34d399' }}>{counts.publishedTextbooks}</span>
+            <span className="drive-kpi-val" style={{ color: '#34d399' }}>
+              {statusData?.connected ? counts.publishedTextbooks : '—'}
+            </span>
           </div>
           <div className="drive-kpi-card">
-            <span className="drive-kpi-label">Unpublished</span>
-            <span className="drive-kpi-val" style={{ color: '#cbd5e1' }}>{counts.unpublishedTextbooks}</span>
+            <span className="drive-kpi-label">Duplicate Files</span>
+            <span className="drive-kpi-val" style={{ color: '#f472b6' }}>
+              {statusData?.connected ? (statusData?.verifiedCounts?.duplicateFilesCount ?? 0) : '—'}
+            </span>
           </div>
           <div className="drive-kpi-card">
-            <span className="drive-kpi-label">Failed Sync</span>
-            <span className="drive-kpi-val" style={{ color: '#f87171' }}>{counts.failedSync}</span>
+            <span className="drive-kpi-label">Missing / Deleted</span>
+            <span className="drive-kpi-val" style={{ color: '#fb923c' }}>
+              {statusData?.connected ? counts.unavailableFiles : '—'}
+            </span>
           </div>
           <div className="drive-kpi-card">
-            <span className="drive-kpi-label">Unavailable Files</span>
-            <span className="drive-kpi-val" style={{ color: '#fb923c' }}>{counts.unavailableFiles}</span>
+            <span className="drive-kpi-label">Invalid PDFs</span>
+            <span className="drive-kpi-val" style={{ color: '#f87171' }}>
+              {statusData?.connected ? (statusData?.verifiedCounts?.invalidPdfCount ?? 0) : '—'}
+            </span>
+          </div>
+          <div className="drive-kpi-card">
+            <span className="drive-kpi-label">Standards Covered</span>
+            <span className="drive-kpi-val" style={{ color: '#a78bfa' }}>
+              {statusData?.connected ? (statusData?.verifiedCounts?.standardsCoveredCount ?? 0) : '—'}
+            </span>
           </div>
         </div>
+        )}
 
         {(banner || statusData?.lastError) && (
           <div
@@ -967,7 +1041,9 @@ export const GoogleDriveTextbooksPanel: React.FC<Props> = ({ token, onSyncComple
         )}
       </div>
 
-      {/* 2. Prominent Global Bulk Management Bar (Accessible Without Checkboxes) */}
+      {/* 2. Prominent Global Bulk Management Bar (only visible after verified Drive connection) */}
+      {isDriveVerified && (
+      <>
       <div className="drive-global-bar">
         <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', flexWrap: 'wrap' }}>
           <span className="drive-selection-badge">
@@ -1252,7 +1328,7 @@ export const GoogleDriveTextbooksPanel: React.FC<Props> = ({ token, onSyncComple
                           </button>
                         ) : (
                           <div className="drive-row-actions">
-                            <button type="button" className="drive-act-btn drive-act-btn--view" title="Preview PDF" onClick={() => { setPreviewZoom(100); setPreviewBook(b) }}>
+                            <button type="button" className="drive-act-btn drive-act-btn--view" title="Preview PDF" onClick={() => setPreviewBook(b)}>
                               <Eye size={13} /> View
                             </button>
                             <button type="button" className="drive-act-btn drive-act-btn--edit" title="Edit Metadata" onClick={() => setEditingBook({ ...b })}>
@@ -1475,6 +1551,9 @@ export const GoogleDriveTextbooksPanel: React.FC<Props> = ({ token, onSyncComple
         </div>
       )}
 
+      </>
+      )}
+
       {/* EDIT METADATA MODAL */}
       {editingBook && (
         <div className="drive-fullscreen-modal" onClick={() => setEditingBook(null)}>
@@ -1532,35 +1611,25 @@ export const GoogleDriveTextbooksPanel: React.FC<Props> = ({ token, onSyncComple
       )}
 
       {/* SECURE PDF PREVIEW MODAL */}
-      {previewBook && (
-        <div className="drive-fullscreen-modal" onClick={() => setPreviewBook(null)}>
-          <div className="drive-modal-box" style={{ maxWidth: '1040px', height: '88vh', display: 'flex', flexDirection: 'column' }} onClick={(e) => e.stopPropagation()}>
-            <div className="drive-modal-head">
-              <div>
-                <strong style={{ color: '#f8fafc' }}>{previewBook.bookName}</strong>
-                <div style={{ fontSize: '0.75rem', color: '#94a3b8' }}>
-                  {previewBook.standard}th • {previewBook.subject} • {previewBook.medium} • {formatBytes(previewBook.fileSize)}
-                </div>
-              </div>
-              <div className="drive-global-actions">
-                <button type="button" className="drive-btn drive-btn-neutral" style={{ height: '32px' }} onClick={() => setPreviewZoom((z) => Math.max(60, z - 15))}><ZoomOut size={14} /></button>
-                <span style={{ fontSize: '0.75rem', color: '#cbd5e1' }}>{previewZoom}%</span>
-                <button type="button" className="drive-btn drive-btn-neutral" style={{ height: '32px' }} onClick={() => setPreviewZoom((z) => Math.min(180, z + 15))}><ZoomIn size={14} /></button>
-                <button type="button" className="drive-btn drive-btn-danger-outline" style={{ height: '32px' }} onClick={() => void handleRowAction(previewBook.id, 'reject')}><XCircle size={14} /> Reject</button>
-                <button type="button" className="drive-btn drive-btn-publish" style={{ height: '32px' }} onClick={() => void handleRowAction(previewBook.id, 'publish')}><Send size={14} /> Publish</button>
-                <button type="button" className="admin-modal-close" onClick={() => setPreviewBook(null)}><X size={18} /></button>
-              </div>
-            </div>
-            <div style={{ flex: 1, padding: '0.5rem', background: '#020617' }}>
-              <iframe
-                src={`${getAuthenticatedApiUrl(`/api/drive/files/${previewBook.id}/preview`)}#toolbar=1&navpanes=1&zoom=${previewZoom}`}
-                title={previewBook.bookName}
-                style={{ width: '100%', height: '100%', border: 'none', borderRadius: '8px' }}
-              />
-            </div>
-          </div>
-        </div>
-      )}
+      <GoogleDrivePdfViewer
+        isOpen={Boolean(previewBook)}
+        onClose={() => setPreviewBook(null)}
+        material={
+          previewBook
+            ? ({
+                id: previewBook.id,
+                fileName: previewBook.fileName || previewBook.bookName,
+                subject: previewBook.subject,
+                standard: previewBook.standard,
+                term: previewBook.standard >= 11 ? previewBook.volume || undefined : previewBook.term || undefined,
+                medium: previewBook.medium,
+                fileSize: previewBook.fileSize,
+                viewUrl: `/api/drive/files/${previewBook.id}/preview`,
+                downloadUrl: `/api/drive/files/${previewBook.id}/preview?download=1`,
+              } as GoogleDriveMaterialItem)
+            : null
+        }
+      />
     </div>
   )
 }

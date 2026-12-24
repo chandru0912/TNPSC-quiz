@@ -15,8 +15,44 @@ import {
   exportStudentLoginUsersCsv,
   exportIndividualStudentLoginHistoryCsv,
 } from '../services/studentLoginUsersService';
+import { getCached, setCached } from '../utils/cache';
 
 const router = Router();
+
+// In-flight deduplication + TTL caching for analytics endpoints to protect Neon compute/egress quotas
+const inFlightAnalytics = new Map<string, Promise<any>>();
+const ANALYTICS_TTL_MS = 60_000;
+const ANALYTICS_LIVE_TTL_MS = 15_000;
+
+async function cachedAnalyticsFetch<T>(
+  cacheKey: string,
+  ttlMs: number,
+  bypassCache: boolean,
+  fetcher: () => Promise<T>
+): Promise<{ data: T; cached: boolean }> {
+  if (!bypassCache) {
+    const hit = getCached<T>(cacheKey);
+    if (hit !== null) {
+      return { data: hit, cached: true };
+    }
+  }
+  const existing = inFlightAnalytics.get(cacheKey);
+  if (existing) {
+    const data = await existing;
+    return { data, cached: false };
+  }
+  const promise = fetcher()
+    .then((result) => {
+      setCached(cacheKey, result, ttlMs);
+      return result;
+    })
+    .finally(() => {
+      inFlightAnalytics.delete(cacheKey);
+    });
+  inFlightAnalytics.set(cacheKey, promise);
+  const data = await promise;
+  return { data, cached: false };
+}
 
 export type AnalyticsRange = 'today' | '7d' | '30d' | '90d' | 'all';
 const VALID_RANGES = new Set<AnalyticsRange>(['today', '7d', '30d', '90d', 'all']);
@@ -41,9 +77,17 @@ const DB_CONNECTIVITY_CODES = new Set([
   '57P03',
 ]);
 
+const DB_QUOTA_CODES = new Set(['53000', '53100', '53200', '53300']);
+
 function handleAnalyticsRouteError(res: Response, label: string, req: Request, err: any) {
   const code = String(err?.code || '');
   const msg = String(err?.message || 'Unexpected analytics error');
+  const isQuotaError =
+    DB_QUOTA_CODES.has(code) ||
+    /exceeded the quota|insufficient_resources|compute time quota|data transfer quota/i.test(msg);
+  const isQueryTimeout =
+    code === '57014' ||
+    /statement timeout|canceling statement due to statement timeout|query read timeout/i.test(msg);
   const isDbOutage =
     DB_CONNECTIVITY_CODES.has(code) ||
     /getaddrinfo|timeout exceeded when trying to connect|connection terminated|cannot connect/i.test(msg);
@@ -54,6 +98,25 @@ function handleAnalyticsRouteError(res: Response, label: string, req: Request, e
     code: code || 'UNKNOWN',
     message: msg,
   });
+
+  if (isQuotaError) {
+    return res.status(503).json({
+      status: 'error',
+      code: 'DATABASE_QUOTA_EXCEEDED',
+      provider: 'neon_postgresql',
+      message:
+        'Neon PostgreSQL project quota exceeded (SQLSTATE 53000). Check Compute / Data Transfer / Storage usage in Neon Console. Existing student and question data is safe.',
+      detail: process.env.NODE_ENV === 'production' ? undefined : msg,
+    });
+  }
+
+  if (isQueryTimeout) {
+    return res.status(504).json({
+      status: 'error',
+      code: 'ANALYTICS_QUERY_TIMEOUT',
+      message: 'Analytics query timed out. Try a shorter date range or retry in a moment.',
+    });
+  }
 
   if (isDbOutage) {
     return res.status(503).json({
@@ -251,8 +314,12 @@ router.get(['/overview', '/', ''], requireAdminAuth, async (req: Request, res: R
   try {
     const range = normalizeRange(req.query.range);
     const district = typeof req.query.district === 'string' ? req.query.district : undefined;
-    const data = await AnalyticsService.getOverview(range, district);
-    return res.status(200).json({ status: 'success', data });
+    const bypass = req.query.refresh === '1' || req.query.refresh === 'true';
+    const key = `analytics:overview:${range}:${district || 'all'}`;
+    const { data, cached } = await cachedAnalyticsFetch(key, ANALYTICS_TTL_MS, bypass, () =>
+      AnalyticsService.getOverview(range, district)
+    );
+    return res.status(200).json({ status: 'success', cached, data });
   } catch (err: any) {
     return handleAnalyticsRouteError(res, 'Overview', req, err);
   }
@@ -262,8 +329,12 @@ router.get(['/overview', '/', ''], requireAdminAuth, async (req: Request, res: R
 router.get('/geographic', requireAdminAuth, async (req: Request, res: Response) => {
   try {
     const range = normalizeRange(req.query.range);
-    const data = await AnalyticsService.getGeographic(range);
-    return res.status(200).json({ status: 'success', data });
+    const bypass = req.query.refresh === '1' || req.query.refresh === 'true';
+    const key = `analytics:geographic:${range}`;
+    const { data, cached } = await cachedAnalyticsFetch(key, ANALYTICS_TTL_MS, bypass, () =>
+      AnalyticsService.getGeographic(range)
+    );
+    return res.status(200).json({ status: 'success', cached, data });
   } catch (err: any) {
     return handleAnalyticsRouteError(res, 'Geographic', req, err);
   }
@@ -272,8 +343,11 @@ router.get('/geographic', requireAdminAuth, async (req: Request, res: Response) 
 // 5. Live Website Visitor Monitor
 router.get('/live', requireAdminAuth, async (req: Request, res: Response) => {
   try {
-    const data = await AnalyticsService.getLiveMonitor();
-    return res.status(200).json({ status: 'success', data });
+    const bypass = req.query.refresh === '1' || req.query.refresh === 'true';
+    const { data, cached } = await cachedAnalyticsFetch('analytics:live', ANALYTICS_LIVE_TTL_MS, bypass, () =>
+      AnalyticsService.getLiveMonitor()
+    );
+    return res.status(200).json({ status: 'success', cached, data });
   } catch (err: any) {
     return handleAnalyticsRouteError(res, 'Live', req, err);
   }
@@ -284,8 +358,12 @@ router.get('/traffic', requireAdminAuth, async (req: Request, res: Response) => 
   try {
     const range = normalizeRange(req.query.range);
     const district = typeof req.query.district === 'string' ? req.query.district : undefined;
-    const data = await AnalyticsService.getTraffic(range, district);
-    return res.status(200).json({ status: 'success', data });
+    const bypass = req.query.refresh === '1' || req.query.refresh === 'true';
+    const key = `analytics:traffic:${range}:${district || 'all'}`;
+    const { data, cached } = await cachedAnalyticsFetch(key, ANALYTICS_TTL_MS, bypass, () =>
+      AnalyticsService.getTraffic(range, district)
+    );
+    return res.status(200).json({ status: 'success', cached, data });
   } catch (err: any) {
     return handleAnalyticsRouteError(res, 'Traffic', req, err);
   }
@@ -296,8 +374,12 @@ router.get('/subscriptions', requireAdminAuth, async (req: Request, res: Respons
   try {
     const range = normalizeRange(req.query.range);
     const district = typeof req.query.district === 'string' ? req.query.district : undefined;
-    const data = await AnalyticsService.getSubscriptions(range, district);
-    return res.status(200).json({ status: 'success', data });
+    const bypass = req.query.refresh === '1' || req.query.refresh === 'true';
+    const key = `analytics:subscriptions:${range}:${district || 'all'}`;
+    const { data, cached } = await cachedAnalyticsFetch(key, ANALYTICS_TTL_MS, bypass, () =>
+      AnalyticsService.getSubscriptions(range, district)
+    );
+    return res.status(200).json({ status: 'success', cached, data });
   } catch (err: any) {
     return handleAnalyticsRouteError(res, 'Subscriptions', req, err);
   }
@@ -308,8 +390,12 @@ router.get('/students', requireAdminAuth, async (req: Request, res: Response) =>
   try {
     const range = normalizeRange(req.query.range);
     const district = typeof req.query.district === 'string' ? req.query.district : undefined;
-    const data = await AnalyticsService.getStudents(range, district);
-    return res.status(200).json({ status: 'success', data });
+    const bypass = req.query.refresh === '1' || req.query.refresh === 'true';
+    const key = `analytics:students:${range}:${district || 'all'}`;
+    const { data, cached } = await cachedAnalyticsFetch(key, ANALYTICS_TTL_MS, bypass, () =>
+      AnalyticsService.getStudents(range, district)
+    );
+    return res.status(200).json({ status: 'success', cached, data });
   } catch (err: any) {
     return handleAnalyticsRouteError(res, 'Students', req, err);
   }
@@ -320,8 +406,12 @@ router.get('/performance', requireAdminAuth, async (req: Request, res: Response)
   try {
     const range = normalizeRange(req.query.range);
     const district = typeof req.query.district === 'string' ? req.query.district : undefined;
-    const data = await AnalyticsService.getPerformance(range, district);
-    return res.status(200).json({ status: 'success', data });
+    const bypass = req.query.refresh === '1' || req.query.refresh === 'true';
+    const key = `analytics:performance:${range}:${district || 'all'}`;
+    const { data, cached } = await cachedAnalyticsFetch(key, ANALYTICS_TTL_MS, bypass, () =>
+      AnalyticsService.getPerformance(range, district)
+    );
+    return res.status(200).json({ status: 'success', cached, data });
   } catch (err: any) {
     return handleAnalyticsRouteError(res, 'Performance', req, err);
   }

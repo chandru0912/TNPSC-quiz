@@ -86,6 +86,8 @@ export async function ensurePreviousPapersAdminSchema(): Promise<void> {
         ALTER TABLE previous_year_paper_questions ADD COLUMN IF NOT EXISTS has_diagram_hint BOOLEAN DEFAULT false;
         ALTER TABLE previous_year_paper_questions ADD COLUMN IF NOT EXISTS medium VARCHAR(40) DEFAULT 'English';
         ALTER TABLE previous_year_paper_questions ADD COLUMN IF NOT EXISTS is_approved BOOLEAN DEFAULT false;
+        ALTER TABLE previous_year_paper_questions ADD COLUMN IF NOT EXISTS verification_status VARCHAR(32);
+        ALTER TABLE previous_year_paper_questions ADD COLUMN IF NOT EXISTS verification_source TEXT;
 
         CREATE TABLE IF NOT EXISTS previous_paper_answer_keys (
           id SERIAL PRIMARY KEY,
@@ -1965,7 +1967,9 @@ export async function createPaperFromPastedQuestions(params: {
     optionD: string;
     correctAnswer: number | null;
     answerVerificationStatus?: string;
+    verificationStatus?: string;
     verificationSource?: string;
+    isApproved?: boolean;
     medium?: string;
     explanation?: string;
     subject?: string;
@@ -2081,7 +2085,7 @@ export async function createPaperFromPastedQuestions(params: {
 
     // Batch insert questions (50 rows per statement) inside the transaction so 200-500+ questions save in < 500ms
     const INSERT_BATCH_SIZE = 50;
-    const COLS_PER_ROW = 21;
+    const COLS_PER_ROW = 24;
 
     for (let batchStart = 0; batchStart < params.questions.length; batchStart += INSERT_BATCH_SIZE) {
       const batch = params.questions.slice(batchStart, batchStart + INSERT_BATCH_SIZE);
@@ -2102,28 +2106,40 @@ export async function createPaperFromPastedQuestions(params: {
           !String(q.optionB || '').trim() ||
           !String(q.optionC || '').trim() ||
           !String(q.optionD || '').trim();
-        const rawVerifyStatus = String(q.answerVerificationStatus || '').toUpperCase();
+        const rawVerifyStatus = String(q.verificationStatus || q.answerVerificationStatus || '').toUpperCase();
         const ansStatus: AnswerVerificationStatus =
-          rawVerifyStatus === 'VERIFIED'
+          rawVerifyStatus === 'VERIFIED' || rawVerifyStatus === 'APPROVED' || rawVerifyStatus === 'ORIGINAL_KEY_ONLY'
             ? 'admin_verified'
-            : rawVerifyStatus === 'ANSWER_CONFLICT' || rawVerifyStatus === 'NEEDS_REVIEW' || rawVerifyStatus === 'ANSWER_MISSING'
-            ? 'unverified'
-            : hasValidAns
-            ? 'admin_verified'
-            : 'unverified';
+            : rawVerifyStatus === 'ANSWER_CONFLICT'
+              ? 'conflict'
+              : rawVerifyStatus === 'NEEDS_REVIEW' || rawVerifyStatus === 'ANSWER_MISSING' || rawVerifyStatus === 'MISSING_ANSWER'
+                ? 'unverified'
+                : hasValidAns
+                  ? 'admin_verified'
+                  : 'unverified';
+        const isExplicitlyApproved =
+          (Boolean(q.isApproved) || rawVerifyStatus === 'APPROVED') &&
+          !missingOpts &&
+          hasValidAns &&
+          !Boolean(q.isDuplicate) &&
+          rawVerifyStatus !== 'REJECTED';
         const needsReview =
-          Boolean(q.needsReview) ||
-          missingOpts ||
-          !hasValidAns ||
-          rawVerifyStatus === 'ANSWER_CONFLICT' ||
-          Boolean(q.isDuplicate);
+          !isExplicitlyApproved &&
+          (Boolean(q.needsReview) ||
+            missingOpts ||
+            !hasValidAns ||
+            rawVerifyStatus === 'ANSWER_CONFLICT' ||
+            rawVerifyStatus === 'NEEDS_REVIEW' ||
+            Boolean(q.isDuplicate));
         const expText = q.explanation?.trim() || null;
         const ansSource = q.verificationSource?.trim() || (hasValidAns ? 'manual_paste' : null);
         const rowMedium = q.medium?.trim() || cleanMedium;
+        const rowVerifyStatus =
+          rawVerifyStatus || (isExplicitlyApproved ? 'APPROVED' : needsReview ? 'NEEDS_REVIEW' : 'VERIFIED');
 
         const base = offset * COLS_PER_ROW;
         rowPlaceholders.push(
-          `($${base + 1}, $${base + 2}, $${base + 3}, $${base + 4}, $${base + 5}, $${base + 6}, $${base + 7}, $${base + 8}, $${base + 9}, $${base + 10}, $${base + 11}, $${base + 12}, $${base + 13}, $${base + 14}, $${base + 15}, $${base + 16}, $${base + 17}, $${base + 18}, $${base + 19}, $${base + 20}, $${base + 21}, false)`
+          `($${base + 1}, $${base + 2}, $${base + 3}, $${base + 4}, $${base + 5}, $${base + 6}, $${base + 7}, $${base + 8}, $${base + 9}, $${base + 10}, $${base + 11}, $${base + 12}, $${base + 13}, $${base + 14}, $${base + 15}, $${base + 16}, $${base + 17}, $${base + 18}, $${base + 19}, $${base + 20}, $${base + 21}, $${base + 22}, $${base + 23}, $${base + 24})`
         );
 
         values.push(
@@ -2147,7 +2163,10 @@ export async function createPaperFromPastedQuestions(params: {
           needsReview ? 'needs_review' : 'ok',
           needsReview,
           q.reviewNote || null,
-          rowMedium
+          rowMedium,
+          isExplicitlyApproved,
+          rowVerifyStatus,
+          ansSource
         );
       }
 
@@ -2156,7 +2175,8 @@ export async function createPaperFromPastedQuestions(params: {
            paper_id, question_number, original_question_number, section,
            subject, topic, question_text, option_a, option_b, option_c, option_d,
            correct_answer, answer_status, answer_source, explanation, explanation_source,
-           is_duplicate, extraction_status, needs_review, review_note, medium, is_approved
+           is_duplicate, extraction_status, needs_review, review_note, medium, is_approved,
+           verification_status, verification_source
          )
          VALUES ${rowPlaceholders.join(', ')}`,
         values

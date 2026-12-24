@@ -57,6 +57,7 @@ export default defineConfig({
     rollupOptions: {
       output: {
         manualChunks(id) {
+          // Vendor chunks
           if (id.includes('node_modules/react/') || id.includes('node_modules/react-dom/') || id.includes('node_modules/react-router-dom/')) {
             return 'vendor-react'
           }
@@ -65,6 +66,24 @@ export default defineConfig({
           }
           if (id.includes('node_modules/lucide-react/')) {
             return 'vendor-icons'
+          }
+          // Heavy libraries - separate chunks
+          if (id.includes('node_modules/three/')) {
+            return 'vendor-three'
+          }
+          if (id.includes('node_modules/recharts/')) {
+            return 'vendor-recharts'
+          }
+          if (id.includes('node_modules/@radix-ui/') || id.includes('node_modules/radix-ui/')) {
+            return 'vendor-radix'
+          }
+          // Data files - separate chunks
+          if (id.includes('src/data/') && (id.includes('syllabus') || id.includes('tamil') || id.includes('comprehensive'))) {
+            return 'data-syllabus'
+          }
+          // Admin section chunks
+          if (id.includes('src/pages/Admin/sections/')) {
+            return 'admin-sections'
           }
         },
       },

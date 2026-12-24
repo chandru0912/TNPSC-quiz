@@ -74,6 +74,49 @@ function stripTrailingCommasOutsideStrings(input: string): string {
   return out;
 }
 
+/**
+ * Escapes raw newlines/tabs inside JSON strings and inserts missing commas between
+ * adjacent properties/objects when Gemini omits a separator.
+ */
+function repairCommonJsonGlitches(input: string): string {
+  let escapedStrings = '';
+  let inString = false;
+  let escape = false;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
+    if (inString) {
+      if (escape) {
+        escapedStrings += ch;
+        escape = false;
+      } else if (ch === '\\') {
+        escapedStrings += ch;
+        escape = true;
+      } else if (ch === '"') {
+        escapedStrings += ch;
+        inString = false;
+      } else if (ch === '\n') {
+        escapedStrings += '\\n';
+      } else if (ch === '\r') {
+        escapedStrings += '\\r';
+      } else if (ch === '\t') {
+        escapedStrings += '\\t';
+      } else {
+        escapedStrings += ch;
+      }
+      continue;
+    }
+    if (ch === '"') inString = true;
+    escapedStrings += ch;
+  }
+
+  return stripTrailingCommasOutsideStrings(
+    escapedStrings
+      .replace(/\}\s*\{/g, '}, {')
+      .replace(/"\s*\n\s*("[^"]+"\s*:)/g, '",\n$1')
+      .replace(/\b(true|false|null|\d+)\s*\n\s*("[^"]+"\s*:)/g, '$1,\n$2')
+  );
+}
+
 export function parseGeminiJsonResponse<T>(raw: string): T {
   if (!raw || !raw.trim()) {
     throw new Error('Received empty content from Google Gemini API.');
@@ -105,11 +148,21 @@ export function parseGeminiJsonResponse<T>(raw: string): T {
   try {
     return JSON.parse(cleaned) as T;
   } catch (parseError: any) {
-    // Safe fallback: strip only trailing commas outside string literals
+    // Safe fallback 1: strip only trailing commas outside string literals
     try {
       const safeCleaned = stripTrailingCommasOutsideStrings(cleaned);
       if (safeCleaned !== cleaned) {
         return JSON.parse(safeCleaned) as T;
+      }
+    } catch {
+      // Fall through to structural repair
+    }
+
+    // Safe fallback 2: escape literal control chars in strings + repair missing commas
+    try {
+      const repaired = repairCommonJsonGlitches(cleaned);
+      if (repaired !== cleaned) {
+        return JSON.parse(repaired) as T;
       }
     } catch {
       // Fall through to structured error reporting with original parseError

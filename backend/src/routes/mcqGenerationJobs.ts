@@ -76,7 +76,11 @@ router.post('/', aiGenerationLimiter, async (req: AuthenticatedRequest, res: Res
 
     const rawProvider = String(body.provider || '').toLowerCase().trim();
     const provider: AIProviderName | undefined =
-      rawProvider === 'claude' || rawProvider === 'gemini' || rawProvider === 'openai'
+      rawProvider === 'claude' ||
+      rawProvider === 'gemini' ||
+      rawProvider === 'openai' ||
+      rawProvider === 'ollama' ||
+      rawProvider === 'nemotron'
         ? (rawProvider as AIProviderName)
         : undefined;
 

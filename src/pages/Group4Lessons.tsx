@@ -24,6 +24,7 @@ import {
 } from '../data/group4SyllabusData'
 import { apiFetch } from '../utils/api'
 import { dynamicSyllabusService } from '../services/dynamicSyllabusService'
+import { subscribeStudentSync } from '../utils/studentSync'
 import { compareLessons } from '../utils/naturalSort'
 import './Group1Lessons.css'
 
@@ -117,7 +118,7 @@ const Group4Lessons = () => {
               clonedUnit.title = exactTitle
               clonedUnit.tamilTitle = exactTitle
               clonedUnit.unitNumber = match.unit_code || clonedUnit.unitNumber
-              clonedUnit.questionCount = match.question_count || clonedUnit.questionCount
+              clonedUnit.questionCount = Number(match.live_question_count ?? match.question_count ?? 0)
             }
           }
         }
@@ -189,10 +190,14 @@ const Group4Lessons = () => {
     const unsubscribe = dynamicSyllabusService.subscribe(() => {
       fetchDynamicContent()
     })
+    const unsubscribeSync = subscribeStudentSync(() => {
+      fetchDynamicContent()
+    })
 
     return () => {
       isCancelled = true
       unsubscribe()
+      unsubscribeSync()
     }
   }, [baseUnit, activeSubjectId, parsedUnitId])
 

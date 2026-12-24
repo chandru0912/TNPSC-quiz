@@ -2,10 +2,12 @@ import React, { useState } from 'react';
 import type { CanonicalUnitDraft, GeneratedNotesDraft, GeneratedMCQDraft } from './types';
 import { CheckCircle2, AlertTriangle, Loader2, Sparkles, Folder } from 'lucide-react';
 import { apiFetch } from '../../../utils/api';
+import { TamilValidationPanel } from './TamilValidationPanel';
 
 interface PhaseDPublishProps {
   examId: string;
   units: CanonicalUnitDraft[];
+  setUnits?: React.Dispatch<React.SetStateAction<CanonicalUnitDraft[]>>;
   notesMap: Record<string, GeneratedNotesDraft>;
   mcqsMap: Record<string, GeneratedMCQDraft[]>;
   onPublished: () => void;
@@ -15,6 +17,7 @@ interface PhaseDPublishProps {
 export const PhaseDPublish: React.FC<PhaseDPublishProps> = ({
   examId,
   units,
+  setUnits,
   notesMap,
   mcqsMap,
   onPublished,
@@ -110,6 +113,49 @@ export const PhaseDPublish: React.FC<PhaseDPublishProps> = ({
       setErrorMsg(err.message || 'Transaction failed while publishing.');
     } finally {
       setPublishing(false);
+    }
+  };
+
+  const applySingleDraftFix = (finding: any, correctedText: string) => {
+    if (!setUnits) return;
+    setUnits((prev) =>
+      prev.map((u, uIdx) => {
+        if (uIdx !== finding.unitIndex) return u;
+        if (finding.recordType === 'draft_unit_title') {
+          return { ...u, title: correctedText };
+        }
+        if (finding.recordType === 'draft_unit_description') {
+          return { ...u, description: correctedText };
+        }
+        if (finding.recordType === 'draft_unit_topic' && finding.topicIndex != null) {
+          const nextTopics = [...(u.syllabus_topics || [])];
+          nextTopics[finding.topicIndex] = correctedText;
+          return { ...u, syllabus_topics: nextTopics };
+        }
+        if (finding.lessonIndex != null) {
+          const nextLessons = (u.lessons || []).map((l, lIdx) => {
+            if (lIdx !== finding.lessonIndex) return l;
+            if (finding.recordType === 'draft_lesson_title') {
+              return { ...l, title: correctedText };
+            }
+            if (finding.recordType === 'draft_topic_name' && finding.topicIndex != null) {
+              const nextT = (l.topics || []).map((t, tIdx) =>
+                tIdx === finding.topicIndex ? { ...t, topic_name: correctedText } : t
+              );
+              return { ...l, topics: nextT };
+            }
+            return l;
+          });
+          return { ...u, lessons: nextLessons };
+        }
+        return u;
+      })
+    );
+  };
+
+  const applyBulkDraftFixes = (findings: any[]) => {
+    for (const f of findings) {
+      applySingleDraftFix(f, f.result.corrected_text);
     }
   };
 
@@ -254,6 +300,15 @@ export const PhaseDPublish: React.FC<PhaseDPublishProps> = ({
           </div>
         </div>
       )}
+
+      {/* 2.75 Tamil Spelling & Grammar Validation Gate */}
+      <TamilValidationPanel
+        examId={examId}
+        draftUnits={activeUnits}
+        onApplyDraftFix={applySingleDraftFix}
+        onBulkApplyDraftFixes={applyBulkDraftFixes}
+        compactMode
+      />
 
       {/* 3. Review Hierarchy Tree */}
       <div style={{ maxHeight: '340px', overflowY: 'auto', background: 'rgba(15, 23, 42, 0.6)', border: '1px solid rgba(148, 163, 184, 0.15)', borderRadius: '10px', padding: '1rem' }}>

@@ -45,6 +45,12 @@ import {
   verifyDriveTextbookFile,
 } from '../services/googleDriveTextbookLibraryService';
 import {
+  auditAllDriveTextbooksAccess,
+  getConnectedDriveAccountIdentity,
+  getDriveConnectionSummary,
+  sendDrivePdfHttpResponse,
+} from '../services/driveOAuthService';
+import {
   TNPSC_GROUPS_LIST,
   STANDARDS_LIST,
   SAMACHEER_CATALOG,
@@ -557,9 +563,78 @@ router.get('/', async (req: Request, res: Response) => {
   try {
     const { group, groupId, standard, subject, medium, status, search } = req.query;
     const effectiveGroup = group || groupId;
-    const conditions: string[] = [];
+
+    const [driveIdentity, driveSummary] = await Promise.all([
+      getConnectedDriveAccountIdentity().catch(() => ({
+        connected: false,
+        driveApiVerified: false,
+        folderAccessible: false,
+        accountEmail: null,
+        accountId: null,
+        connectionStatus: 'NOT_CONNECTED' as const,
+      })),
+      getDriveConnectionSummary().catch(() => null),
+    ]);
+    const isDriveConnected = Boolean(
+      driveIdentity.connected &&
+        driveIdentity.driveApiVerified &&
+        driveSummary?.driveApiVerified &&
+        driveIdentity.accountEmail
+    );
+    const connectedEmail = driveIdentity.accountEmail || '';
+
+    if (!isDriveConnected) {
+      return res.status(200).json({
+        status: 'success',
+        driveConnected: false,
+        driveApiVerified: false,
+        countsVisible: false,
+        connectionState: driveSummary?.oauthStatus || 'DISCONNECTED',
+        connectedAccountEmail: null,
+        disconnectedMessage:
+          driveSummary?.disconnectedMessage ||
+          'Connect your Google Drive account to view and manage your PDF textbooks.',
+        metrics: {
+          totalTextbooks: 0,
+          stagingCount: 0,
+          publishedCount: 0,
+          classesCovered: 0,
+          countsVisible: false,
+          driveConnected: false,
+          driveApiVerified: false,
+          connectedAccountEmail: null,
+          disconnectedMessage:
+            driveSummary?.disconnectedMessage ||
+            'Connect your Google Drive account to view and manage your PDF textbooks.',
+          verifiedCounts: {
+            actualDrivePdfCount: 0,
+            validMetadataCount: 0,
+            pendingReviewCount: 0,
+            publishedCount: 0,
+            duplicateFilesCount: 0,
+            missingDriveFilesCount: 0,
+            invalidPdfCount: 0,
+            standardsCoveredCount: 0,
+          },
+          cachedMetadata: null,
+        },
+        data: [],
+      });
+    }
+
+    const conditions: string[] = ['deleted_at IS NULL'];
     const values: any[] = [];
     let pIdx = 1;
+
+    if (isDriveConnected) {
+      conditions.push(
+        `(google_drive_file_id IS NULL OR (LOWER(COALESCE(drive_account_email, '')) = LOWER($${pIdx++}) AND COALESCE(drive_available, true) = true AND COALESCE(is_invalid_pdf, false) = false))`
+      );
+      values.push(connectedEmail);
+    } else {
+      // Never serve Drive-backed cached records as live textbooks when Google Drive is disconnected
+      conditions.push(`google_drive_file_id IS NULL`);
+    }
 
     if (effectiveGroup && typeof effectiveGroup === 'string' && effectiveGroup !== 'all') {
       conditions.push(`group_id = $${pIdx++}`);
@@ -597,6 +672,7 @@ router.get('/', async (req: Request, res: Response) => {
       SELECT id, group_id, standard, subject, medium, term, unit, lesson, book_name, file_size, page_count, status, error_message,
              pdf_type, total_pages, native_pages, ocr_pages, failed_pages, completion_percentage,
              extraction_status, extraction_method, extracted_at, google_drive_file_id, file_path,
+             publication_status, review_status, drive_available, drive_account_email,
              indexed_pages, indexing_status, indexed_lessons_count, last_indexed_at, created_at, updated_at
       FROM textbooks
       ${whereClause}
@@ -605,25 +681,76 @@ router.get('/', async (req: Request, res: Response) => {
 
     const result = await pool.query(query, values);
 
-    // Global Metrics for Textbooks HUD
-    const metricsResult = await pool.query(`
-      SELECT 
-        COUNT(*) as total_count,
-        COUNT(CASE WHEN status IN ('uploaded', 'processing', 'staging') THEN 1 END) as staging_count,
-        COUNT(CASE WHEN status IN ('completed', 'published') THEN 1 END) as published_count,
-        COUNT(DISTINCT standard) as standards_count
-      FROM textbooks;
-    `);
-    const metricsRow = metricsResult.rows[0];
+    // Separated verified metrics (scoped strictly to connected Drive account; never counts unavailable/cached Drive rows when disconnected)
+    const metricsResult = await pool.query(
+      `
+      SELECT
+        COUNT(*) FILTER (
+          WHERE deleted_at IS NULL
+            AND (
+              google_drive_file_id IS NULL
+              OR ($1::boolean = true AND LOWER(COALESCE(drive_account_email, '')) = LOWER($2) AND COALESCE(drive_available, true) = true AND COALESCE(is_invalid_pdf, false) = false)
+            )
+        )::int AS total_count,
+        COUNT(*) FILTER (
+          WHERE deleted_at IS NULL
+            AND (
+              (google_drive_file_id IS NOT NULL AND $1::boolean = true AND LOWER(COALESCE(drive_account_email, '')) = LOWER($2) AND COALESCE(drive_available, true) = true AND COALESCE(is_invalid_pdf, false) = false AND UPPER(COALESCE(publication_status, 'PENDING_REVIEW')) IN ('PENDING_REVIEW', 'UNPUBLISHED'))
+              OR (google_drive_file_id IS NULL AND status IN ('uploaded', 'processing', 'staging'))
+            )
+        )::int AS staging_count,
+        COUNT(*) FILTER (
+          WHERE deleted_at IS NULL
+            AND (
+              (google_drive_file_id IS NOT NULL AND $1::boolean = true AND LOWER(COALESCE(drive_account_email, '')) = LOWER($2) AND COALESCE(drive_available, true) = true AND COALESCE(is_invalid_pdf, false) = false AND UPPER(COALESCE(publication_status, '')) = 'PUBLISHED')
+              OR (google_drive_file_id IS NULL AND status IN ('completed', 'published'))
+            )
+        )::int AS published_count,
+        COUNT(DISTINCT standard) FILTER (
+          WHERE deleted_at IS NULL
+            AND (
+              google_drive_file_id IS NULL
+              OR ($1::boolean = true AND LOWER(COALESCE(drive_account_email, '')) = LOWER($2) AND COALESCE(drive_available, true) = true AND COALESCE(is_invalid_pdf, false) = false)
+            )
+        )::int AS standards_count
+      FROM textbooks
+      `,
+      [isDriveConnected, connectedEmail]
+    );
+    const metricsRow = metricsResult.rows[0] || {};
+    const vc = driveSummary?.verifiedCounts;
     const metrics = {
-      totalTextbooks: parseInt(metricsRow?.total_count || '0', 10),
+      totalTextbooks: isDriveConnected
+        ? vc?.actualDrivePdfCount && vc.actualDrivePdfCount > 0
+          ? vc.actualDrivePdfCount
+          : parseInt(metricsRow?.total_count || '0', 10)
+        : parseInt(metricsRow?.total_count || '0', 10),
       stagingCount: parseInt(metricsRow?.staging_count || '0', 10),
       publishedCount: parseInt(metricsRow?.published_count || '0', 10),
       classesCovered: parseInt(metricsRow?.standards_count || '0', 10),
+      driveConnected: isDriveConnected,
+      connectedAccountEmail: isDriveConnected ? connectedEmail : null,
+      disconnectedMessage: isDriveConnected
+        ? null
+        : 'Google Drive Not Connected – Connect your account to load actual textbook data.',
+      verifiedCounts: vc || {
+        actualDrivePdfCount: 0,
+        validMetadataCount: 0,
+        pendingReviewCount: 0,
+        publishedCount: 0,
+        duplicateFilesCount: 0,
+        missingDriveFilesCount: 0,
+        invalidPdfCount: 0,
+        standardsCoveredCount: 0,
+      },
+      cachedMetadata: driveSummary?.cachedMetadata || null,
     };
 
     return res.status(200).json({
       status: 'success',
+      driveConnected: isDriveConnected,
+      connectedAccountEmail: isDriveConnected ? connectedEmail : null,
+      disconnectedMessage: metrics.disconnectedMessage,
       count: result.rows.length,
       metrics,
       data: result.rows.map((r) => ({
@@ -706,22 +833,132 @@ router.get('/search-content', requireStudentOrAdminAuth, async (req: Request, re
  */
 router.get('/metrics', async (_req: Request, res: Response) => {
   try {
-    const metricsResult = await pool.query(`
-      SELECT 
-        COUNT(*) as total_count,
-        COUNT(CASE WHEN status IN ('uploaded', 'processing', 'staging') THEN 1 END) as staging_count,
-        COUNT(CASE WHEN status IN ('completed', 'published') THEN 1 END) as published_count,
-        COUNT(DISTINCT standard) as standards_count
-      FROM textbooks;
-    `);
-    const metricsRow = metricsResult.rows[0];
+    const [driveIdentity, driveSummary] = await Promise.all([
+      getConnectedDriveAccountIdentity().catch(() => ({
+        connected: false,
+        driveApiVerified: false,
+        folderAccessible: false,
+        accountEmail: null,
+        accountId: null,
+        connectionStatus: 'NOT_CONNECTED' as const,
+      })),
+      getDriveConnectionSummary().catch(() => null),
+    ]);
+    const isDriveConnected = Boolean(
+      driveIdentity.connected &&
+        driveIdentity.driveApiVerified &&
+        driveSummary?.driveApiVerified &&
+        driveIdentity.accountEmail
+    );
+    const connectedEmail = driveIdentity.accountEmail || '';
+
+    if (!isDriveConnected) {
+      return res.status(200).json({
+        status: 'success',
+        driveConnected: false,
+        driveApiVerified: false,
+        countsVisible: false,
+        connectionState: driveSummary?.oauthStatus || 'DISCONNECTED',
+        connectedAccountEmail: null,
+        disconnectedMessage:
+          driveSummary?.disconnectedMessage ||
+          'Connect your Google Drive account to view and manage your PDF textbooks.',
+        metrics: {
+          totalTextbooks: 0,
+          stagingCount: 0,
+          publishedCount: 0,
+          classesCovered: 0,
+          countsVisible: false,
+          driveConnected: false,
+          driveApiVerified: false,
+          connectedAccountEmail: null,
+          disconnectedMessage:
+            driveSummary?.disconnectedMessage ||
+            'Connect your Google Drive account to view and manage your PDF textbooks.',
+          verifiedCounts: {
+            actualDrivePdfCount: 0,
+            validMetadataCount: 0,
+            pendingReviewCount: 0,
+            publishedCount: 0,
+            duplicateFilesCount: 0,
+            missingDriveFilesCount: 0,
+            invalidPdfCount: 0,
+            standardsCoveredCount: 0,
+          },
+          cachedMetadata: null,
+        },
+      });
+    }
+
+    const metricsResult = await pool.query(
+      `
+      SELECT
+        COUNT(*) FILTER (
+          WHERE deleted_at IS NULL
+            AND (
+              google_drive_file_id IS NULL
+              OR ($1::boolean = true AND LOWER(COALESCE(drive_account_email, '')) = LOWER($2) AND COALESCE(drive_available, true) = true AND COALESCE(is_invalid_pdf, false) = false)
+            )
+        )::int AS total_count,
+        COUNT(*) FILTER (
+          WHERE deleted_at IS NULL
+            AND (
+              (google_drive_file_id IS NOT NULL AND $1::boolean = true AND LOWER(COALESCE(drive_account_email, '')) = LOWER($2) AND COALESCE(drive_available, true) = true AND COALESCE(is_invalid_pdf, false) = false AND UPPER(COALESCE(publication_status, 'PENDING_REVIEW')) IN ('PENDING_REVIEW', 'UNPUBLISHED'))
+              OR (google_drive_file_id IS NULL AND status IN ('uploaded', 'processing', 'staging'))
+            )
+        )::int AS staging_count,
+        COUNT(*) FILTER (
+          WHERE deleted_at IS NULL
+            AND (
+              (google_drive_file_id IS NOT NULL AND $1::boolean = true AND LOWER(COALESCE(drive_account_email, '')) = LOWER($2) AND COALESCE(drive_available, true) = true AND COALESCE(is_invalid_pdf, false) = false AND UPPER(COALESCE(publication_status, '')) = 'PUBLISHED')
+              OR (google_drive_file_id IS NULL AND status IN ('completed', 'published'))
+            )
+        )::int AS published_count,
+        COUNT(DISTINCT standard) FILTER (
+          WHERE deleted_at IS NULL
+            AND (
+              google_drive_file_id IS NULL
+              OR ($1::boolean = true AND LOWER(COALESCE(drive_account_email, '')) = LOWER($2) AND COALESCE(drive_available, true) = true AND COALESCE(is_invalid_pdf, false) = false)
+            )
+        )::int AS standards_count
+      FROM textbooks
+      `,
+      [isDriveConnected, connectedEmail]
+    );
+    const metricsRow = metricsResult.rows[0] || {};
+    const vc = driveSummary?.verifiedCounts;
     return res.status(200).json({
       status: 'success',
+      driveConnected: isDriveConnected,
+      connectedAccountEmail: isDriveConnected ? connectedEmail : null,
+      disconnectedMessage: isDriveConnected
+        ? null
+        : 'Google Drive Not Connected – Connect your account to load actual textbook data.',
       metrics: {
-        totalTextbooks: parseInt(metricsRow?.total_count || '0', 10),
+        totalTextbooks: isDriveConnected
+          ? vc?.actualDrivePdfCount && vc.actualDrivePdfCount > 0
+            ? vc.actualDrivePdfCount
+            : parseInt(metricsRow?.total_count || '0', 10)
+          : parseInt(metricsRow?.total_count || '0', 10),
         stagingCount: parseInt(metricsRow?.staging_count || '0', 10),
         publishedCount: parseInt(metricsRow?.published_count || '0', 10),
         classesCovered: parseInt(metricsRow?.standards_count || '0', 10),
+        driveConnected: isDriveConnected,
+        connectedAccountEmail: isDriveConnected ? connectedEmail : null,
+        disconnectedMessage: isDriveConnected
+          ? null
+          : 'Google Drive Not Connected – Connect your account to load actual textbook data.',
+        verifiedCounts: vc || {
+          actualDrivePdfCount: 0,
+          validMetadataCount: 0,
+          pendingReviewCount: 0,
+          publishedCount: 0,
+          duplicateFilesCount: 0,
+          missingDriveFilesCount: 0,
+          invalidPdfCount: 0,
+          standardsCoveredCount: 0,
+        },
+        cachedMetadata: driveSummary?.cachedMetadata || null,
       },
     });
   } catch (error: any) {
@@ -1346,7 +1583,10 @@ router.get(['/:id/view', '/:id/download'], requireStudentOrAdminAuth, async (req
     }
 
     const tbRes = await pool.query(
-      `SELECT id, book_name, file_path, file_size, google_drive_file_id FROM textbooks WHERE id = $1 LIMIT 1`,
+      `SELECT id, book_name, file_path, file_size, google_drive_file_id, publication_status, drive_available
+       FROM textbooks
+       WHERE id = $1 AND deleted_at IS NULL
+       LIMIT 1`,
       [id]
     );
     if (tbRes.rows.length === 0) {
@@ -1354,9 +1594,24 @@ router.get(['/:id/view', '/:id/download'], requireStudentOrAdminAuth, async (req
     }
 
     const tb = tbRes.rows[0];
+    const isAdmin = Boolean((req as any).adminUser);
+    if (!isAdmin && String(tb.publication_status || '').toUpperCase() !== 'PUBLISHED') {
+      return res.status(403).json({
+        status: 'error',
+        message: 'This textbook is not published in the Student Textbook Library.',
+      });
+    }
+    if (!isAdmin && tb.drive_available === false) {
+      return res.status(404).json({
+        status: 'error',
+        message: 'Original Google Drive PDF is currently unavailable.',
+      });
+    }
+
     const isDownload = req.path.endsWith('/download') || req.query.download === '1' || req.query.download === 'true';
     const rawName = String(tb.book_name || `textbook_${id}`).replace(/\.pdf$/i, '');
     const safeFileName = `${rawName}.pdf`;
+    const safeAscii = safeFileName.replace(/["\\\r\n]/g, '_');
 
     let driveFileId: string | null = tb.google_drive_file_id || null;
     if (!driveFileId && String(tb.file_path || '').startsWith('gdrive://')) {
@@ -1378,23 +1633,25 @@ router.get(['/:id/view', '/:id/download'], requireStudentOrAdminAuth, async (req
     if (driveFileId) {
       const rangeHeader = req.headers.range as string | undefined;
       const fileResult = await getFileStream(driveFileId, rangeHeader);
-      res.status(fileResult.statusCode);
-      res.setHeader('Content-Type', fileResult.contentType || 'application/pdf');
-      res.setHeader(
-        'Content-Disposition',
-        `${isDownload ? 'attachment' : 'inline'}; filename="${encodeURIComponent(safeFileName)}"`
+      sendDrivePdfHttpResponse(
+        req,
+        res,
+        {
+          stream: fileResult.stream as any,
+          fileName: safeFileName,
+          fileSize: Number(fileResult.contentLength || tb.file_size || 0),
+          contentLength: fileResult.contentLength,
+          contentRange: fileResult.contentRange,
+          mimeType: fileResult.contentType || 'application/pdf',
+          statusCode: fileResult.statusCode,
+        },
+        isDownload
       );
-      res.setHeader('Accept-Ranges', 'bytes');
-      if (fileResult.contentLength) res.setHeader('Content-Length', String(fileResult.contentLength));
-      if (fileResult.contentRange) res.setHeader('Content-Range', fileResult.contentRange);
-
-      fileResult.stream.on('error', (streamErr: any) => {
-        console.error(`[TextbookView] Stream error for textbook #${id} (Drive ${driveFileId}):`, streamErr.message);
-        if (!res.headersSent) {
-          res.status(500).json({ status: 'error', message: 'Failed to stream PDF from Google Drive.' });
-        }
-      });
-      fileResult.stream.pipe(res);
+      if (isDownload) {
+        pool
+          .query(`UPDATE textbooks SET download_count = COALESCE(download_count, 0) + 1 WHERE id = $1`, [id])
+          .catch(() => {});
+      }
       return;
     }
 
@@ -1402,8 +1659,9 @@ router.get(['/:id/view', '/:id/download'], requireStudentOrAdminAuth, async (req
       res.setHeader('Content-Type', 'application/pdf');
       res.setHeader(
         'Content-Disposition',
-        `${isDownload ? 'attachment' : 'inline'}; filename="${encodeURIComponent(safeFileName)}"`
+        `${isDownload ? 'attachment' : 'inline'}; filename="${safeAscii}"; filename*=UTF-8''${encodeURIComponent(safeFileName)}`
       );
+      res.setHeader('Cache-Control', isDownload ? 'private, no-store' : 'private, max-age=300');
       fs.createReadStream(tb.file_path).pipe(res);
       return;
     }
@@ -1415,7 +1673,11 @@ router.get(['/:id/view', '/:id/download'], requireStudentOrAdminAuth, async (req
   } catch (err: any) {
     console.error('[TextbookView] Error:', err.message);
     if (!res.headersSent) {
-      return res.status(500).json({ status: 'error', message: err.message || 'Failed to load textbook PDF.' });
+      return res.status(err?.statusCode || 500).json({
+        status: 'error',
+        uiStatus: err?.uiStatus,
+        message: err.message || 'Failed to load textbook PDF.',
+      });
     }
   }
 });
@@ -1636,6 +1898,20 @@ router.post('/drive-library/admin/bulk-status', requireAdminAuth, async (req: Re
   }
 });
 
+router.post('/drive-library/admin/audit-access', requireAdminAuth, async (req: Request, res: Response) => {
+  try {
+    const onlyAvailable = req.query.onlyAvailable === 'true' || Boolean(req.body?.onlyAvailable);
+    const report = await auditAllDriveTextbooksAccess({ onlyAvailable });
+    return res.status(200).json({ status: 'success', data: report });
+  } catch (err: any) {
+    return res.status(err?.statusCode || 500).json({
+      status: 'error',
+      uiStatus: err?.uiStatus,
+      message: err?.message || 'Failed to verify Google Drive PDF accessibility.',
+    });
+  }
+});
+
 /**
  * GET /api/textbooks/library?standard=6..12
  * Student Textbook Library endpoint: strictly returns ONLY published, Drive-available textbooks
@@ -1650,8 +1926,22 @@ router.get('/library', async (req: Request, res: Response) => {
         message: 'Valid standard (6 to 12) is required.',
       });
     }
-    const data = await getPublishedStudentLibraryForStandard(standard);
-    return res.status(200).json({ status: 'success', data });
+    const [data, driveSummary] = await Promise.all([
+      getPublishedStudentLibraryForStandard(standard),
+      getDriveConnectionSummary().catch(() => null),
+    ]);
+    const driveConnected = Boolean(driveSummary?.driveConnected);
+    return res.status(200).json({
+      status: 'success',
+      data,
+      driveStatus: {
+        driveConnected,
+        oauthStatus: driveSummary?.oauthStatus || 'DISCONNECTED',
+        availabilityMessage: driveConnected
+          ? null
+          : 'Google Drive streaming is currently disconnected. Please ask an Admin to reconnect Google Drive.',
+      },
+    });
   } catch (err: any) {
     return res.status(err?.statusCode || 500).json({
       status: 'error',
@@ -1669,38 +1959,14 @@ router.get('/library/:id(\\d+)/:mode(preview|download)', requireStudentOrAdminAu
     const textbookId = Number(req.params.id);
     const isDownload = req.params.mode === 'download';
     const isAdmin = Boolean(req.adminUser);
+    const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range : undefined;
 
-    const { stream, fileName, mimeType, fileSize } = await getDriveStreamForTextbook(textbookId, isAdmin);
-    const safeAsciiName = fileName.replace(/["\\\r\n]/g, '_');
-
-    res.setHeader('Content-Type', mimeType);
-    res.setHeader(
-      'Content-Disposition',
-      `${isDownload ? 'attachment' : 'inline'}; filename="${safeAsciiName}"; filename*=UTF-8''${encodeURIComponent(fileName)}`
-    );
-    if (fileSize > 0) {
-      res.setHeader('Content-Length', String(fileSize));
-    }
-
-    req.on('close', () => {
-      if (typeof (stream as any).destroy === 'function') {
-        (stream as any).destroy();
-      }
-    });
-
-    stream.on('error', (streamErr: any) => {
-      console.error('[TextbookLibraryStream] Error:', streamErr?.message);
-      if (!res.headersSent) {
-        res.status(502).json({ status: 'error', message: 'Failed to stream PDF from Google Drive.' });
-      } else {
-        res.end();
-      }
-    });
-
-    stream.pipe(res);
+    const streamed = await getDriveStreamForTextbook(textbookId, isAdmin, rangeHeader, isDownload);
+    sendDrivePdfHttpResponse(req, res, streamed, isDownload);
   } catch (err: any) {
     return res.status(err?.statusCode || 500).json({
       status: 'error',
+      uiStatus: err?.uiStatus,
       message: err?.message || 'Unable to download textbook PDF from Google Drive.',
     });
   }

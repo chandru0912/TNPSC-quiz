@@ -150,6 +150,8 @@ export async function ensureSyllabusMappingSchema(): Promise<void> {
       ALTER TABLE syllabus_textbook_mappings ADD COLUMN IF NOT EXISTS similarity_score NUMERIC(5,2) NOT NULL DEFAULT 100.0;
       ALTER TABLE syllabus_textbook_mappings ADD COLUMN IF NOT EXISTS candidate_matches JSONB DEFAULT '[]'::jsonb;
       ALTER TABLE syllabus_textbook_mappings ADD COLUMN IF NOT EXISTS review_notes TEXT;
+      ALTER TABLE syllabus_textbook_mappings ADD COLUMN IF NOT EXISTS failure_reason TEXT;
+      ALTER TABLE syllabus_textbook_mappings ADD COLUMN IF NOT EXISTS audit_history JSONB DEFAULT '[]'::jsonb;
       ALTER TABLE syllabus_textbook_mappings ADD COLUMN IF NOT EXISTS reviewed_by VARCHAR(100);
       ALTER TABLE syllabus_textbook_mappings ADD COLUMN IF NOT EXISTS reviewed_at TIMESTAMPTZ;
       DROP INDEX IF EXISTS uq_syllabus_textbook_mappings_dedupe;

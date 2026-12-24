@@ -8,6 +8,7 @@ import {
   computeNormalizedQuestionHash,
   isSemanticallyDuplicate,
   isValidQuestionText,
+  normalizeText,
   resolveCorrectAnswerIndex,
   ExistingDbQuestionRecord,
 } from '../services/questionValidator';
@@ -27,11 +28,17 @@ import {
   revalidateStoredTranslations,
 } from '../services/mcqTranslationService';
 import { getCached, setCached, invalidateCachePrefix } from '../utils/cache';
+import { QuestionCountService, invalidateQuestionCountCaches } from '../services/questionCountService';
 import { platformContentSyncMiddleware } from '../services/studentDashboardService';
 import {
   previewSafeFilteredDelete,
   executeSafeFilteredDelete,
 } from '../utils/questionFilteredDelete';
+import {
+  ensureQuestionProtectionSchema,
+  snapshotAndSoftDeleteQuestions,
+  restoreSoftDeletedQuestions,
+} from '../services/questionDeletionProtectionService';
 import {
   createPasteImportSession,
   stageSessionQuestionsSequentially,
@@ -39,6 +46,19 @@ import {
   updatePasteImportExpectedCount,
   updatePasteImportItemAnswer,
 } from '../services/pasteImportSessionService';
+import {
+  analyzeAndAddFilesToBulkSession,
+  buildBulkImportReport,
+  createBulkJsonSession,
+  formatBulkReportAsCsv,
+  getBulkJsonSessionSnapshot,
+  importBulkJsonSessionBatch,
+  loadSyllabusCatalog,
+  removeFileFromBulkSession,
+  replaceFileInBulkSession,
+  setBulkSessionFullImportMode,
+  updateFileManualMapping,
+} from '../services/bulkUnitJsonImportService';
 
 const router = Router();
 router.use(platformContentSyncMiddleware);
@@ -124,7 +144,8 @@ router.get('/admin/missing-explanations', requireAdminAuth, async (req: Request,
       `SELECT id, category, subject, class_id, unit_id, lesson_title, topic,
               question_text, explanation, source_reference, status
        FROM questions
-       WHERE explanation IS NULL OR TRIM(explanation) = '' OR LENGTH(TRIM(explanation)) < 25
+       WHERE deleted_at IS NULL
+         AND (explanation IS NULL OR TRIM(explanation) = '' OR LENGTH(TRIM(explanation)) < 25)
        ORDER BY id DESC
        LIMIT $1`,
       [limit]
@@ -200,7 +221,7 @@ router.post('/admin/apply-explanations', requireAdminAuth, async (req: Request, 
     }
 
     if (updatedCount > 0) {
-      invalidateCachePrefix('metrics:questions:');
+      invalidateQuestionCountCaches();
     }
 
     return res.status(200).json({
@@ -220,10 +241,11 @@ router.post('/admin/apply-explanations', requireAdminAuth, async (req: Request, 
  */
 router.get('/', requireStudentOrAdminAuth, async (req: Request, res: Response) => {
   try {
+    await ensureQuestionProtectionSchema();
     const { category, unitId, classId, lesson, lessonId, topic, subject, status, limit = '200', offset = '0' } = req.query;
 
     const targetSystem = req.query.target_system as string | undefined;
-    const queryConditions: string[] = [];
+    const queryConditions: string[] = ['deleted_at IS NULL'];
     if (targetSystem === 'study_materials') {
       queryConditions.push("target_system = 'study_materials'");
     } else if (targetSystem === 'main_practice') {
@@ -238,12 +260,13 @@ router.get('/', requireStudentOrAdminAuth, async (req: Request, res: Response) =
     if (category && typeof category === 'string' && category !== 'all') {
       const cleanCat = category.trim().toLowerCase();
       if (cleanCat === 'group2_2a' || cleanCat === 'group2' || cleanCat === 'group2a') {
-        queryConditions.push(`category IN ('group2', 'group2a', 'group2_2a')`);
+        queryConditions.push(`(LOWER(TRIM(COALESCE(category, ''))) IN ('group2', 'group2a', 'group2_2a') OR LOWER(TRIM(COALESCE(exam_group_id, ''))) IN ('group2', 'group2a', 'group2_2a'))`);
       } else if (cleanCat === 'group4_vao' || cleanCat === 'group4' || cleanCat === 'vao') {
-        queryConditions.push(`category IN ('group4', 'vao', 'group4_vao')`);
+        queryConditions.push(`(LOWER(TRIM(COALESCE(category, ''))) IN ('group4', 'vao', 'group4_vao') OR LOWER(TRIM(COALESCE(exam_group_id, ''))) IN ('group4', 'vao', 'group4_vao'))`);
       } else {
-        queryConditions.push(`category = $${paramIndex++}`);
+        queryConditions.push(`(LOWER(TRIM(COALESCE(category, ''))) = $${paramIndex} OR LOWER(TRIM(COALESCE(exam_group_id, ''))) = $${paramIndex})`);
         values.push(cleanCat);
+        paramIndex++;
       }
     }
 
@@ -253,14 +276,15 @@ router.get('/', requireStudentOrAdminAuth, async (req: Request, res: Response) =
     }
 
     if (classId && !isNaN(Number(classId))) {
-      // If a specific lesson search is also provided, allow matching questions mapped to this class OR without explicit classId
+      // Match either class_id or standard_id so questions mapped via standard_id are never hidden
       if ((lesson && typeof lesson === 'string' && lesson.trim().length > 0) || (lessonId && typeof lessonId === 'string' && lessonId.trim().length > 0)) {
-        queryConditions.push(`(class_id = $${paramIndex} OR class_id IS NULL)`);
+        queryConditions.push(`(class_id = $${paramIndex} OR standard_id = $${paramIndex} OR (class_id IS NULL AND standard_id IS NULL))`);
         values.push(Number(classId));
         paramIndex++;
       } else {
-        queryConditions.push(`class_id = $${paramIndex++}`);
+        queryConditions.push(`(class_id = $${paramIndex} OR standard_id = $${paramIndex})`);
         values.push(Number(classId));
+        paramIndex++;
       }
     }
 
@@ -319,6 +343,7 @@ router.get('/', requireStudentOrAdminAuth, async (req: Request, res: Response) =
 
     if (!isAdmin) {
       queryConditions.push("status = 'published'");
+      queryConditions.push("COALESCE(verification_status, 'verified') <> 'rejected'");
     } else if (status && typeof status === 'string' && status !== 'all') {
       queryConditions.push(`status = $${paramIndex++}`);
       values.push(status);
@@ -375,136 +400,30 @@ router.get('/', requireStudentOrAdminAuth, async (req: Request, res: Response) =
  */
 router.get('/syllabus-facets', async (req: Request, res: Response) => {
   try {
-    const rawGroup = (req.query.category || req.query.group || 'all') as string;
-    const rawSubject = req.query.subject as string | undefined;
-    const rawClassId = req.query.classId as string | undefined;
-    const rawUnitId = req.query.unitId as string | undefined;
-
-    const baseConditions: string[] = ["status = 'published'"];
-    const baseValues: any[] = [];
-    let pIdx = 1;
-
-    if (rawGroup && rawGroup !== 'all') {
-      const cleanCat = rawGroup.trim().toLowerCase();
-      if (cleanCat === 'group2_2a' || cleanCat === 'group2' || cleanCat === 'group2a') {
-        baseConditions.push(`category IN ('group2', 'group2a', 'group2_2a')`);
-      } else if (cleanCat === 'group4_vao' || cleanCat === 'group4' || cleanCat === 'vao') {
-        baseConditions.push(`category IN ('group4', 'vao', 'group4_vao')`);
-      } else {
-        baseConditions.push(`category = $${pIdx++}`);
-        baseValues.push(cleanCat);
-      }
-    }
-
-    const baseWhere = `WHERE ${baseConditions.join(' AND ')}`;
-    const facetsRes = await pool.query(
-      `SELECT
-         COALESCE(NULLIF(TRIM(subject_id), ''), LOWER(TRIM(COALESCE(NULLIF(TRIM(subject), ''), 'General Studies')))) AS subject_id,
-         COALESCE(NULLIF(TRIM(subject), ''), 'General Studies') AS subject,
-         COALESCE(standard_id, class_id) AS class_id,
-         unit_id,
-         lesson_id,
-         COALESCE(NULLIF(TRIM(lesson_title), ''), 'General Practice') AS lesson_title,
-         COUNT(DISTINCT id)::int AS question_count
-       FROM questions
-       ${baseWhere}
-       GROUP BY 1, 2, 3, 4, 5, 6
-       ORDER BY 2 ASC, 3 ASC NULLS LAST, 4 ASC NULLS LAST, 6 ASC`,
-      baseValues
-    );
-
-    const rows = facetsRes.rows;
-
-    const normalizeSubjectId = (row: any): string => {
-      const sid = String(row.subject_id || '').toLowerCase();
-      const sname = String(row.subject || '').toLowerCase();
-      if (sid === 'general-tamil' || sname.includes('tamil') || sname.includes('தமிழ்')) return 'general-tamil';
-      if (sid === 'general-english' || sname.includes('english')) return 'general-english';
-      if (sid === 'aptitude' || sname.includes('aptitude')) return 'aptitude';
-      return 'general-studies';
-    };
-
-    // Aggregate subjects across the selected group by canonical subjectId
-    const subjectMap = new Map<string, { id: string; name: string; questionCount: number }>();
-    for (const r of rows) {
-      const sid = normalizeSubjectId(r);
-      const existing = subjectMap.get(sid);
-      if (existing) {
-        existing.questionCount += r.question_count;
-      } else {
-        subjectMap.set(sid, { id: sid, name: r.subject, questionCount: r.question_count });
-      }
-    }
-
-    // Filter rows progressively for downstream facets (subject -> classId -> unitId)
-    const subjNorm = rawSubject && rawSubject !== 'all' ? rawSubject.trim().toLowerCase() : null;
-    const afterSubj = subjNorm
-      ? rows.filter((r) => normalizeSubjectId(r) === subjNorm || r.subject.toLowerCase() === subjNorm)
-      : rows;
-
-    const standardMap = new Map<number, number>();
-    for (const r of afterSubj) {
-      if (r.class_id != null) {
-        standardMap.set(Number(r.class_id), (standardMap.get(Number(r.class_id)) || 0) + r.question_count);
-      }
-    }
-
-    const parsedClass = rawClassId && !isNaN(Number(rawClassId)) ? Number(rawClassId) : null;
-    const afterClass = parsedClass != null
-      ? afterSubj.filter((r) => Number(r.class_id) === parsedClass)
-      : afterSubj;
-
-    const unitMap = new Map<number, number>();
-    for (const r of afterClass) {
-      if (r.unit_id != null) {
-        unitMap.set(Number(r.unit_id), (unitMap.get(Number(r.unit_id)) || 0) + r.question_count);
-      }
-    }
-
-    const parsedUnit = rawUnitId && !isNaN(Number(rawUnitId)) ? Number(rawUnitId) : null;
-    const afterUnit = parsedUnit != null
-      ? afterClass.filter((r) => Number(r.unit_id) === parsedUnit)
-      : afterClass;
-
-    // Merge lessons that share the same normalized title + unit + class
-    const lessonMap = new Map<string, {
-      lessonId: string | null;
-      lessonTitle: string;
-      subject: string;
-      classId: number | null;
-      unitId: number | null;
-      questionCount: number;
-    }>();
-    for (const r of afterUnit) {
-      const key = `${r.lesson_id || r.lesson_title.toLowerCase()}::${r.unit_id ?? ''}::${r.class_id ?? ''}`;
-      const existing = lessonMap.get(key);
-      if (existing) {
-        existing.questionCount += r.question_count;
-      } else {
-        lessonMap.set(key, {
-          lessonId: r.lesson_id || null,
-          lessonTitle: r.lesson_title,
-          subject: r.subject,
-          classId: r.class_id != null ? Number(r.class_id) : null,
-          unitId: r.unit_id != null ? Number(r.unit_id) : null,
-          questionCount: r.question_count,
-        });
-      }
-    }
-
-    const totalQuestions = afterUnit.reduce((acc, r) => acc + r.question_count, 0);
+    const facets = await QuestionCountService.getEligibleSyllabusFacets({
+      category: (req.query.category || req.query.group) as string | undefined,
+      subject: req.query.subject as string | undefined,
+      subjectId: req.query.subjectId as string | undefined,
+      classId: req.query.classId as string | undefined,
+      standard: req.query.standard as string | undefined,
+      unitId: req.query.unitId as string | undefined,
+      lessonId: req.query.lessonId as string | undefined,
+      lesson: req.query.lesson as string | undefined,
+      topic: req.query.topic as string | undefined,
+      medium: req.query.medium as string | undefined,
+      language: req.query.language as string | undefined,
+      term: req.query.term as string | undefined,
+      targetSystem:
+        req.query.targetSystem === 'study_materials'
+          ? 'study_materials'
+          : req.query.targetSystem === 'main_practice'
+          ? 'main_practice'
+          : 'all',
+    });
 
     return res.status(200).json({
       status: 'success',
-      totalQuestions,
-      subjects: Array.from(subjectMap.values()),
-      standards: Array.from(standardMap.entries())
-        .sort((a, b) => a[0] - b[0])
-        .map(([classId, questionCount]) => ({ classId, questionCount })),
-      units: Array.from(unitMap.entries())
-        .sort((a, b) => a[0] - b[0])
-        .map(([unitId, questionCount]) => ({ unitId, questionCount })),
-      lessons: Array.from(lessonMap.values()),
+      ...facets,
     });
   } catch (error: any) {
     console.error('Error fetching syllabus facets:', error);
@@ -657,8 +576,9 @@ router.get('/admin', requireAdminAuth, async (req: Request, res: Response) => {
       offset = '0',
     } = req.query;
 
+    await ensureQuestionProtectionSchema();
     const targetSystem = req.query.target_system as string | undefined;
-    const queryConditions: string[] = [];
+    const queryConditions: string[] = ['deleted_at IS NULL'];
     if (targetSystem === 'study_materials') {
       queryConditions.push("target_system = 'study_materials'");
     } else if (targetSystem === 'all') {
@@ -755,23 +675,6 @@ router.get('/admin', requireAdminAuth, async (req: Request, res: Response) => {
     const safeLimit = Math.min(Math.max(1, parseInt(limit as string, 10) || 100), 200);
     const safeOffset = Math.max(0, parseInt(offset as string, 10) || 0);
 
-    // Dynamic Metrics matching target system (cached 30s per instance, invalidated on mutations)
-    const metricsWhere = targetSystem === 'study_materials'
-      ? "target_system = 'study_materials'"
-      : targetSystem === 'main_practice'
-      ? "(target_system = 'main_practice' OR target_system IS NULL)"
-      : "1=1";
-    const metricsCacheKey = `metrics:questions:${targetSystem || 'all'}`;
-    type AdminQuestionMetrics = {
-      totalQuestions: number;
-      stagingCount: number;
-      publishedCount: number;
-      pendingReviewCount: number;
-      unitsCount: number;
-      classesCount: number;
-    };
-    const cachedMetrics = getCached<AdminQuestionMetrics>(metricsCacheKey);
-
     const dataQuery = `
       SELECT * FROM questions 
       ${whereClause} 
@@ -779,41 +682,13 @@ router.get('/admin', requireAdminAuth, async (req: Request, res: Response) => {
       LIMIT $${paramIndex++} OFFSET $${paramIndex++}
     `;
     const dataValues = [...values, safeLimit, safeOffset];
-    const countQuery = `SELECT COUNT(*) AS filtered_total FROM questions ${whereClause}`;
+    const countQuery = `SELECT COUNT(DISTINCT id) AS filtered_total FROM questions ${whereClause}`;
 
-    const [metricsResult, countResult, dataResult] = await Promise.all([
-      cachedMetrics
-        ? Promise.resolve(null)
-        : pool.query(`
-            SELECT 
-              COUNT(*) as total_count,
-              COUNT(CASE WHEN status = 'staging' THEN 1 END) as staging_count,
-              COUNT(CASE WHEN status = 'published' THEN 1 END) as published_count,
-              COUNT(CASE WHEN verification_status = 'needs_review' OR verification_status IS NULL THEN 1 END) as pending_review_count,
-              COUNT(DISTINCT unit_id) as units_count,
-              COUNT(DISTINCT class_id) as classes_count
-            FROM questions
-            WHERE ${metricsWhere};
-          `),
+    const [resolvedMetrics, countResult, dataResult] = await Promise.all([
+      QuestionCountService.getAdminQuestionBankMetrics(targetSystem),
       pool.query(countQuery, values),
       pool.query(dataQuery, dataValues),
     ]);
-
-    let resolvedMetrics: AdminQuestionMetrics;
-    if (cachedMetrics) {
-      resolvedMetrics = cachedMetrics;
-    } else {
-      const metrics = metricsResult!.rows[0];
-      resolvedMetrics = {
-        totalQuestions: parseInt(metrics?.total_count || '0', 10),
-        stagingCount: parseInt(metrics?.staging_count || '0', 10),
-        publishedCount: parseInt(metrics?.published_count || '0', 10),
-        pendingReviewCount: parseInt(metrics?.pending_review_count || '0', 10),
-        unitsCount: parseInt(metrics?.units_count || '0', 10),
-        classesCount: parseInt(metrics?.classes_count || '0', 10),
-      };
-      setCached(metricsCacheKey, resolvedMetrics, 30_000);
-    }
 
     const filteredTotal = parseInt(countResult.rows[0].filtered_total, 10);
 
@@ -844,35 +719,10 @@ router.get('/admin', requireAdminAuth, async (req: Request, res: Response) => {
 router.get('/metrics', async (req: Request, res: Response) => {
   try {
     const targetSystem = req.query.target_system as string | undefined;
-    let whereFilter = "1=1";
-    if (targetSystem === 'study_materials') {
-      whereFilter = "target_system = 'study_materials'";
-    } else if (targetSystem === 'main_practice') {
-      whereFilter = "(target_system = 'main_practice' OR target_system IS NULL)";
-    }
-
-    const metricsResult = await pool.query(`
-      SELECT 
-        COUNT(*) as total_count,
-        COUNT(CASE WHEN status = 'staging' THEN 1 END) as staging_count,
-        COUNT(CASE WHEN status = 'published' THEN 1 END) as published_count,
-        COUNT(CASE WHEN verification_status = 'needs_review' OR verification_status IS NULL THEN 1 END) as pending_review_count,
-        COUNT(DISTINCT unit_id) as units_count,
-        COUNT(DISTINCT class_id) as classes_count
-      FROM questions
-      WHERE ${whereFilter};
-    `);
-    const metrics = metricsResult.rows[0];
+    const metrics = await QuestionCountService.getAdminQuestionBankMetrics(targetSystem);
     return res.status(200).json({
       status: 'success',
-      metrics: {
-        totalQuestions: parseInt(metrics?.total_count || '0', 10),
-        stagingCount: parseInt(metrics?.staging_count || '0', 10),
-        publishedCount: parseInt(metrics?.published_count || '0', 10),
-        pendingReviewCount: parseInt(metrics?.pending_review_count || '0', 10),
-        unitsCount: parseInt(metrics?.units_count || '0', 10),
-        classesCount: parseInt(metrics?.classes_count || '0', 10),
-      },
+      metrics,
     });
   } catch (error: any) {
     console.error('Error fetching questions metrics:', error);
@@ -976,8 +826,9 @@ router.post('/', requireAdminAuth, async (req: Request, res: Response) => {
     // Semantic Duplicate Check against PostgreSQL before insertion
     const existingRes = await pool.query(
       `SELECT question_text, options, correct_answer FROM questions
-       WHERE LOWER(lesson_title) = LOWER($1)
-          OR (class_id = $2 AND LOWER(subject) = LOWER($3) AND unit_id = $4)`,
+       WHERE deleted_at IS NULL
+         AND (LOWER(lesson_title) = LOWER($1)
+          OR (class_id = $2 AND LOWER(subject) = LOWER($3) AND unit_id = $4))`,
       [lessonTitle.trim(), classId ? Number(classId) : null, subject.trim(), unitId]
     );
     const dbRecords: ExistingDbQuestionRecord[] = existingRes.rows.map((r: any) => {
@@ -1002,7 +853,7 @@ router.post('/', requireAdminAuth, async (req: Request, res: Response) => {
         explanation, source_reference, status, textbook_id, source_page, verification_status
       )
       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
-      ON CONFLICT (lesson_title, question_text) DO NOTHING
+      ON CONFLICT (lesson_title, question_text) WHERE COALESCE(source_type, '') <> 'bulk_unit_json' DO NOTHING
       RETURNING *;
     `;
     const values = [
@@ -1034,7 +885,7 @@ router.post('/', requireAdminAuth, async (req: Request, res: Response) => {
       });
     }
 
-    invalidateCachePrefix('metrics:questions:');
+    invalidateQuestionCountCaches();
     if (status === 'published' && result.rows[0]?.id) {
       scheduleBackgroundPreTranslation([result.rows[0].id]);
     }
@@ -1166,7 +1017,7 @@ router.patch('/:id(\\d+)', requireAdminAuth, async (req: Request, res: Response)
     `;
 
     const updatedResult = await pool.query(updateQuery, values);
-    invalidateCachePrefix('metrics:questions:');
+    invalidateQuestionCountCaches();
     return res.status(200).json({
       status: 'success',
       message: `Question #${id} updated successfully`,
@@ -1192,32 +1043,84 @@ router.delete('/', requireAdminAuth, async (req: Request, res: Response) => {
     const { ids, deleteAll = false } = req.body || {};
 
     if (Array.isArray(ids) && ids.length > 0) {
-      const validIds = ids.filter((id: any) => !isNaN(Number(id))).map((id: any) => Number(id));
+      const validIds = Array.from(
+        new Set(ids.filter((id: any) => !isNaN(Number(id)) && Number(id) > 0).map((id: any) => Number(id)))
+      );
       if (validIds.length === 0) {
-        return res.status(400).json({ status: 'error', message: 'No valid question IDs provided' });
+        return res.status(400).json({ status: 'error', message: 'Deletion failed. No records were deleted. Reason: No valid question IDs provided.' });
       }
-      const result = await client.query('DELETE FROM questions WHERE id = ANY($1) RETURNING id', [validIds]);
-      invalidateCachePrefix('metrics:questions:');
+      const adminUser = (req as any).admin?.username || (req as any).admin?.email || 'admin';
+      await client.query('BEGIN');
+      let softDel;
+      try {
+        softDel = await snapshotAndSoftDeleteQuestions(client, validIds, {
+          actionType: 'bulk_delete',
+          deletedBy: String(adminUser),
+          reason: 'Admin Question Bank bulk delete selected',
+        });
+        await client.query('COMMIT');
+      } catch (txErr) {
+        await client.query('ROLLBACK').catch(() => {});
+        throw txErr;
+      }
+
+      const deletedSet = new Set(softDel.deletedIds);
+      const failedIds = validIds.filter((id) => !deletedSet.has(id));
+      const requestedCount = validIds.length;
+      const deletedCount = softDel.deletedCount;
+      const failedCount = failedIds.length;
+
+      invalidateQuestionCountCaches();
+
+      if (deletedCount === 0) {
+        return res.status(404).json({
+          status: 'error',
+          requestedCount,
+          deletedCount: 0,
+          failedCount,
+          failedIds,
+          message: 'Deletion failed. No records were deleted. Reason: Selected questions were not found or were already deleted.',
+        });
+      }
+
+      const message =
+        failedCount > 0
+          ? `${deletedCount} questions deleted. ${failedCount} questions could not be deleted.`
+          : `${deletedCount} question${deletedCount === 1 ? '' : 's'} successfully deleted.`;
+
       return res.status(200).json({
         status: 'success',
-        message: `Deleted ${result.rowCount} question(s)`,
-        deletedCount: result.rowCount,
+        message,
+        requestedCount,
+        deletedCount,
+        failedCount,
+        failedIds,
+        auditLogId: softDel.auditLogId,
       });
     }
 
     if (deleteAll) {
-      const outcome = await executeSafeFilteredDelete(client, 'main_practice', req.body || {});
+      const rawTs = String(req.body?.targetSystem || req.body?.target_system || 'all').trim().toLowerCase();
+      const resolvedTs: 'study_materials' | 'main_practice' | 'all' =
+        rawTs === 'study_materials' ? 'study_materials' : rawTs === 'main_practice' ? 'main_practice' : 'all';
+      const adminUser = (req as any).admin?.username || (req as any).admin?.email || 'admin';
+      const outcome = await executeSafeFilteredDelete(client, resolvedTs, {
+        ...(req.body || {}),
+        deletedBy: String(adminUser),
+      } as any);
       if (!outcome.ok) {
         return res.status(outcome.statusCode).json({
           status: 'error',
-          message: outcome.message,
+          deletedCount: 0,
+          message: `Deletion failed. No records were deleted. Reason: ${outcome.message}`,
         });
       }
-      invalidateCachePrefix('metrics:questions:');
+      invalidateQuestionCountCaches();
       return res.status(200).json({
         status: 'success',
         message: outcome.message,
         deletedCount: outcome.deletedCount,
+        auditLogId: outcome.auditLogId,
         groupKey: outcome.groupKey,
         groupLabel: outcome.groupLabel,
         mode: outcome.mode,
@@ -1240,7 +1143,10 @@ router.delete('/', requireAdminAuth, async (req: Request, res: Response) => {
 router.post('/delete-filtered/preview', requireAdminAuth, async (req: Request, res: Response) => {
   const client = await pool.connect();
   try {
-    const preview = await previewSafeFilteredDelete(client, 'main_practice', req.body || {});
+    const rawTs = String(req.body?.targetSystem || req.body?.target_system || 'all').trim().toLowerCase();
+    const resolvedTs: 'study_materials' | 'main_practice' | 'all' =
+      rawTs === 'study_materials' ? 'study_materials' : rawTs === 'main_practice' ? 'main_practice' : 'all';
+    const preview = await previewSafeFilteredDelete(client, resolvedTs, req.body || {});
     if (!preview.ok) {
       return res.status(preview.statusCode).json({
         status: 'error',
@@ -1264,8 +1170,33 @@ router.post('/delete-filtered/preview', requireAdminAuth, async (req: Request, r
 });
 
 /**
+ * POST /api/questions/admin/restore-deleted (Protected Admin Endpoint)
+ * Restores soft-deleted questions by explicit questionIds or auditLogId.
+ */
+router.post('/admin/restore-deleted', requireAdminAuth, async (req: Request, res: Response) => {
+  try {
+    const { questionIds, auditLogId } = req.body || {};
+    const adminUser = (req as any).admin?.username || (req as any).admin?.email || 'admin';
+    const result = await restoreSoftDeletedQuestions({
+      questionIds: Array.isArray(questionIds) ? questionIds : undefined,
+      auditLogId: auditLogId != null ? Number(auditLogId) : undefined,
+      restoredBy: String(adminUser),
+    });
+    invalidateQuestionCountCaches();
+    return res.status(200).json({
+      status: 'success',
+      message: `Restored ${result.restoredCount} question(s) safely.`,
+      ...result,
+    });
+  } catch (error: any) {
+    console.error('Error restoring soft-deleted questions:', error);
+    return res.status(500).json({ status: 'error', message: error.message || 'Failed to restore questions' });
+  }
+});
+
+/**
  * DELETE /api/questions/:id (Protected)
- * Explicit question deletion
+ * Reversible audited soft-delete for a single question
  */
 router.delete('/:id', requireAdminAuth, async (req: Request, res: Response) => {
   try {
@@ -1274,17 +1205,22 @@ router.delete('/:id', requireAdminAuth, async (req: Request, res: Response) => {
       return res.status(400).json({ status: 'error', message: 'Invalid question ID' });
     }
 
-    const result = await pool.query('DELETE FROM questions WHERE id = $1 RETURNING id, lesson_title, question_text;', [id]);
-    if (result.rows.length === 0) {
+    const adminUser = (req as any).admin?.username || (req as any).admin?.email || 'admin';
+    const softDel = await snapshotAndSoftDeleteQuestions(pool, [id], {
+      actionType: 'single_delete',
+      deletedBy: String(adminUser),
+      reason: 'Admin Question Bank single delete',
+    });
+    if (softDel.deletedCount === 0) {
       return res.status(404).json({ status: 'error', message: `Question #${id} not found` });
     }
 
-    invalidateCachePrefix('metrics:questions:');
+    invalidateQuestionCountCaches();
 
     return res.status(200).json({
       status: 'success',
-      message: `Question #${id} deleted successfully`,
-      deleted: result.rows[0],
+      message: `Question #${id} archived successfully (recoverable via audit log #${softDel.auditLogId})`,
+      auditLogId: softDel.auditLogId,
     });
   } catch (error: any) {
     console.error('Error deleting question:', error);
@@ -1333,7 +1269,8 @@ router.post('/validate-bulk', requireAdminAuth, async (req: Request, res: Respon
     const existingDbRes = await pool.query(
       `SELECT question_text, options, correct_answer, option_a, option_b, option_c, option_d
        FROM questions
-       WHERE status IN ('staging', 'published')
+       WHERE deleted_at IS NULL
+         AND status IN ('staging', 'published')
          AND (
            LOWER(TRIM(lesson_title)) = ANY($1)
            OR ($2::text IS NOT NULL AND lesson_id = $2)
@@ -1355,13 +1292,26 @@ router.post('/validate-bulk', requireAdminAuth, async (req: Request, res: Respon
       return { question: r.question_text, correctAnswerText: ansText };
     });
 
-    const acceptedSoFar: Array<{ question: string; correctAnswerText?: string }> = [];
+    const acceptedSoFar: Array<{ index: number; question: string; correctAnswerText?: string; normKey?: string }> = [];
+    const exactNormalizedMode = req.body?.duplicateMode === 'exact_normalized';
+    const seenExactDbMap = new Map<string, string>();
+    if (exactNormalizedMode) {
+      for (const dbRec of dbRecords) {
+        const nk = normalizeText(dbRec.question);
+        if (nk && !seenExactDbMap.has(nk)) {
+          seenExactDbMap.set(nk, dbRec.question);
+        }
+      }
+    }
+    const seenExactBatchMap = new Map<string, { index: number; question: string }>();
+
     const results: Array<{
       index: number;
       clientId?: string;
       status: 'valid' | 'duplicate' | 'error';
       issues: string[];
       duplicateReason?: string | null;
+      duplicateOfIndex?: number | null;
       matchedQuestion?: string | null;
       resolvedCorrectAnswer?: number | null;
     }> = [];
@@ -1374,7 +1324,15 @@ router.post('/validate-bulk', requireAdminAuth, async (req: Request, res: Respon
       const q = rawList[i] || {};
       const issues: string[] = [];
       const rawQuestionText = String(q.question || q.questionText || q.question_text || '').trim();
-      const qVal = isValidQuestionText(rawQuestionText);
+      let qVal = isValidQuestionText(rawQuestionText);
+      if (
+        !qVal.valid &&
+        exactNormalizedMode &&
+        rawQuestionText.length >= 5 &&
+        !/\[(?:வினா|question)\s*\d+\]|\uFFFD|\[object Object\]/i.test(rawQuestionText)
+      ) {
+        qVal = { valid: true, normalizedQuestion: rawQuestionText };
+      }
       if (!qVal.valid) {
         issues.push(qVal.reason || 'Invalid question text.');
       }
@@ -1409,32 +1367,59 @@ router.post('/validate-bulk', requireAdminAuth, async (req: Request, res: Respon
         continue;
       }
 
-      const dup = checkQuestionDuplicate(
-        qVal.normalizedQuestion,
-        acceptedSoFar,
-        dbRecords,
-        opts[resolvedAns]
-      );
+      if (exactNormalizedMode) {
+        const normKey = normalizeText(qVal.normalizedQuestion);
+        const batchHit = normKey ? seenExactBatchMap.get(normKey) : undefined;
+        const dbHit = normKey ? seenExactDbMap.get(normKey) : undefined;
+        if (batchHit || dbHit) {
+          duplicateCount++;
+          const reasonLabel = batchHit
+            ? `Exact normalized duplicate of Question #${batchHit.index}`
+            : 'Exact normalized duplicate already exists in Question Bank';
+          results.push({
+            index: i + 1,
+            clientId: q.clientId,
+            status: 'duplicate',
+            issues: [reasonLabel],
+            duplicateReason: batchHit ? 'EXACT_IN_BATCH' : 'EXACT_IN_DB',
+            duplicateOfIndex: batchHit ? batchHit.index : null,
+            matchedQuestion: batchHit?.question || dbHit || null,
+            resolvedCorrectAnswer: resolvedAns,
+          });
+          continue;
+        }
+        if (normKey) {
+          seenExactBatchMap.set(normKey, { index: i + 1, question: qVal.normalizedQuestion });
+        }
+      } else {
+        const dup = checkQuestionDuplicate(
+          qVal.normalizedQuestion,
+          acceptedSoFar,
+          dbRecords,
+          opts[resolvedAns]
+        );
 
-      if (dup.isDuplicate) {
-        duplicateCount++;
-        const reasonLabel =
-          dup.reason === 'REVERSE_QUESTION'
-            ? 'Reverse-generated question (duplicates concept of an existing question)'
-            : `${dup.reason || 'SEMANTIC'} duplicate detected`;
-        results.push({
-          index: i + 1,
-          clientId: q.clientId,
-          status: 'duplicate',
-          issues: [reasonLabel],
-          duplicateReason: dup.reason || 'SEMANTIC',
-          matchedQuestion: dup.matchedQuestion || null,
-          resolvedCorrectAnswer: resolvedAns,
-        });
-        continue;
+        if (dup.isDuplicate) {
+          duplicateCount++;
+          const reasonLabel =
+            dup.reason === 'REVERSE_QUESTION'
+              ? 'Reverse-generated question (duplicates concept of an existing question)'
+              : `${dup.reason || 'SEMANTIC'} duplicate detected`;
+          results.push({
+            index: i + 1,
+            clientId: q.clientId,
+            status: 'duplicate',
+            issues: [reasonLabel],
+            duplicateReason: dup.reason || 'SEMANTIC',
+            matchedQuestion: dup.matchedQuestion || null,
+            resolvedCorrectAnswer: resolvedAns,
+          });
+          continue;
+        }
       }
 
       acceptedSoFar.push({
+        index: i + 1,
         question: qVal.normalizedQuestion,
         correctAnswerText: opts[resolvedAns],
       });
@@ -1445,6 +1430,7 @@ router.post('/validate-bulk', requireAdminAuth, async (req: Request, res: Respon
         status: 'valid',
         issues: [],
         duplicateReason: null,
+        duplicateOfIndex: null,
         matchedQuestion: null,
         resolvedCorrectAnswer: resolvedAns,
       });
@@ -1489,10 +1475,13 @@ router.post('/upload', requireAdminAuth, async (req: Request, res: Response) => 
     }
 
     let insertedCount = 0;
+    let updatedCount = 0;
     let skippedDuplicates = 0;
     const validationErrors: { index: number; reason: string }[] = [];
     const validQuestions: any[] = [];
     const insertedIds: number[] = [];
+    const updatedIds: number[] = [];
+    const existingStagingIds: number[] = [];
 
     rawList.forEach((q, index) => {
       const rawQuestionText = q.question || q.questionText || q.question_text;
@@ -1510,7 +1499,15 @@ router.post('/upload', requireAdminAuth, async (req: Request, res: Response) => 
         }
       }
 
-      const qValidation = isValidQuestionText(rawQuestionText);
+      let qValidation = isValidQuestionText(rawQuestionText);
+      if (
+        !qValidation.valid &&
+        req.body?.duplicateMode === 'exact_normalized' &&
+        String(rawQuestionText || '').trim().length >= 5 &&
+        !/\[(?:வினா|question)\s*\d+\]|\uFFFD|\[object Object\]/i.test(String(rawQuestionText || ''))
+      ) {
+        qValidation = { valid: true, normalizedQuestion: String(rawQuestionText).trim() };
+      }
       if (!qValidation.valid) {
         validationErrors.push({ index: index + 1, reason: qValidation.reason || 'Missing or invalid question text' });
         return;
@@ -1629,11 +1626,12 @@ router.post('/upload', requireAdminAuth, async (req: Request, res: Response) => 
       });
     }
 
-    // Fetch existing DB questions for the lessons/units in this batch for semantic duplicate validation
+    // Fetch existing DB questions for the lessons/units in this batch (including soft-deleted rows so we can restore & stage rather than silently fail)
     const uniqueLessons = Array.from(new Set(validQuestions.map((vq) => vq.lessonTitle.toLowerCase())));
     const existingDbRes = await client.query(
-      `SELECT question_text, options, correct_answer FROM questions
-       WHERE LOWER(lesson_title) = ANY($1)
+      `SELECT id, question_text, lesson_title, options, correct_answer, status, verification_status, target_system, category, deleted_at
+       FROM questions
+       WHERE LOWER(TRIM(lesson_title)) = ANY($1)
           OR (class_id = $2 AND LOWER(subject) = LOWER($3) AND unit_id = $4)`,
       [
         uniqueLessons,
@@ -1642,13 +1640,56 @@ router.post('/upload', requireAdminAuth, async (req: Request, res: Response) => 
         validQuestions[0].unitId,
       ]
     );
-    const dbRecords: ExistingDbQuestionRecord[] = existingDbRes.rows.map((r: any) => {
+
+    const activeDbRecords: Array<ExistingDbQuestionRecord & { targetSystem: string }> = [];
+    const activeExactNormMap = new Map<string, { id: number; status: string; targetSystem: string }>();
+    const existingByExactLessonQuestion = new Map<
+      string,
+      {
+        id: number;
+        status: string;
+        verificationStatus: string | null;
+        targetSystem: string | null;
+        category: string | null;
+        deletedAt: any;
+      }
+    >();
+
+    for (const r of existingDbRes.rows as any[]) {
       const opts = typeof r.options === 'string' ? JSON.parse(r.options) : r.options;
-      return {
-        question: r.question_text,
-        correctAnswerText: Array.isArray(opts) ? opts[r.correct_answer] : undefined,
+      const exactKey = `${normalizeText(r.lesson_title || '')}::${normalizeText(r.question_text || '')}`;
+      const rowTargetSystem = String(r.target_system || 'main_practice');
+      const existingEntry = {
+        id: Number(r.id),
+        status: String(r.status || ''),
+        verificationStatus: r.verification_status ? String(r.verification_status) : null,
+        targetSystem: rowTargetSystem,
+        category: r.category ? String(r.category) : null,
+        deletedAt: r.deleted_at ?? null,
       };
-    });
+      // Prefer active (non-deleted) row if multiple exist, otherwise retain the soft-deleted row so it can be restored
+      const prevEntry = existingByExactLessonQuestion.get(exactKey);
+      if (!prevEntry || (prevEntry.deletedAt !== null && existingEntry.deletedAt === null)) {
+        existingByExactLessonQuestion.set(exactKey, existingEntry);
+      }
+
+      if (r.deleted_at === null || r.deleted_at === undefined) {
+        activeDbRecords.push({
+          question: r.question_text,
+          correctAnswerText: Array.isArray(opts) ? opts[r.correct_answer] : undefined,
+          targetSystem: rowTargetSystem,
+        });
+        const normQ = normalizeText(r.question_text || '');
+        const scopedNormKey = `${rowTargetSystem}::${normQ}`;
+        if (normQ && !activeExactNormMap.has(scopedNormKey)) {
+          activeExactNormMap.set(scopedNormKey, {
+            id: Number(r.id),
+            status: String(r.status || ''),
+            targetSystem: rowTargetSystem,
+          });
+        }
+      }
+    }
 
     const acceptedForInsert: Array<{ question: string; correctAnswerText?: string }> = [];
     const uploadBatchId = `bulk_${Date.now().toString(36)}`;
@@ -1661,8 +1702,177 @@ router.post('/upload', requireAdminAuth, async (req: Request, res: Response) => 
 
     await client.query('BEGIN');
 
+    const exactNormalizedUpload = req.body?.duplicateMode === 'exact_normalized';
+    const seenExactBatchNorms = new Set<string>();
+
     for (const q of validQuestions) {
-      if (isSemanticallyDuplicate(q.questionText, acceptedForInsert, dbRecords, q.correctAnswerText)) {
+      const normQ = normalizeText(q.questionText);
+      const exactKey = `${normalizeText(q.lessonTitle)}::${normQ}`;
+
+      // Guard within-batch duplicates first
+      if (exactNormalizedUpload) {
+        if (normQ && seenExactBatchNorms.has(normQ)) {
+          skippedDuplicates++;
+          continue;
+        }
+      } else if (isSemanticallyDuplicate(q.questionText, acceptedForInsert, [], q.correctAnswerText)) {
+        skippedDuplicates++;
+        continue;
+      }
+
+      // Check direct DB match in lesson OR by global normalized_question_hash (prevents uq_questions_active_norm_hash 500 & restores soft-deleted matches even if lesson_title changed)
+      let matchedRow = existingByExactLessonQuestion.get(exactKey);
+      if (!matchedRow) {
+        const directLookup = await client.query(
+          `SELECT id, status, verification_status, target_system, category, deleted_at
+           FROM questions
+           WHERE (LOWER(TRIM(lesson_title)) = LOWER(TRIM($1)) AND LOWER(TRIM(question_text)) = LOWER(TRIM($2)))
+              OR ($3::text IS NOT NULL AND normalized_question_hash = $3)
+           ORDER BY (deleted_at IS NULL) DESC, id DESC
+           LIMIT 1`,
+          [q.lessonTitle, q.questionText, q.normalizedQuestionHash || null]
+        );
+        if (directLookup.rows.length > 0) {
+          const r = directLookup.rows[0];
+          matchedRow = {
+            id: Number(r.id),
+            status: String(r.status || ''),
+            verificationStatus: r.verification_status ? String(r.verification_status) : null,
+            targetSystem: r.target_system ? String(r.target_system) : null,
+            category: r.category ? String(r.category) : null,
+            deletedAt: r.deleted_at ?? null,
+          };
+        }
+      }
+
+      if (matchedRow) {
+        if (matchedRow.deletedAt === null && matchedRow.status === 'published') {
+          // Do not unpublish active live student questions; report accurately as skipped
+          skippedDuplicates++;
+          if (normQ) seenExactBatchNorms.add(normQ);
+          continue;
+        }
+
+        const isAlreadyActiveInTargetStaging =
+          matchedRow.deletedAt === null &&
+          matchedRow.status === 'staging' &&
+          matchedRow.targetSystem === q.targetSystem &&
+          String(matchedRow.category || '').toLowerCase() === q.category &&
+          matchedRow.verificationStatus === q.verificationStatus;
+
+        if (isAlreadyActiveInTargetStaging) {
+          skippedDuplicates++;
+          existingStagingIds.push(matchedRow.id);
+          if (normQ) seenExactBatchNorms.add(normQ);
+          continue;
+        }
+
+        // Restore soft-deleted row or update non-staging/stale row into active staging
+        const updateRes = await client.query(
+          `UPDATE questions
+           SET deleted_at = NULL,
+               deleted_by = NULL,
+               status = 'staging',
+               verification_status = $2,
+               target_system = $3,
+               category = $4,
+               exam_group_id = $5,
+               unit_id = $6,
+               class_id = $7,
+               standard_id = $8,
+               subject = $9,
+               subject_id = $10,
+               lesson_title = $11,
+               lesson_id = $12,
+               topic = $13,
+               difficulty = $14,
+               tag = $15,
+               options = $16,
+               option_a = $17,
+               option_b = $18,
+               option_c = $19,
+               option_d = $20,
+               correct_answer = $21,
+               explanation = $22,
+               source_reference = $23,
+               language = $24,
+               term = $25,
+               lesson_number = $26,
+               normalized_question_hash = $27,
+               concept_fingerprint = $28,
+               duplicate_check_status = 'passed',
+               generation_batch_id = $29,
+               ai_provider = $30,
+               model_id = $31,
+               generation_job_id = $32,
+               source_question_id = $33,
+               source_type = $34,
+               updated_at = CURRENT_TIMESTAMP
+           WHERE id = $1
+           RETURNING id`,
+          [
+            matchedRow.id,
+            q.verificationStatus,
+            q.targetSystem,
+            q.category,
+            q.examGroupId,
+            q.unitId,
+            q.classId,
+            q.standardId,
+            q.subject,
+            q.subjectId,
+            q.lessonTitle,
+            q.lessonId,
+            q.topic,
+            q.difficulty,
+            q.tag,
+            q.options,
+            q.optionA,
+            q.optionB,
+            q.optionC,
+            q.optionD,
+            q.correctAnswer,
+            q.explanation,
+            q.sourceReference,
+            q.language,
+            q.term || null,
+            q.lessonNumber || null,
+            q.normalizedQuestionHash || null,
+            q.conceptFingerprint || null,
+            uploadBatchId,
+            q.aiProvider || null,
+            q.modelId || null,
+            q.generationJobId || null,
+            q.sourceQuestionId || null,
+            q.sourceType || null,
+          ]
+        );
+        if (updateRes.rowCount && updateRes.rowCount > 0) {
+          updatedCount++;
+          updatedIds.push(Number(updateRes.rows[0].id));
+          acceptedForInsert.push({ question: q.questionText, correctAnswerText: q.correctAnswerText });
+          if (normQ) seenExactBatchNorms.add(normQ);
+        }
+        continue;
+      }
+
+      // Check active non-deleted DB duplicates within the same targetSystem when not an exact lesson_title+question_text hit
+      if (exactNormalizedUpload) {
+        const activeHit = normQ ? activeExactNormMap.get(`${q.targetSystem}::${normQ}`) : undefined;
+        if (activeHit) {
+          skippedDuplicates++;
+          if (activeHit.status === 'staging') existingStagingIds.push(activeHit.id);
+          seenExactBatchNorms.add(normQ);
+          continue;
+        }
+      } else if (
+        isSemanticallyDuplicate(
+          q.questionText,
+          acceptedForInsert,
+          activeDbRecords.filter((rec) => rec.targetSystem === q.targetSystem),
+          q.correctAnswerText
+        )
+      ) {
         skippedDuplicates++;
         continue;
       }
@@ -1686,8 +1896,39 @@ router.post('/upload', requireAdminAuth, async (req: Request, res: Response) => 
           $29, $30, 'passed', $31,
           $32, $33, $34, $35, $36
         )
-        ON CONFLICT (lesson_title, question_text) DO NOTHING
-        RETURNING id;
+        ON CONFLICT (lesson_title, question_text) WHERE COALESCE(source_type, '') <> 'bulk_unit_json' DO UPDATE
+        SET deleted_at = NULL,
+            deleted_by = NULL,
+            status = 'staging',
+            verification_status = EXCLUDED.verification_status,
+            target_system = EXCLUDED.target_system,
+            category = EXCLUDED.category,
+            exam_group_id = EXCLUDED.exam_group_id,
+            unit_id = EXCLUDED.unit_id,
+            class_id = EXCLUDED.class_id,
+            standard_id = EXCLUDED.standard_id,
+            subject = EXCLUDED.subject,
+            subject_id = EXCLUDED.subject_id,
+            lesson_id = EXCLUDED.lesson_id,
+            topic = EXCLUDED.topic,
+            difficulty = EXCLUDED.difficulty,
+            options = EXCLUDED.options,
+            option_a = EXCLUDED.option_a,
+            option_b = EXCLUDED.option_b,
+            option_c = EXCLUDED.option_c,
+            option_d = EXCLUDED.option_d,
+            correct_answer = EXCLUDED.correct_answer,
+            explanation = EXCLUDED.explanation,
+            source_reference = EXCLUDED.source_reference,
+            language = EXCLUDED.language,
+            ai_provider = EXCLUDED.ai_provider,
+            model_id = EXCLUDED.model_id,
+            generation_job_id = EXCLUDED.generation_job_id,
+            source_question_id = EXCLUDED.source_question_id,
+            source_type = EXCLUDED.source_type,
+            updated_at = CURRENT_TIMESTAMP
+        WHERE questions.deleted_at IS NOT NULL OR questions.status <> 'published'
+        RETURNING id, (xmax = 0) AS was_inserted;
       `;
       const values = [
         q.category,
@@ -1730,10 +1971,16 @@ router.post('/upload', requireAdminAuth, async (req: Request, res: Response) => 
 
       const resInsert = await client.query(insertQuery, values);
       if (resInsert.rowCount && resInsert.rowCount > 0) {
-        insertedCount++;
+        const rowId = Number(resInsert.rows[0].id);
+        const wasInserted = Boolean(resInsert.rows[0].was_inserted);
         acceptedForInsert.push({ question: q.questionText, correctAnswerText: q.correctAnswerText });
-        if (resInsert.rows && resInsert.rows[0] && resInsert.rows[0].id) {
-          insertedIds.push(resInsert.rows[0].id);
+        if (normQ) seenExactBatchNorms.add(normQ);
+        if (wasInserted) {
+          insertedCount++;
+          insertedIds.push(rowId);
+        } else {
+          updatedCount++;
+          updatedIds.push(rowId);
         }
       } else {
         skippedDuplicates++;
@@ -1741,17 +1988,38 @@ router.post('/upload', requireAdminAuth, async (req: Request, res: Response) => 
     }
 
     await client.query('COMMIT');
-    invalidateCachePrefix('metrics:questions:');
+    invalidateQuestionCountCaches();
 
-    return res.status(201).json({
+    const stagingCountRes = await client.query(
+      `SELECT COUNT(*)::int AS staging_count
+       FROM questions
+       WHERE deleted_at IS NULL AND status = 'staging' AND target_system = $1`,
+      [validQuestions[0].targetSystem]
+    );
+    const activeStagingCount = Number(stagingCountRes.rows[0]?.staging_count || 0);
+    const savedIds = Array.from(new Set([...insertedIds, ...updatedIds]));
+
+    return res.status(insertedCount > 0 || updatedCount > 0 ? 201 : 200).json({
       status: 'success',
-      message: `Bulk upload completed: ${insertedCount} staged, ${skippedDuplicates} duplicates skipped.`,
+      success: true,
+      message:
+        insertedCount > 0 || updatedCount > 0
+          ? `Approved questions saved to Question Bank Staging (${insertedCount} inserted, ${updatedCount} updated${skippedDuplicates > 0 ? `, ${skippedDuplicates} skipped` : ''}).`
+          : `All ${skippedDuplicates} question(s) already exist in Question Bank (0 new rows created).`,
       received: rawList.length,
       validated: validQuestions.length,
       inserted: insertedCount,
+      updated: updatedCount,
+      skipped: skippedDuplicates,
+      failed: validationErrors.length,
       insertedCount,
+      updatedCount,
       skippedDuplicates,
       insertedIds,
+      updatedIds,
+      savedIds,
+      existingStagingIds,
+      stagingCount: activeStagingCount,
       validationErrorsCount: validationErrors.length,
       validationErrors: validationErrors.slice(0, 10),
     });
@@ -1896,8 +2164,20 @@ router.post('/batch', requireAdminAuth, async (req: Request, res: Response) => {
 
     await client.query('BEGIN');
 
+    const exactNormalizedUpload = req.body?.duplicateMode === 'exact_normalized';
+    const seenExactUploadNorms = new Set<string>(
+      exactNormalizedUpload ? dbRecords.map((d) => normalizeText(d.question)).filter(Boolean) : []
+    );
+
     for (const q of validQuestions) {
-      if (isSemanticallyDuplicate(q.questionText, acceptedForInsert, dbRecords, q.correctAnswerText)) {
+      if (exactNormalizedUpload) {
+        const normKey = normalizeText(q.questionText);
+        if (normKey && seenExactUploadNorms.has(normKey)) {
+          skippedDuplicates++;
+          continue;
+        }
+        if (normKey) seenExactUploadNorms.add(normKey);
+      } else if (isSemanticallyDuplicate(q.questionText, acceptedForInsert, dbRecords, q.correctAnswerText)) {
         skippedDuplicates++;
         continue;
       }
@@ -1909,7 +2189,7 @@ router.post('/batch', requireAdminAuth, async (req: Request, res: Response) => {
           explanation, source_reference, status
         )
         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
-        ON CONFLICT (lesson_title, question_text) DO NOTHING
+        ON CONFLICT (lesson_title, question_text) WHERE COALESCE(source_type, '') <> 'bulk_unit_json' DO NOTHING
         RETURNING id;
       `;
       const values = [
@@ -1940,7 +2220,7 @@ router.post('/batch', requireAdminAuth, async (req: Request, res: Response) => {
     }
 
     await client.query('COMMIT');
-    invalidateCachePrefix('metrics:questions:');
+    invalidateQuestionCountCaches();
 
     return res.status(201).json({
       status: 'success',
@@ -2003,7 +2283,7 @@ router.patch('/review', requireAdminAuth, async (req: Request, res: Response) =>
            RETURNING id`;
 
     const result = await pool.query(sql, [cleanIds]);
-    invalidateCachePrefix('metrics:questions:');
+    invalidateQuestionCountCaches();
 
     return res.status(200).json({
       status: 'success',
@@ -2080,26 +2360,13 @@ router.patch('/publish', requireAdminAuth, async (req: Request, res: Response) =
     // Idempotent: If all selected questions are already published, return success immediately
     if (stagingIds.length === 0 && alreadyPublishedIds.length > 0) {
       await client.query('COMMIT');
-      const metricsRes = await pool.query(`
-        SELECT 
-          COUNT(*) as total_count,
-          COUNT(CASE WHEN status = 'staging' THEN 1 END) as staging_count,
-          COUNT(CASE WHEN status = 'published' THEN 1 END) as published_count,
-          COUNT(CASE WHEN verification_status = 'needs_review' OR verification_status IS NULL THEN 1 END) as pending_review_count
-        FROM questions;
-      `);
-      const m = metricsRes.rows[0];
+      const liveM = await QuestionCountService.getAdminQuestionBankMetrics();
       return res.status(200).json({
         status: 'success',
         message: 'All selected questions are already published.',
         publishedCount: 0,
         publishedIds: alreadyPublishedIds,
-        metrics: {
-          totalQuestions: parseInt(m?.total_count || '0', 10),
-          stagingCount: parseInt(m?.staging_count || '0', 10),
-          publishedCount: parseInt(m?.published_count || '0', 10),
-          pendingReviewCount: parseInt(m?.pending_review_count || '0', 10),
-        },
+        metrics: liveM,
       });
     }
 
@@ -2153,17 +2420,9 @@ router.patch('/publish', requireAdminAuth, async (req: Request, res: Response) =
 
     await client.query('COMMIT');
 
-    // Query accurate live counts directly from PostgreSQL
-    const liveMetricsRes = await pool.query(`
-      SELECT 
-        COUNT(*) as total_count,
-        COUNT(CASE WHEN status = 'staging' THEN 1 END) as staging_count,
-        COUNT(CASE WHEN status = 'published' THEN 1 END) as published_count,
-        COUNT(CASE WHEN verification_status = 'needs_review' OR verification_status IS NULL THEN 1 END) as pending_review_count
-      FROM questions;
-    `);
-    const liveM = liveMetricsRes.rows[0];
-    invalidateCachePrefix('metrics:questions:');
+    // Query accurate live counts directly from PostgreSQL (Single Source of Truth)
+    invalidateQuestionCountCaches();
+    const liveM = await QuestionCountService.getAdminQuestionBankMetrics();
 
     const allPublishedIds = [...result.rows.map((row: any) => row.id), ...alreadyPublishedIds];
     scheduleBackgroundPreTranslation(allPublishedIds);
@@ -2173,12 +2432,7 @@ router.patch('/publish', requireAdminAuth, async (req: Request, res: Response) =
       message: `Successfully published ${result.rowCount} question(s).`,
       publishedCount: result.rowCount,
       publishedIds: allPublishedIds,
-      metrics: {
-        totalQuestions: parseInt(liveM?.total_count || '0', 10),
-        stagingCount: parseInt(liveM?.staging_count || '0', 10),
-        publishedCount: parseInt(liveM?.published_count || '0', 10),
-        pendingReviewCount: parseInt(liveM?.pending_review_count || '0', 10),
-      },
+      metrics: liveM,
     });
   } catch (error: any) {
     try {
@@ -2548,6 +2802,194 @@ router.post('/auto-publish/:executionId/retry-failed', requireAdminAuth, async (
       status: 'error',
       message: error?.message || 'Failed to retry failed auto-publish questions.',
     });
+  }
+});
+
+// ============================================================================
+// BULK UNIT-WISE JSON IMPORT WITH AUTOMATIC SYLLABUS MAPPING (Protected - Admin)
+// ============================================================================
+
+router.get('/bulk-json-import/syllabus-catalog', requireAdminAuth, async (_req: Request, res: Response) => {
+  try {
+    const catalog = await loadSyllabusCatalog();
+    return res.status(200).json({ status: 'success', data: catalog });
+  } catch (error: any) {
+    return res.status(500).json({
+      status: 'error',
+      message: error?.message || 'Failed to load syllabus catalog for bulk JSON mapping.',
+    });
+  }
+});
+
+router.post('/bulk-json-import/sessions', requireAdminAuth, async (req: Request, res: Response) => {
+  try {
+    const b = req.body || {};
+    const adminUserId = (req as any).admin?.id ?? (req as any).user?.id ?? null;
+    const defaultContext = b.defaultContext && typeof b.defaultContext === 'object' ? b.defaultContext : b;
+    const result = await createBulkJsonSession(defaultContext, adminUserId);
+    return res.status(201).json({ status: 'success', data: result });
+  } catch (error: any) {
+    return res.status(500).json({
+      status: 'error',
+      message: error?.message || 'Failed to create bulk JSON import session.',
+    });
+  }
+});
+
+router.post('/bulk-json-import/sessions/:sessionId/files', requireAdminAuth, async (req: Request, res: Response) => {
+  try {
+    const sessionId = String(req.params.sessionId || '').trim();
+    if (!/^bjson_[a-z0-9_]+$/i.test(sessionId)) {
+      return res.status(400).json({ status: 'error', message: 'Invalid bulk JSON session ID.' });
+    }
+    const files = Array.isArray(req.body?.files) ? req.body.files : [];
+    if (files.length === 0) {
+      return res.status(400).json({ status: 'error', message: 'Expected a non-empty files array.' });
+    }
+    if (files.length > 25) {
+      return res.status(400).json({
+        status: 'error',
+        message: 'Upload chunks are capped at 25 files per request; send larger batches in sequential chunks.',
+      });
+    }
+    const snapshot = await analyzeAndAddFilesToBulkSession(
+      sessionId,
+      files.map((f: any) => ({
+        filename: String(f?.filename || 'unnamed.json').slice(0, 260),
+        content: String(f?.content || ''),
+        byteSize: Number(f?.byteSize || 0),
+      }))
+    );
+    return res.status(200).json({ status: 'success', data: snapshot });
+  } catch (error: any) {
+    const msg = error?.message || 'Failed to analyze bulk JSON files.';
+    return res.status(/not found/i.test(msg) ? 404 : 500).json({ status: 'error', message: msg });
+  }
+});
+
+router.get('/bulk-json-import/sessions/:sessionId', requireAdminAuth, async (req: Request, res: Response) => {
+  try {
+    const sessionId = String(req.params.sessionId || '').trim();
+    if (!/^bjson_[a-z0-9_]+$/i.test(sessionId)) {
+      return res.status(400).json({ status: 'error', message: 'Invalid bulk JSON session ID.' });
+    }
+    const snapshot = await getBulkJsonSessionSnapshot(sessionId);
+    return res.status(200).json({ status: 'success', data: snapshot });
+  } catch (error: any) {
+    const msg = error?.message || 'Failed to load bulk JSON session.';
+    return res.status(/not found/i.test(msg) ? 404 : 500).json({ status: 'error', message: msg });
+  }
+});
+
+router.delete('/bulk-json-import/sessions/:sessionId/files/:fileId', requireAdminAuth, async (req: Request, res: Response) => {
+  try {
+    const sessionId = String(req.params.sessionId || '').trim();
+    const fileId = String(req.params.fileId || '').trim();
+    const snapshot = await removeFileFromBulkSession(sessionId, fileId);
+    return res.status(200).json({ status: 'success', data: snapshot });
+  } catch (error: any) {
+    return res.status(400).json({ status: 'error', message: error?.message || 'Failed to remove file.' });
+  }
+});
+
+router.put('/bulk-json-import/sessions/:sessionId/files/:fileId', requireAdminAuth, async (req: Request, res: Response) => {
+  try {
+    const sessionId = String(req.params.sessionId || '').trim();
+    const fileId = String(req.params.fileId || '').trim();
+    const file = req.body || {};
+    if (!file.content || typeof file.content !== 'string') {
+      return res.status(400).json({ status: 'error', message: 'Replacement JSON content is required.' });
+    }
+    const snapshot = await replaceFileInBulkSession(sessionId, fileId, {
+      filename: String(file.filename || 'replacement.json').slice(0, 260),
+      content: file.content,
+      byteSize: Number(file.byteSize || 0),
+    });
+    return res.status(200).json({ status: 'success', data: snapshot });
+  } catch (error: any) {
+    return res.status(400).json({ status: 'error', message: error?.message || 'Failed to replace file.' });
+  }
+});
+
+router.patch('/bulk-json-import/sessions/:sessionId/mode', requireAdminAuth, async (req: Request, res: Response) => {
+  try {
+    const sessionId = String(req.params.sessionId || '').trim();
+    if (!/^bjson_[a-z0-9_]+$/i.test(sessionId)) {
+      return res.status(400).json({ status: 'error', message: 'Invalid bulk JSON session ID.' });
+    }
+    const fullImportMode = req.body?.fullImportMode !== false;
+    const snapshot = await setBulkSessionFullImportMode(sessionId, fullImportMode);
+    return res.status(200).json({ status: 'success', data: snapshot });
+  } catch (error: any) {
+    return res.status(400).json({ status: 'error', message: error?.message || 'Failed to update import mode.' });
+  }
+});
+
+router.patch('/bulk-json-import/sessions/:sessionId/files/:fileId/mapping', requireAdminAuth, async (req: Request, res: Response) => {
+  try {
+    const sessionId = String(req.params.sessionId || '').trim();
+    const fileId = String(req.params.fileId || '').trim();
+    const destination = req.body?.destination;
+    if (!destination || !destination.lessonTitle) {
+      return res.status(400).json({ status: 'error', message: 'Valid syllabus destination with lessonTitle is required.' });
+    }
+    const snapshot = await updateFileManualMapping(sessionId, fileId, destination, {
+      applyToAllQuestions: req.body?.applyToAllQuestions !== false,
+      questionKeys: Array.isArray(req.body?.questionKeys) ? req.body.questionKeys.map(String) : undefined,
+    });
+    return res.status(200).json({ status: 'success', data: snapshot });
+  } catch (error: any) {
+    return res.status(400).json({ status: 'error', message: error?.message || 'Failed to update manual mapping.' });
+  }
+});
+
+router.post('/bulk-json-import/sessions/:sessionId/import-next', requireAdminAuth, async (req: Request, res: Response) => {
+  try {
+    const sessionId = String(req.params.sessionId || '').trim();
+    if (!/^bjson_[a-z0-9_]+$/i.test(sessionId)) {
+      return res.status(400).json({ status: 'error', message: 'Invalid bulk JSON session ID.' });
+    }
+    const result = await importBulkJsonSessionBatch(sessionId, {
+      fileIds: Array.isArray(req.body?.fileIds) ? req.body.fileIds.map(String) : undefined,
+      retryFailedOnly: false,
+      batchFileLimit: Number(req.body?.batchFileLimit || 5),
+    });
+    return res.status(200).json({ status: 'success', data: result });
+  } catch (error: any) {
+    return res.status(400).json({ status: 'error', message: error?.message || 'Bulk JSON import failed.' });
+  }
+});
+
+router.post('/bulk-json-import/sessions/:sessionId/retry-failed', requireAdminAuth, async (req: Request, res: Response) => {
+  try {
+    const sessionId = String(req.params.sessionId || '').trim();
+    if (!/^bjson_[a-z0-9_]+$/i.test(sessionId)) {
+      return res.status(400).json({ status: 'error', message: 'Invalid bulk JSON session ID.' });
+    }
+    const result = await importBulkJsonSessionBatch(sessionId, {
+      fileIds: Array.isArray(req.body?.fileIds) ? req.body.fileIds.map(String) : undefined,
+      retryFailedOnly: true,
+      batchFileLimit: Number(req.body?.batchFileLimit || 5),
+    });
+    return res.status(200).json({ status: 'success', data: result });
+  } catch (error: any) {
+    return res.status(400).json({ status: 'error', message: error?.message || 'Retry failed files errored.' });
+  }
+});
+
+router.get('/bulk-json-import/sessions/:sessionId/report', requireAdminAuth, async (req: Request, res: Response) => {
+  try {
+    const sessionId = String(req.params.sessionId || '').trim();
+    const report = await buildBulkImportReport(sessionId);
+    if (String(req.query.format || '').toLowerCase() === 'csv') {
+      const csv = formatBulkReportAsCsv(report);
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="bulk-json-import-report-${sessionId}.csv"`);
+      return res.status(200).send(csv);
+    }
+    return res.status(200).json({ status: 'success', data: report });
+  } catch (error: any) {
+    return res.status(400).json({ status: 'error', message: error?.message || 'Failed to build import report.' });
   }
 });
 

@@ -217,7 +217,6 @@ const StudyMaterials = () => {
               <div className="group1-card-top">
                 <span className="group1-part-tag">{'Part A • Degree Standard'}</span>
                 <span className="group1-weightage-pill">
-                  <HelpCircle size={14} />
                   {gsTotalQuestions} {'Questions'}
                 </span>
               </div>
@@ -273,7 +272,6 @@ const StudyMaterials = () => {
               <div className="group1-card-top">
                 <span className="group1-part-tag">{'Part B • SSLC Standard'}</span>
                 <span className="group1-weightage-pill">
-                  <HelpCircle size={14} />
                   {aptTotalQuestions} {'Questions'}
                 </span>
               </div>
@@ -343,7 +341,6 @@ const StudyMaterials = () => {
               <div className="group1-card-top">
                 <span className="group1-part-tag">{'Part A • Degree Standard'}</span>
                 <span className="group1-weightage-pill">
-                  <HelpCircle size={14} />
                   75 {'Questions'}
                 </span>
               </div>
@@ -399,7 +396,6 @@ const StudyMaterials = () => {
               <div className="group1-card-top">
                 <span className="group1-part-tag">{'Part B • SSLC Standard'}</span>
                 <span className="group1-weightage-pill">
-                  <HelpCircle size={14} />
                   25 {'Questions'}
                 </span>
               </div>
@@ -455,7 +451,6 @@ const StudyMaterials = () => {
               <div className="group1-card-top">
                 <span className="group1-part-tag">{'Part C • SSLC Standard'}</span>
                 <span className="group1-weightage-pill">
-                  <HelpCircle size={14} />
                   100 {'Questions'}
                 </span>
               </div>
@@ -511,7 +506,6 @@ const StudyMaterials = () => {
               <div className="group1-card-top">
                 <span className="group1-part-tag">{'Part C • SSLC Standard'}</span>
                 <span className="group1-weightage-pill">
-                  <HelpCircle size={14} />
                   100 {'Questions'}
                 </span>
               </div>
@@ -581,7 +575,6 @@ const StudyMaterials = () => {
               <div className="group1-card-top">
                 <span className="group1-part-tag">{'Part A • SSLC Standard'}</span>
                 <span className="group1-weightage-pill">
-                  <HelpCircle size={14} />
                   75 {'Questions'}
                 </span>
               </div>
@@ -637,7 +630,6 @@ const StudyMaterials = () => {
               <div className="group1-card-top">
                 <span className="group1-part-tag">{'Part B • SSLC Standard'}</span>
                 <span className="group1-weightage-pill">
-                  <HelpCircle size={14} />
                   25 {'Questions'}
                 </span>
               </div>
@@ -693,7 +685,6 @@ const StudyMaterials = () => {
               <div className="group1-card-top">
                 <span className="group1-part-tag">{'Part C • SSLC Standard'}</span>
                 <span className="group1-weightage-pill">
-                  <HelpCircle size={14} />
                   100 {'Questions'}
                 </span>
               </div>
@@ -749,7 +740,6 @@ const StudyMaterials = () => {
               <div className="group1-card-top">
                 <span className="group1-part-tag">{'Part C • SSLC Standard'}</span>
                 <span className="group1-weightage-pill">
-                  <HelpCircle size={14} />
                   100 {'Questions'}
                 </span>
               </div>

@@ -85,7 +85,7 @@ export interface RepoTextbook {
   has_toc: boolean;
 }
 
-export type WizardStage = 'setup' | 'alignment' | 'content' | 'publish';
+export type WizardStage = 'setup' | 'alignment' | 'content' | 'publish' | 'tamil_validation';
 
 export type SyllabusJobStatus =
   | 'queued'

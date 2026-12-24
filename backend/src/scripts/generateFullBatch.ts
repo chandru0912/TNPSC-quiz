@@ -551,7 +551,7 @@ export async function generateAndStageBatch() {
           explanation, source_reference, status
         )
         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'staging')
-        ON CONFLICT (lesson_title, question_text) DO NOTHING
+        ON CONFLICT (lesson_title, question_text) WHERE COALESCE(source_type, '') <> 'bulk_unit_json' DO NOTHING
         RETURNING id;
       `;
       const values = [

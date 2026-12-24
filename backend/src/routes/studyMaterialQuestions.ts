@@ -15,11 +15,16 @@ import {
   translateStudyMaterialQuestions,
 } from '../services/mcqTranslationService';
 import { getCached, setCached, invalidateCachePrefix } from '../utils/cache';
+import { QuestionCountService, invalidateQuestionCountCaches } from '../services/questionCountService';
 import { platformContentSyncMiddleware } from '../services/studentDashboardService';
 import {
   previewSafeFilteredDelete,
   executeSafeFilteredDelete,
 } from '../utils/questionFilteredDelete';
+import {
+  ensureQuestionProtectionSchema,
+  snapshotAndSoftDeleteQuestions,
+} from '../services/questionDeletionProtectionService';
 
 const router = Router();
 router.use(platformContentSyncMiddleware);
@@ -48,7 +53,13 @@ router.get('/', requireStudentOrAdminAuth, async (req: Request, res: Response) =
       offset = '0',
     } = req.query;
 
-    const queryConditions: string[] = ["target_system = 'study_materials'", "status = 'published'"];
+    await ensureQuestionProtectionSchema();
+    const queryConditions: string[] = [
+      'deleted_at IS NULL',
+      "target_system = 'study_materials'",
+      "status = 'published'",
+      "COALESCE(verification_status, 'verified') <> 'rejected'",
+    ];
     const values: any[] = [];
     let paramIndex = 1;
 
@@ -194,7 +205,8 @@ router.get('/admin', requireAdminAuth, async (req: Request, res: Response) => {
       offset = '0',
     } = req.query;
 
-    const queryConditions: string[] = ["target_system = 'study_materials'"];
+    await ensureQuestionProtectionSchema();
+    const queryConditions: string[] = ['deleted_at IS NULL', "target_system = 'study_materials'"];
     const values: any[] = [];
     let paramIndex = 1;
 
@@ -294,19 +306,7 @@ router.get('/admin', requireAdminAuth, async (req: Request, res: Response) => {
     const safeLimit = Math.min(Math.max(1, parseInt(limit as string, 10) || 50), 200);
     const safeOffset = Math.max(0, parseInt(offset as string, 10) || 0);
 
-    // Global Metrics for Study Materials (cached 30s per instance, invalidated on mutations)
-    const metricsCacheKey = 'metrics:questions:study_materials';
-    type SmAdminMetrics = {
-      totalQuestions: number;
-      stagingCount: number;
-      publishedCount: number;
-      pendingReviewCount: number;
-      unitsCount: number;
-      classesCount: number;
-    };
-    const cachedMetrics = getCached<SmAdminMetrics>(metricsCacheKey);
-
-    const countQuery = `SELECT COUNT(*) AS filtered_total FROM questions ${whereClause}`;
+    const countQuery = `SELECT COUNT(DISTINCT id) AS filtered_total FROM questions ${whereClause}`;
     const dataQuery = `
       SELECT * FROM questions 
       ${whereClause} 
@@ -315,39 +315,11 @@ router.get('/admin', requireAdminAuth, async (req: Request, res: Response) => {
     `;
     const dataValues = [...values, safeLimit, safeOffset];
 
-    const [metricsResult, countResult, dataResult] = await Promise.all([
-      cachedMetrics
-        ? Promise.resolve(null)
-        : pool.query(`
-            SELECT 
-              COUNT(*) as total_count,
-              COUNT(CASE WHEN status = 'staging' THEN 1 END) as staging_count,
-              COUNT(CASE WHEN status = 'published' THEN 1 END) as published_count,
-              COUNT(CASE WHEN verification_status = 'needs_review' OR verification_status IS NULL THEN 1 END) as pending_review_count,
-              COUNT(DISTINCT unit_id) as units_count,
-              COUNT(DISTINCT class_id) as classes_count
-            FROM questions
-            WHERE target_system = 'study_materials';
-          `),
+    const [resolvedMetrics, countResult, dataResult] = await Promise.all([
+      QuestionCountService.getAdminQuestionBankMetrics('study_materials'),
       pool.query(countQuery, values),
       pool.query(dataQuery, dataValues),
     ]);
-
-    let resolvedMetrics: SmAdminMetrics;
-    if (cachedMetrics) {
-      resolvedMetrics = cachedMetrics;
-    } else {
-      const metrics = metricsResult!.rows[0];
-      resolvedMetrics = {
-        totalQuestions: parseInt(metrics?.total_count || '0', 10),
-        stagingCount: parseInt(metrics?.staging_count || '0', 10),
-        publishedCount: parseInt(metrics?.published_count || '0', 10),
-        pendingReviewCount: parseInt(metrics?.pending_review_count || '0', 10),
-        unitsCount: parseInt(metrics?.units_count || '0', 10),
-        classesCount: parseInt(metrics?.classes_count || '0', 10),
-      };
-      setCached(metricsCacheKey, resolvedMetrics, 30_000);
-    }
 
     const filteredTotal = parseInt(countResult.rows[0].filtered_total, 10);
 
@@ -591,7 +563,7 @@ router.post('/upload', requireAdminAuth, async (req: Request, res: Response) => 
           $12, $13, $14, $15, $16, $17, $18, $19,
           $20, $21, $22, 'staging', $23, $24, $25
         )
-        ON CONFLICT (lesson_title, question_text) DO NOTHING
+        ON CONFLICT (lesson_title, question_text) WHERE COALESCE(source_type, '') <> 'bulk_unit_json' DO NOTHING
         RETURNING id;
       `;
       const values = [
@@ -635,7 +607,7 @@ router.post('/upload', requireAdminAuth, async (req: Request, res: Response) => 
     }
 
     await client.query('COMMIT');
-    invalidateCachePrefix('metrics:questions:');
+    invalidateQuestionCountCaches();
 
     return res.status(201).json({
       status: 'success',
@@ -723,28 +695,14 @@ router.patch('/publish', requireAdminAuth, async (req: Request, res: Response) =
     // Idempotent: If all selected questions are already published, return success immediately
     if (stagingIds.length === 0 && alreadyPublishedIds.length > 0) {
       await client.query('COMMIT');
-      const metricsRes = await pool.query(`
-        SELECT 
-          COUNT(*) as total_count,
-          COUNT(CASE WHEN status = 'staging' THEN 1 END) as staging_count,
-          COUNT(CASE WHEN status = 'published' THEN 1 END) as published_count,
-          COUNT(CASE WHEN verification_status = 'needs_review' OR verification_status IS NULL THEN 1 END) as pending_review_count
-        FROM questions
-        WHERE target_system = 'study_materials';
-      `);
-      const m = metricsRes.rows[0];
+      const m = await QuestionCountService.getAdminQuestionBankMetrics('study_materials');
       return res.status(200).json({
         status: 'success',
         targetSystem: 'study_materials',
         message: 'All selected questions are already published.',
         publishedCount: 0,
         publishedIds: alreadyPublishedIds,
-        metrics: {
-          totalQuestions: parseInt(m?.total_count || '0', 10),
-          stagingCount: parseInt(m?.staging_count || '0', 10),
-          publishedCount: parseInt(m?.published_count || '0', 10),
-          pendingReviewCount: parseInt(m?.pending_review_count || '0', 10),
-        },
+        metrics: m,
       });
     }
 
@@ -791,18 +749,9 @@ router.patch('/publish', requireAdminAuth, async (req: Request, res: Response) =
 
     await client.query('COMMIT');
 
-    // Fetch live metrics directly from PostgreSQL
-    const liveMetricsRes = await pool.query(`
-      SELECT 
-        COUNT(*) as total_count,
-        COUNT(CASE WHEN status = 'staging' THEN 1 END) as staging_count,
-        COUNT(CASE WHEN status = 'published' THEN 1 END) as published_count,
-        COUNT(CASE WHEN verification_status = 'needs_review' OR verification_status IS NULL THEN 1 END) as pending_review_count
-      FROM questions
-      WHERE target_system = 'study_materials';
-    `);
-    const liveM = liveMetricsRes.rows[0];
-    invalidateCachePrefix('metrics:questions:');
+    // Fetch live metrics directly from PostgreSQL (Single Source of Truth)
+    invalidateQuestionCountCaches();
+    const liveM = await QuestionCountService.getAdminQuestionBankMetrics('study_materials');
 
     const allPublishedIds = [...result.rows.map((row: any) => row.id), ...alreadyPublishedIds];
 
@@ -812,12 +761,7 @@ router.patch('/publish', requireAdminAuth, async (req: Request, res: Response) =
       message: `Successfully published ${result.rowCount} question(s) exclusively to Study Materials.`,
       publishedCount: result.rowCount,
       publishedIds: allPublishedIds,
-      metrics: {
-        totalQuestions: parseInt(liveM?.total_count || '0', 10),
-        stagingCount: parseInt(liveM?.staging_count || '0', 10),
-        publishedCount: parseInt(liveM?.published_count || '0', 10),
-        pendingReviewCount: parseInt(liveM?.pending_review_count || '0', 10),
-      },
+      metrics: liveM,
     });
   } catch (error: any) {
     if (client) {
@@ -876,35 +820,87 @@ router.delete('/', requireAdminAuth, async (req: Request, res: Response) => {
     const { ids, deleteAll = false } = req.body || {};
 
     if (Array.isArray(ids) && ids.length > 0) {
-      const validIds = ids.filter((id: any) => !isNaN(Number(id))).map((id: any) => Number(id));
-      if (validIds.length === 0) {
-        return res.status(400).json({ status: 'error', message: 'No valid question IDs provided' });
-      }
-      const result = await client.query(
-        "DELETE FROM questions WHERE id = ANY($1) AND target_system = 'study_materials' RETURNING id",
-        [validIds]
+      const validIds = Array.from(
+        new Set(ids.filter((id: any) => !isNaN(Number(id)) && Number(id) > 0).map((id: any) => Number(id)))
       );
-      invalidateCachePrefix('metrics:questions:');
+      if (validIds.length === 0) {
+        return res.status(400).json({ status: 'error', message: 'Deletion failed. No records were deleted. Reason: No valid question IDs provided.' });
+      }
+      await ensureQuestionProtectionSchema();
+      const adminUser = (req as any).admin?.username || (req as any).admin?.email || 'admin';
+      await client.query('BEGIN');
+      let softDel;
+      try {
+        const eligible = await client.query(
+          `SELECT id FROM questions WHERE id = ANY($1::int[]) AND target_system = 'study_materials' AND deleted_at IS NULL`,
+          [validIds]
+        );
+        const eligibleIds = eligible.rows.map((r: any) => Number(r.id));
+        softDel = await snapshotAndSoftDeleteQuestions(client, eligibleIds, {
+          actionType: 'bulk_delete',
+          deletedBy: String(adminUser),
+          reason: 'Admin Study Materials bulk delete selected',
+        });
+        await client.query('COMMIT');
+      } catch (txErr) {
+        await client.query('ROLLBACK').catch(() => {});
+        throw txErr;
+      }
+
+      const deletedSet = new Set(softDel.deletedIds);
+      const failedIds = validIds.filter((id) => !deletedSet.has(id));
+      const requestedCount = validIds.length;
+      const deletedCount = softDel.deletedCount;
+      const failedCount = failedIds.length;
+
+      invalidateQuestionCountCaches();
+
+      if (deletedCount === 0) {
+        return res.status(404).json({
+          status: 'error',
+          requestedCount,
+          deletedCount: 0,
+          failedCount,
+          failedIds,
+          message: 'Deletion failed. No records were deleted. Reason: Selected questions were not found or were already deleted.',
+        });
+      }
+
+      const message =
+        failedCount > 0
+          ? `${deletedCount} questions deleted. ${failedCount} questions could not be deleted.`
+          : `${deletedCount} question${deletedCount === 1 ? '' : 's'} successfully deleted.`;
+
       return res.status(200).json({
         status: 'success',
-        message: `Deleted ${result.rowCount} Study Materials question(s)`,
-        deletedCount: result.rowCount,
+        message,
+        requestedCount,
+        deletedCount,
+        failedCount,
+        failedIds,
+        auditLogId: softDel.auditLogId,
       });
     }
 
     if (deleteAll) {
-      const outcome = await executeSafeFilteredDelete(client, 'study_materials', req.body || {});
+      const adminUser = (req as any).admin?.username || (req as any).admin?.email || 'admin';
+      const outcome = await executeSafeFilteredDelete(client, 'study_materials', {
+        ...(req.body || {}),
+        deletedBy: String(adminUser),
+      } as any);
       if (!outcome.ok) {
         return res.status(outcome.statusCode).json({
           status: 'error',
-          message: outcome.message,
+          deletedCount: 0,
+          message: `Deletion failed. No records were deleted. Reason: ${outcome.message}`,
         });
       }
-      invalidateCachePrefix('metrics:questions:');
+      invalidateQuestionCountCaches();
       return res.status(200).json({
         status: 'success',
         message: outcome.message,
         deletedCount: outcome.deletedCount,
+        auditLogId: outcome.auditLogId,
         groupKey: outcome.groupKey,
         groupLabel: outcome.groupLabel,
         mode: outcome.mode,
@@ -926,20 +922,29 @@ router.delete('/', requireAdminAuth, async (req: Request, res: Response) => {
 router.delete('/:id(\\d+)', requireAdminAuth, async (req: Request, res: Response) => {
   try {
     const id = parseInt(req.params.id, 10);
-    const result = await pool.query(
-      `DELETE FROM questions WHERE id = $1 AND target_system = 'study_materials' RETURNING id`,
+    await ensureQuestionProtectionSchema();
+    const adminUser = (req as any).admin?.username || (req as any).admin?.email || 'admin';
+    const eligible = await pool.query(
+      `SELECT id FROM questions WHERE id = $1 AND target_system = 'study_materials' AND deleted_at IS NULL`,
       [id]
     );
-    if (result.rowCount === 0) {
-      return res.status(404).json({ status: 'error', message: `Study Materials question #${id} not found` });
+    if (eligible.rows.length === 0) {
+      return res.status(404).json({ status: 'error', deletedCount: 0, message: `Deletion failed. No records were deleted. Reason: Study Materials question #${id} not found.` });
     }
-    invalidateCachePrefix('metrics:questions:');
+    const softDel = await snapshotAndSoftDeleteQuestions(pool, [id], {
+      actionType: 'single_delete',
+      deletedBy: String(adminUser),
+      reason: 'Admin Study Materials single delete',
+    });
+    invalidateQuestionCountCaches();
     return res.status(200).json({
       status: 'success',
-      message: `Study Materials question #${id} deleted successfully`,
+      deletedCount: softDel.deletedCount,
+      auditLogId: softDel.auditLogId,
+      message: '1 question successfully deleted.',
     });
   } catch (error: any) {
-    return res.status(500).json({ status: 'error', message: 'Failed to delete question', error: error.message });
+    return res.status(500).json({ status: 'error', deletedCount: 0, message: `Deletion failed. No records were deleted. Reason: ${error.message}` });
   }
 });
 

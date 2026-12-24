@@ -13,6 +13,7 @@ import {
   getGeneratorPoolAvailability,
   generateMockTestQuestionPool,
   getGeneratorQuestionBankList,
+  getQuestionBankReconciliationReport,
   validateSelectedMockTestQuestions,
   getSyllabusOptionsForMockTests,
   createAdminMockTest,
@@ -229,6 +230,26 @@ adminMockTestsRouter.post('/generator/generate', async (req: Request, res: Respo
       status: 'error',
       message: err.message || 'Failed to generate mock test questions.',
       eligibleCount: err.eligibleCount,
+    });
+  }
+});
+
+adminMockTestsRouter.get('/reconciliation', async (req: Request, res: Response) => {
+  try {
+    const data = await getQuestionBankReconciliationReport({
+      group: req.query.group as string | undefined,
+      subject: req.query.subject as string | undefined,
+      standard: req.query.standard ? Number(req.query.standard) : undefined,
+      unit: req.query.unit ? Number(req.query.unit) : undefined,
+      lesson: req.query.lesson as string | undefined,
+      targetSystem: req.query.target_system as string | undefined,
+    });
+    return res.status(200).json({ status: 'success', data });
+  } catch (err: any) {
+    console.error('[Admin MockTests Reconciliation Error]:', err);
+    return res.status(err.statusCode || 500).json({
+      status: 'error',
+      message: err.message || 'Failed to build question bank reconciliation report.',
     });
   }
 });

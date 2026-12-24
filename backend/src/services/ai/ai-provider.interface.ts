@@ -3,7 +3,7 @@
  * TNPSC Aspirant Orbit - Independent Claude AI & Google Gemini AI Integration
  */
 
-export type AIProviderName = 'claude' | 'gemini' | 'openai';
+export type AIProviderName = 'claude' | 'gemini' | 'openai' | 'ollama' | 'nemotron';
 
 export type AIPromptType =
   | 'notes_system'
@@ -26,7 +26,7 @@ export interface AIProviderConfigInfo {
 export interface AIConnectionTestResult {
   success: boolean;
   status: 'CONNECTED' | 'FAILED';
-  provider: 'Anthropic' | 'Google Gemini' | 'OpenAI';
+  provider: 'Anthropic' | 'Google Gemini' | 'OpenAI' | 'Ollama Local AI' | 'NVIDIA Nemotron 3 Ultra';
   model: string;
   message: string;
   reply?: string;
@@ -41,6 +41,12 @@ export interface AIConnectionTestResult {
     | 'rate_limit'
     | 'network_error'
     | 'invalid_response'
+    | 'invalid_base_url'
+    | 'permission_denied'
+    | 'timeout'
+    | 'bad_request'
+    | 'server_error'
+    | 'invalid_json'
     | 'unknown_error';
 }
 
@@ -65,6 +71,7 @@ export interface AICompletionOptions {
   timeoutMs?: number;
   retryCount?: number;
   signal?: AbortSignal;
+  modelOverride?: string;
 }
 
 export interface IAIProvider {

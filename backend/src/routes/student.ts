@@ -67,8 +67,10 @@ import {
 import {
   getPublishedStudentTextbookById,
   getPublishedStudentTextbookFilters,
+  getDriveConnectionSummary,
   openDriveTextbookPdfStream,
   queryPublishedStudentTextbooksPaginated,
+  sendDrivePdfHttpResponse,
 } from '../services/driveOAuthService';
 import {
   getAwardSettings,
@@ -2295,14 +2297,28 @@ router.get('/study-materials', async (req: Request, res: Response) => {
 router.get('/textbooks/filters', CACHE_MIDDLEWARE_PRESETS.studyMaterials, async (req: Request, res: Response) => {
   try {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
-    const data = await getPublishedStudentTextbookFilters({
-      medium: typeof req.query.medium === 'string' ? req.query.medium : undefined,
-      standard: typeof req.query.standard === 'string' ? req.query.standard : undefined,
-      subject: typeof req.query.subject === 'string' ? req.query.subject : undefined,
-      term: typeof req.query.term === 'string' ? req.query.term : undefined,
-      volume: typeof req.query.volume === 'string' ? req.query.volume : undefined,
+    const [data, driveSummary] = await Promise.all([
+      getPublishedStudentTextbookFilters({
+        medium: typeof req.query.medium === 'string' ? req.query.medium : undefined,
+        standard: typeof req.query.standard === 'string' ? req.query.standard : undefined,
+        subject: typeof req.query.subject === 'string' ? req.query.subject : undefined,
+        term: typeof req.query.term === 'string' ? req.query.term : undefined,
+        volume: typeof req.query.volume === 'string' ? req.query.volume : undefined,
+      }),
+      getDriveConnectionSummary().catch(() => null),
+    ]);
+    const driveConnected = Boolean(driveSummary?.driveConnected);
+    return res.status(200).json({
+      status: 'success',
+      data,
+      driveStatus: {
+        driveConnected,
+        oauthStatus: driveSummary?.oauthStatus || 'DISCONNECTED',
+        availabilityMessage: driveConnected
+          ? null
+          : 'Google Drive textbook streaming is currently disconnected. Please ask an Admin to reconnect Google Drive to open or download PDFs.',
+      },
     });
-    return res.status(200).json({ status: 'success', data });
   } catch (err: any) {
     return res.status(500).json({ status: 'error', message: err?.message || 'Failed to load textbook filters.' });
   }
@@ -2311,20 +2327,24 @@ router.get('/textbooks/filters', CACHE_MIDDLEWARE_PRESETS.studyMaterials, async 
 router.get('/textbooks', CACHE_MIDDLEWARE_PRESETS.studyMaterials, async (req: Request, res: Response) => {
   try {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
-    const result = await queryPublishedStudentTextbooksPaginated({
-      group: typeof req.query.group === 'string' ? req.query.group : undefined,
-      standard: typeof req.query.standard === 'string' ? req.query.standard : undefined,
-      subject: typeof req.query.subject === 'string' ? req.query.subject : undefined,
-      medium: typeof req.query.medium === 'string' ? req.query.medium : undefined,
-      term: typeof req.query.term === 'string' ? req.query.term : undefined,
-      volume: typeof req.query.volume === 'string' ? req.query.volume : undefined,
-      termOrVolume: typeof req.query.termOrVolume === 'string' ? req.query.termOrVolume : undefined,
-      unit: typeof req.query.unit === 'string' ? req.query.unit : undefined,
-      search: typeof req.query.search === 'string' ? req.query.search : undefined,
-      page: typeof req.query.page === 'string' ? parseInt(req.query.page, 10) : 1,
-      limit: typeof req.query.limit === 'string' ? parseInt(req.query.limit, 10) : 100,
-    });
+    const [result, driveSummary] = await Promise.all([
+      queryPublishedStudentTextbooksPaginated({
+        group: typeof req.query.group === 'string' ? req.query.group : undefined,
+        standard: typeof req.query.standard === 'string' ? req.query.standard : undefined,
+        subject: typeof req.query.subject === 'string' ? req.query.subject : undefined,
+        medium: typeof req.query.medium === 'string' ? req.query.medium : undefined,
+        term: typeof req.query.term === 'string' ? req.query.term : undefined,
+        volume: typeof req.query.volume === 'string' ? req.query.volume : undefined,
+        termOrVolume: typeof req.query.termOrVolume === 'string' ? req.query.termOrVolume : undefined,
+        unit: typeof req.query.unit === 'string' ? req.query.unit : undefined,
+        search: typeof req.query.search === 'string' ? req.query.search : undefined,
+        page: typeof req.query.page === 'string' ? parseInt(req.query.page, 10) : 1,
+        limit: typeof req.query.limit === 'string' ? parseInt(req.query.limit, 10) : 100,
+      }),
+      getDriveConnectionSummary().catch(() => null),
+    ]);
 
+    const driveConnected = Boolean(driveSummary?.driveConnected);
     const sanitized = result.items.map((b) => ({
       id: b.id,
       groupId: b.groupId,
@@ -2339,6 +2359,7 @@ router.get('/textbooks', CACHE_MIDDLEWARE_PRESETS.studyMaterials, async (req: Re
       fileSize: b.fileSize,
       publishedAt: b.publishedAt,
       downloadCount: b.downloadCount,
+      pdfAccessible: driveConnected,
       previewUrl: `/api/student/textbooks/${b.id}/preview`,
       downloadUrl: `/api/student/textbooks/${b.id}/download`,
     }));
@@ -2347,6 +2368,13 @@ router.get('/textbooks', CACHE_MIDDLEWARE_PRESETS.studyMaterials, async (req: Re
       status: 'success',
       data: sanitized,
       pagination: result.pagination,
+      driveStatus: {
+        driveConnected,
+        oauthStatus: driveSummary?.oauthStatus || 'DISCONNECTED',
+        availabilityMessage: driveConnected
+          ? null
+          : 'Google Drive textbook streaming is currently disconnected. Please ask an Admin to reconnect Google Drive to open or download PDFs.',
+      },
     });
   } catch (err: any) {
     return res.status(500).json({ status: 'error', message: err?.message || 'Failed to load published textbooks.' });
@@ -2391,35 +2419,20 @@ router.get(
     try {
       const textbookId = Number(req.params.id);
       const isDownload = req.params.mode === 'download';
+      const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range : undefined;
 
-      const { stream, fileName, fileSize, mimeType } = await openDriveTextbookPdfStream({
+      const streamed = await openDriveTextbookPdfStream({
         textbookId,
         isAdmin: false,
+        rangeHeader,
         incrementDownloadCount: isDownload,
       });
 
-      const safeAscii = fileName.replace(/["\\\r\n]/g, '_');
-      res.setHeader('Content-Type', mimeType);
-      res.setHeader(
-        'Content-Disposition',
-        `${isDownload ? 'attachment' : 'inline'}; filename="${safeAscii}"; filename*=UTF-8''${encodeURIComponent(fileName)}`
-      );
-      if (fileSize > 0) res.setHeader('Content-Length', String(fileSize));
-
-      req.on('close', () => {
-        if (typeof (stream as any).destroy === 'function') (stream as any).destroy();
-      });
-      stream.on('error', () => {
-        if (!res.headersSent) {
-          res.status(502).json({ status: 'error', message: 'Failed to stream PDF from Google Drive.' });
-        } else {
-          res.end();
-        }
-      });
-      stream.pipe(res);
+      sendDrivePdfHttpResponse(req, res, streamed, isDownload);
     } catch (err: any) {
       return res.status(err?.statusCode || 500).json({
         status: 'error',
+        uiStatus: err?.uiStatus,
         message: err?.message || 'Unable to stream textbook PDF.',
       });
     }

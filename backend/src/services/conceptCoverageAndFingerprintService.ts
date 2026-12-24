@@ -30,6 +30,9 @@ const pool = (dbMod as any).default || dbMod;
 
 export type FailureCategory =
   | 'GEMINI_API_FAILURE'
+  | 'NEMOTRON_API_FAILURE'
+  | 'OLLAMA_API_FAILURE'
+  | 'AI_API_FAILURE'
   | 'MODEL_UNAVAILABLE'
   | 'RATE_LIMIT_ERROR'
   | 'NETWORK_TIMEOUT'
@@ -295,9 +298,14 @@ function selectRotatedStyles(batchOffset: number): string[] {
  * Classifies any pipeline error into an explicit diagnostic FailureCategory
  * instead of labeling everything as a generic Gemini API error.
  */
-export function classifyFailureCategory(err: any, stageKey?: string): FailureCategory {
+export function classifyFailureCategory(
+  err: any,
+  stageKey?: string,
+  provider?: string | null
+): FailureCategory {
   const msg = String(err?.message || err || '').toLowerCase();
   const status = Number(err?.statusCode ?? err?.status ?? err?.httpStatus ?? 0);
+  const prov = String(err?.provider || provider || '').trim().toLowerCase();
 
   if (status === 429 || /rate.?limit|quota|429|resource_exhausted|too many requests/.test(msg)) {
     return 'RATE_LIMIT_ERROR';
@@ -324,7 +332,224 @@ export function classifyFailureCategory(err: any, stageKey?: string): FailureCat
   ) {
     return 'DATABASE_INSERTION_FAILURE';
   }
-  return 'GEMINI_API_FAILURE';
+  if (prov === 'nemotron' || /nemotron|nvidia/.test(msg)) return 'NEMOTRON_API_FAILURE';
+  if (prov === 'ollama' || /ollama/.test(msg)) return 'OLLAMA_API_FAILURE';
+  if (prov === 'gemini' || /gemini|generativelanguage/.test(msg)) return 'GEMINI_API_FAILURE';
+  return 'AI_API_FAILURE';
+}
+
+export type AutomationErrorType =
+  | 'NEMOTRON_TIMEOUT'
+  | 'OLLAMA_TIMEOUT'
+  | 'GEMINI_TIMEOUT'
+  | 'AI_TIMEOUT'
+  | 'WORKER_STOPPED'
+  | 'DATABASE_SAVE_FAILED'
+  | 'RATE_LIMIT'
+  | 'NEMOTRON_OVERLOADED'
+  | 'OLLAMA_OVERLOADED'
+  | 'GEMINI_OVERLOADED'
+  | 'AI_OVERLOADED'
+  | 'NETWORK_INTERRUPTION'
+  | 'ADMIN_PAUSED'
+  | 'SOURCE_CONTENT_MISSING'
+  | 'GENERATION_FAILED';
+
+export interface ClassifiedAutomationError {
+  errorType: AutomationErrorType;
+  userMessage: string;
+  actualMessage: string;
+  recoveryAvailable: boolean;
+}
+
+function getProviderDisplayNameForError(provider?: string | null, lowerMsg?: string): {
+  prov: string;
+  label: string;
+} {
+  const raw = String(provider || '').trim().toLowerCase();
+  const msg = String(lowerMsg || '').toLowerCase();
+  if (raw === 'nemotron' || raw === 'nvidia' || (!raw && /nemotron|nvidia/.test(msg))) {
+    return { prov: 'nemotron', label: 'NVIDIA Nemotron 3 Ultra' };
+  }
+  if (raw === 'ollama' || (!raw && /ollama/.test(msg))) {
+    return { prov: 'ollama', label: 'Ollama Local AI' };
+  }
+  if (raw === 'claude' || (!raw && /claude|anthropic/.test(msg))) {
+    return { prov: 'claude', label: 'Anthropic Claude' };
+  }
+  if (raw === 'openai' || (!raw && /openai/.test(msg))) {
+    return { prov: 'openai', label: 'OpenAI' };
+  }
+  if (raw === 'gemini' || /gemini|generativelanguage/.test(msg) || (!raw && !/max execution ceiling|idle timeout|ai provider/.test(msg))) {
+    return { prov: 'gemini', label: 'Gemini' };
+  }
+  return { prov: raw || 'ai', label: 'AI Provider' };
+}
+
+/**
+ * Classifies batch/lesson automation errors into user-facing structured categories.
+ * Strictly preserves provider identity (never emits GEMINI_TIMEOUT when Nemotron/Ollama executed)
+ * and reserves WORKER_STOPPED for verified worker termination or lease expiration.
+ */
+export function classifyAutomationError(
+  err: unknown,
+  context?: {
+    workflowStatus?: string | null;
+    stageKey?: string | null;
+    provider?: string | null;
+    leaseExpired?: boolean;
+    workerTerminated?: boolean;
+    adminStopped?: boolean;
+  }
+): ClassifiedAutomationError {
+  const errObj = err as any;
+  const actualMessage = String(errObj?.message || err || 'Unknown error').trim();
+  const lower = actualMessage.toLowerCase();
+  const explicitType = String(errObj?.errorType || '').toUpperCase();
+  const stageKey = String(context?.stageKey || '').toLowerCase();
+  const { prov, label } = getProviderDisplayNameForError(errObj?.provider || context?.provider, lower);
+
+  if (
+    context?.adminStopped ||
+    explicitType === 'ADMIN_PAUSED' ||
+    /stopped by administrator|stopped by full syllabus automation|paused by administrator|cancelled by administrator/.test(
+      lower
+    )
+  ) {
+    return {
+      errorType: 'ADMIN_PAUSED',
+      userMessage: 'Execution was paused or stopped by an administrator. Safe to resume.',
+      actualMessage,
+      recoveryAvailable: true,
+    };
+  }
+
+  if (
+    explicitType === 'SOURCE_CONTENT_MISSING' ||
+    /source_content_missing|source textbook content is missing|no verified lesson pdf|drive_auth_expired|google drive.*disconnected|textbook pdf unavailable/.test(
+      lower
+    )
+  ) {
+    return {
+      errorType: 'SOURCE_CONTENT_MISSING',
+      userMessage: 'Source textbook PDF content is missing or unavailable.',
+      actualMessage,
+      recoveryAvailable: false,
+    };
+  }
+
+  if (
+    explicitType === 'DATABASE_SAVE_FAILED' ||
+    stageKey === 'database_uploader' ||
+    stageKey === 'postgresql_staging' ||
+    /postgres|sql|constraint|unique violation|23505|database.*fail|database persistence|database insertion|staging.*fail|connection terminated|pg-pool/.test(
+      lower
+    )
+  ) {
+    return {
+      errorType: 'DATABASE_SAVE_FAILED',
+      userMessage: 'Question generation succeeded, but database persistence failed.',
+      actualMessage,
+      recoveryAvailable: true,
+    };
+  }
+
+  if (
+    explicitType === 'RATE_LIMIT' ||
+    /\b429\b|rate.?limit|quota|too many requests|resource_exhausted/.test(lower)
+  ) {
+    return {
+      errorType: 'RATE_LIMIT',
+      userMessage:
+        prov === 'gemini'
+          ? 'Gemini API quota reached. Waiting before retry.'
+          : `${label} API rate limit reached. Waiting before retry.`,
+      actualMessage,
+      recoveryAvailable: true,
+    };
+  }
+
+  if (
+    explicitType === 'GEMINI_OVERLOADED' ||
+    explicitType === 'NEMOTRON_OVERLOADED' ||
+    explicitType === 'OLLAMA_OVERLOADED' ||
+    explicitType === 'AI_OVERLOADED' ||
+    /\b503\b|overloaded|high demand|service unavailable/.test(lower)
+  ) {
+    const overloadType: AutomationErrorType =
+      prov === 'nemotron'
+        ? 'NEMOTRON_OVERLOADED'
+        : prov === 'ollama'
+        ? 'OLLAMA_OVERLOADED'
+        : prov === 'gemini'
+        ? 'GEMINI_OVERLOADED'
+        : 'AI_OVERLOADED';
+    return {
+      errorType: overloadType,
+      userMessage: `${label} API temporarily overloaded (HTTP 503). Safe to retry.`,
+      actualMessage,
+      recoveryAvailable: true,
+    };
+  }
+
+  if (
+    explicitType === 'GEMINI_TIMEOUT' ||
+    explicitType === 'NEMOTRON_TIMEOUT' ||
+    explicitType === 'OLLAMA_TIMEOUT' ||
+    explicitType === 'AI_TIMEOUT' ||
+    /timed?\s*out|timeout|\b504\b|deadline exceeded|max execution ceiling|idle timeout/.test(lower)
+  ) {
+    const timeoutType: AutomationErrorType =
+      prov === 'nemotron'
+        ? 'NEMOTRON_TIMEOUT'
+        : prov === 'ollama'
+        ? 'OLLAMA_TIMEOUT'
+        : prov === 'gemini'
+        ? 'GEMINI_TIMEOUT'
+        : 'AI_TIMEOUT';
+    return {
+      errorType: timeoutType,
+      userMessage: `${label} response exceeded the configured API timeout.`,
+      actualMessage,
+      recoveryAvailable: true,
+    };
+  }
+
+  if (
+    explicitType === 'NETWORK_INTERRUPTION' ||
+    /econnreset|etimedout|econnrefused|enotfound|fetch failed|socket hang up|network error/.test(lower)
+  ) {
+    return {
+      errorType: 'NETWORK_INTERRUPTION',
+      userMessage: 'Temporary network interruption occurred. Checkpoint preserved; safe to retry.',
+      actualMessage,
+      recoveryAvailable: true,
+    };
+  }
+
+  if (
+    context?.leaseExpired ||
+    context?.workerTerminated ||
+    String(context?.workflowStatus || '').toLowerCase() === 'stopped' ||
+    explicitType === 'WORKER_STOPPED' ||
+    /ended with status "stopped"|worker stopped|worker lease expired|worker process terminated|worker crashed|server restart/.test(
+      lower
+    )
+  ) {
+    return {
+      errorType: 'WORKER_STOPPED',
+      userMessage: 'Batch worker stopped unexpectedly. Recovery is available.',
+      actualMessage,
+      recoveryAvailable: true,
+    };
+  }
+
+  return {
+    errorType: 'GENERATION_FAILED',
+    userMessage: 'Batch MCQ generation did not complete. Checkpoint preserved; safe to retry.',
+    actualMessage,
+    recoveryAvailable: true,
+  };
 }
 
 let integritySchemaReady = false;

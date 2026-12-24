@@ -1,24 +1,32 @@
 import React, { useEffect, useRef } from 'react'
 import { Outlet, useLocation } from 'react-router-dom'
-import {
-  StudyMaterialsLanguageProvider,
-  useStudyMaterialsLanguage,
-} from '../../context/StudyMaterialsLanguageContext'
+import { useStudyMaterialsLanguage } from '../../context/StudyMaterialsLanguageContext'
 import { StudyMaterialsTranslatorBar } from './StudyMaterialsTranslatorBar'
 
-const SKIP_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'CODE', 'PRE', 'SVG', 'INPUT', 'TEXTAREA', 'SELECT', 'OPTION'])
+const SKIP_TAGS = new Set([
+  'SCRIPT',
+  'STYLE',
+  'NOSCRIPT',
+  'CODE',
+  'PRE',
+  'SVG',
+  'INPUT',
+  'TEXTAREA',
+  'SELECT',
+  'OPTION',
+])
+const TRANSLATABLE_ATTRS = ['placeholder', 'title', 'aria-label'] as const
 const TAMIL_CHAR_REGEX = /[\u0B80-\u0BFF]/
 const LATIN_WORD_REGEX = /[A-Za-z]{2,}/
 
 function isTranslatableText(text: string): boolean {
   const trimmed = text.trim()
   if (!trimmed || trimmed.length < 2) return false
-  if (/^[\d\s.,:%+\-–—/()[\]{}|•·#*⚡📖🏷️📋]+$/.test(trimmed)) return false
+  if (/^[\d\s.,:%+\-–—/()[\]{}|•·#*⚡📖🏷️📋✓→←]+$/.test(trimmed)) return false
   if (/^https?:\/\//i.test(trimmed)) return false
   if (/^ID:\s*[A-Za-z0-9_\-:]+$/i.test(trimmed)) return false
-  // Must contain at least one English word to translate to Tamil
   if (!LATIN_WORD_REGEX.test(trimmed)) return false
-  // Skip text that is already overwhelmingly Tamil with only an acronym/unit
+  // Skip text that is already Tamil except short acronym/code tokens
   if (TAMIL_CHAR_REGEX.test(trimmed) && !/[A-Za-z]{4,}/.test(trimmed)) return false
   return true
 }
@@ -28,38 +36,92 @@ function shouldSkipElement(el: Element | null): boolean {
   while (curr) {
     if (SKIP_TAGS.has(curr.tagName)) return true
     if (curr.getAttribute('data-no-translate') === 'true') return true
+    if (curr.classList.contains('admin-enterprise-layout')) return true
     curr = curr.parentElement
   }
   return false
 }
 
-const StudyMaterialsScopeInner: React.FC = () => {
+function shouldSkipAttrElement(el: Element | null): boolean {
+  let curr: Element | null = el
+  while (curr) {
+    if (curr.tagName === 'SCRIPT' || curr.tagName === 'STYLE' || curr.tagName === 'NOSCRIPT') return true
+    if (curr.getAttribute('data-no-translate') === 'true') return true
+    if (curr.classList.contains('admin-enterprise-layout')) return true
+    curr = curr.parentElement
+  }
+  return false
+}
+
+/**
+ * Global Website English <-> Tamil DOM Translator:
+ * - Preserves exact original English strings & attributes in WeakMaps for instant, lossless EN restore.
+ * - Uses instant dictionary & localStorage cache first (0ms).
+ * - Batches only uncached items through /api/study-materials/translate with deduplication & retries.
+ * - Watches dynamic routes, tables, modals, and cards via MutationObserver.
+ */
+export const WebsiteLanguageScope: React.FC<{ enabled: boolean; children: React.ReactNode }> = ({
+  enabled,
+  children,
+}) => {
   const location = useLocation()
   const { language, retryNonce, getCachedTranslation, translateTextsBatch } = useStudyMaterialsLanguage()
   const scopeRef = useRef<HTMLDivElement | null>(null)
 
-  // Stores exact original English text per Text node so switching back to English is instant & lossless
   const originalTextMapRef = useRef<WeakMap<Text, string>>(new WeakMap())
-  // Tracks the last Tamil text we wrote to a Text node so MutationObserver ignores our own writes
   const appliedTamilMapRef = useRef<WeakMap<Text, string>>(new WeakMap())
   const trackedNodesRef = useRef<Set<Text>>(new Set())
 
-  const runTranslationPass = useRef<() => void>(() => {})
+  const originalAttrMapRef = useRef<WeakMap<Element, Record<string, string>>>(new WeakMap())
+  const appliedAttrTamilRef = useRef<WeakMap<Element, Record<string, string>>>(new WeakMap())
+  const trackedAttrElsRef = useRef<Set<Element>>(new Set())
+
+  const isWritingDomRef = useRef(false)
 
   useEffect(() => {
     let cancelled = false
+    if (typeof document !== 'undefined') {
+      document.documentElement.lang = enabled && language === 'ta' ? 'ta' : 'en'
+    }
 
     const restoreEnglish = () => {
-      for (const node of Array.from(trackedNodesRef.current)) {
-        if (!node.isConnected) {
-          trackedNodesRef.current.delete(node)
-          continue
+      isWritingDomRef.current = true
+      try {
+        for (const node of Array.from(trackedNodesRef.current)) {
+          if (!node.isConnected) {
+            trackedNodesRef.current.delete(node)
+            continue
+          }
+          const orig = originalTextMapRef.current.get(node)
+          if (orig !== undefined && node.nodeValue !== orig) {
+            node.nodeValue = orig
+          }
+          appliedTamilMapRef.current.delete(node)
         }
-        const orig = originalTextMapRef.current.get(node)
-        if (orig !== undefined && node.nodeValue !== orig) {
-          node.nodeValue = orig
+        for (const el of Array.from(trackedAttrElsRef.current)) {
+          if (!el.isConnected) {
+            trackedAttrElsRef.current.delete(el)
+            continue
+          }
+          const origAttrs = originalAttrMapRef.current.get(el)
+          if (origAttrs) {
+            for (const [attr, val] of Object.entries(origAttrs)) {
+              if (el.getAttribute(attr) !== val) {
+                el.setAttribute(attr, val)
+              }
+            }
+          }
+          appliedAttrTamilRef.current.delete(el)
         }
-        appliedTamilMapRef.current.delete(node)
+      } finally {
+        isWritingDomRef.current = false
+      }
+    }
+
+    if (!enabled || language !== 'ta') {
+      restoreEnglish()
+      return () => {
+        cancelled = true
       }
     }
 
@@ -67,112 +129,162 @@ const StudyMaterialsScopeInner: React.FC = () => {
       const root = scopeRef.current
       if (!root || cancelled) return
 
-      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
       const nodesBySource = new Map<string, Array<{ node: Text; leading: string; trailing: string }>>()
+      const attrsBySource = new Map<string, Array<{ el: Element; attr: string }>>()
       const uncachedTexts = new Set<string>()
 
-      let current: Node | null = walker.nextNode()
-      while (current) {
-        const textNode = current as Text
-        current = walker.nextNode()
+      isWritingDomRef.current = true
+      try {
+        const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
+        let current: Node | null = walker.nextNode()
+        while (current) {
+          const textNode = current as Text
+          current = walker.nextNode()
 
-        if (shouldSkipElement(textNode.parentElement)) continue
-        const currentVal = textNode.nodeValue ?? ''
-        if (!currentVal.trim()) continue
+          if (shouldSkipElement(textNode.parentElement)) continue
+          const currentVal = textNode.nodeValue ?? ''
+          if (!currentVal.trim()) continue
 
-        const lastTamil = appliedTamilMapRef.current.get(textNode)
-        // If this node already has our applied Tamil string, skip re-processing it
-        if (lastTamil !== undefined && currentVal === lastTamil) {
-          continue
-        }
-
-        // Capture / refresh exact original English string
-        let originalVal = originalTextMapRef.current.get(textNode)
-        if (originalVal === undefined || currentVal !== lastTamil) {
-          originalVal = currentVal
-          originalTextMapRef.current.set(textNode, originalVal)
-          trackedNodesRef.current.add(textNode)
-        }
-
-        if (!isTranslatableText(originalVal)) continue
-
-        const leadingMatch = originalVal.match(/^\s*/)
-        const trailingMatch = originalVal.match(/\s*$/)
-        const leading = leadingMatch ? leadingMatch[0] : ''
-        const trailing = trailingMatch ? trailingMatch[0] : ''
-        const trimmed = originalVal.trim()
-
-        // Try instant dictionary / localStorage cache first
-        const instant = getCachedTranslation(trimmed)
-        if (instant) {
-          const finalStr = `${leading}${instant}${trailing}`
-          appliedTamilMapRef.current.set(textNode, finalStr)
-          if (textNode.nodeValue !== finalStr) {
-            textNode.nodeValue = finalStr
+          const lastTamil = appliedTamilMapRef.current.get(textNode)
+          if (lastTamil !== undefined && currentVal === lastTamil) {
+            continue
           }
-          continue
+
+          let originalVal = originalTextMapRef.current.get(textNode)
+          if (originalVal === undefined || currentVal !== lastTamil) {
+            originalVal = currentVal
+            originalTextMapRef.current.set(textNode, originalVal)
+            trackedNodesRef.current.add(textNode)
+          }
+
+          if (!isTranslatableText(originalVal)) continue
+
+          const leadingMatch = originalVal.match(/^\s*/)
+          const trailingMatch = originalVal.match(/\s*$/)
+          const leading = leadingMatch ? leadingMatch[0] : ''
+          const trailing = trailingMatch ? trailingMatch[0] : ''
+          const trimmed = originalVal.trim()
+
+          const instant = getCachedTranslation(trimmed)
+          if (instant) {
+            const finalStr = `${leading}${instant}${trailing}`
+            appliedTamilMapRef.current.set(textNode, finalStr)
+            if (textNode.nodeValue !== finalStr) {
+              textNode.nodeValue = finalStr
+            }
+            continue
+          }
+
+          uncachedTexts.add(trimmed)
+          const list = nodesBySource.get(trimmed) || []
+          list.push({ node: textNode, leading, trailing })
+          nodesBySource.set(trimmed, list)
         }
 
-        uncachedTexts.add(trimmed)
-        const list = nodesBySource.get(trimmed) || []
-        list.push({ node: textNode, leading, trailing })
-        nodesBySource.set(trimmed, list)
+        // Also translate visible placeholders / tooltips
+        const allEls = root.querySelectorAll('[placeholder], [title], [aria-label]')
+        allEls.forEach((el) => {
+          if (shouldSkipAttrElement(el)) return
+          const origRecord = originalAttrMapRef.current.get(el) || {}
+          const appliedRecord = appliedAttrTamilRef.current.get(el) || {}
+
+          for (const attr of TRANSLATABLE_ATTRS) {
+            const curAttr = el.getAttribute(attr)
+            if (!curAttr || !curAttr.trim()) continue
+            if (appliedRecord[attr] !== undefined && curAttr === appliedRecord[attr]) continue
+
+            let origVal = origRecord[attr]
+            if (origVal === undefined || curAttr !== appliedRecord[attr]) {
+              origVal = curAttr
+              origRecord[attr] = origVal
+              originalAttrMapRef.current.set(el, origRecord)
+              trackedAttrElsRef.current.add(el)
+            }
+
+            if (!isTranslatableText(origVal)) continue
+            const trimmedAttr = origVal.trim()
+            const instant = getCachedTranslation(trimmedAttr)
+            if (instant) {
+              appliedRecord[attr] = instant
+              appliedAttrTamilRef.current.set(el, appliedRecord)
+              if (el.getAttribute(attr) !== instant) {
+                el.setAttribute(attr, instant)
+              }
+              continue
+            }
+
+            uncachedTexts.add(trimmedAttr)
+            const list = attrsBySource.get(trimmedAttr) || []
+            list.push({ el, attr })
+            attrsBySource.set(trimmedAttr, list)
+          }
+        })
+      } finally {
+        isWritingDomRef.current = false
       }
 
       if (uncachedTexts.size === 0 || cancelled) return
 
-      const translatedMap = await translateTextsBatch(Array.from(uncachedTexts), 'syllabus')
+      const translatedMap = await translateTextsBatch(Array.from(uncachedTexts), 'ui')
       if (cancelled) return
 
-      for (const [src, targets] of nodesBySource.entries()) {
-        const tr = translatedMap[src]
-        if (!tr) continue
-        for (const { node, leading, trailing } of targets) {
-          if (!node.isConnected) continue
-          const finalStr = `${leading}${tr}${trailing}`
-          appliedTamilMapRef.current.set(node, finalStr)
-          if (node.nodeValue !== finalStr) {
-            node.nodeValue = finalStr
+      isWritingDomRef.current = true
+      try {
+        for (const [src, targets] of nodesBySource.entries()) {
+          const tr = translatedMap[src]
+          if (!tr) continue
+          for (const { node, leading, trailing } of targets) {
+            if (!node.isConnected) continue
+            const finalStr = `${leading}${tr}${trailing}`
+            appliedTamilMapRef.current.set(node, finalStr)
+            if (node.nodeValue !== finalStr) {
+              node.nodeValue = finalStr
+            }
           }
         }
+
+        for (const [src, targets] of attrsBySource.entries()) {
+          const tr = translatedMap[src]
+          if (!tr) continue
+          for (const { el, attr } of targets) {
+            if (!el.isConnected) continue
+            const appliedRecord = appliedAttrTamilRef.current.get(el) || {}
+            appliedRecord[attr] = tr
+            appliedAttrTamilRef.current.set(el, appliedRecord)
+            if (el.getAttribute(attr) !== tr) {
+              el.setAttribute(attr, tr)
+            }
+          }
+        }
+      } finally {
+        isWritingDomRef.current = false
       }
     }
 
-    runTranslationPass.current = () => {
-      if (language === 'ta') {
-        void applyTamilPass()
-      } else {
-        restoreEnglish()
-      }
-    }
+    // Immediate pass on language toggle or route navigation
+    void applyTamilPass()
+    const settleTimer = window.setTimeout(() => {
+      if (!cancelled) void applyTamilPass()
+    }, 300)
 
-    // Run immediately on language / route / retry change
-    runTranslationPass.current()
-
-    if (language !== 'ta') {
-      return () => {
-        cancelled = true
-      }
-    }
-
-    // Observe dynamic content loads (units, lessons, study notes, tabs) inside Study Materials ONLY
     const root = scopeRef.current
     if (!root) {
       return () => {
         cancelled = true
+        window.clearTimeout(settleTimer)
       }
     }
 
     let debounceTimer: number | null = null
     const observer = new MutationObserver(() => {
-      if (cancelled) return
+      if (cancelled || isWritingDomRef.current) return
       if (debounceTimer !== null) window.clearTimeout(debounceTimer)
       debounceTimer = window.setTimeout(() => {
         debounceTimer = null
         if (!cancelled) {
           void applyTamilPass()
         }
-      }, 140)
+      }, 120)
     })
 
     observer.observe(root, {
@@ -183,27 +295,30 @@ const StudyMaterialsScopeInner: React.FC = () => {
 
     return () => {
       cancelled = true
+      window.clearTimeout(settleTimer)
       observer.disconnect()
       if (debounceTimer !== null) window.clearTimeout(debounceTimer)
+      if (typeof document !== 'undefined') {
+        document.documentElement.lang = 'en'
+      }
     }
-  }, [language, retryNonce, location.pathname, location.search, getCachedTranslation, translateTextsBatch])
-
-  // On /materials (main StudyMaterials page), the toggle is rendered directly inside the Study Materials header;
-  // on all sub-pages (Group1/2/4 units, lessons, classes, StudyNotesPage), show the clean top dock bar.
-  const isMainMaterialsPage = location.pathname === '/materials' || location.pathname === '/materials/'
+  }, [enabled, language, retryNonce, location.pathname, location.search, getCachedTranslation, translateTextsBatch])
 
   return (
-    <div ref={scopeRef} className="study-materials-scope" lang={language === 'ta' ? 'ta' : 'en'}>
-      {!isMainMaterialsPage && <StudyMaterialsTranslatorBar />}
-      <Outlet />
+    <div ref={scopeRef} className="study-materials-scope" lang={enabled && language === 'ta' ? 'ta' : 'en'}>
+      {children}
     </div>
   )
 }
 
 export const StudyMaterialsLanguageShell: React.FC = () => {
+  const location = useLocation()
+  const isMainMaterialsPage = location.pathname === '/materials' || location.pathname === '/materials/'
+
   return (
-    <StudyMaterialsLanguageProvider>
-      <StudyMaterialsScopeInner />
-    </StudyMaterialsLanguageProvider>
+    <WebsiteLanguageScope enabled>
+      {!isMainMaterialsPage && <StudyMaterialsTranslatorBar />}
+      <Outlet />
+    </WebsiteLanguageScope>
   )
 }

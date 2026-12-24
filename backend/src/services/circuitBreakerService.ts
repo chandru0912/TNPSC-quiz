@@ -66,12 +66,21 @@ export const SERVICE_BREAKER_PROFILES: Record<string, BreakerProfileConfig> = {
   },
   gemini_api: {
     name: 'gemini_api',
-    timeoutMs: parseEnvInt('CB_GEMINI_TIMEOUT_MS', 52_000), // Strictly > 45s inner AbortController; wraps single Gemini call, NOT multi-retry loop
+    timeoutMs: parseEnvInt('CB_GEMINI_TIMEOUT_MS', 135_000), // Strictly > model-aware Gemini API timeout (65s-120s); wraps single Gemini call, NOT multi-retry loop
     errorThresholdPercentage: parseEnvInt('CB_ERROR_THRESHOLD_PCT', 60),
     resetTimeoutMs: parseEnvInt('CB_RESET_TIMEOUT_MS', 20_000),
     volumeThreshold: parseEnvInt('CB_VOLUME_THRESHOLD', 4),
     maxRetries: 0, // GeminiRetryService wraps each call and handles exponential backoff + model fallback
     baseBackoffMs: 400,
+  },
+  nemotron_api: {
+    name: 'nemotron_api',
+    timeoutMs: parseEnvInt('CB_NEMOTRON_TIMEOUT_MS', 165_000), // > 150s Nemotron request timeout
+    errorThresholdPercentage: parseEnvInt('CB_ERROR_THRESHOLD_PCT', 60),
+    resetTimeoutMs: parseEnvInt('CB_RESET_TIMEOUT_MS', 25_000),
+    volumeThreshold: parseEnvInt('CB_VOLUME_THRESHOLD', 4),
+    maxRetries: 0, // NemotronService manages bounded 429/5xx retries with Retry-After + jitter
+    baseBackoffMs: 500,
   },
   razorpay_orders: {
     name: 'razorpay_orders',

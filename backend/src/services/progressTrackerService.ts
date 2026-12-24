@@ -1,5 +1,6 @@
 import pool from '../db';
 import { calculateSafePercentage, getStudentDashboardData } from './studentDashboardService';
+import { QuestionCountService } from './questionCountService';
 
 const TNPSC_UNITS = [
   { unitNumber: 1, unitCode: 'Unit I', unitName: 'General Science', weightageQuestions: 15, keywords: ['science', 'physics', 'chemistry', 'biology', 'botany', 'zoology'] },
@@ -428,8 +429,8 @@ export async function getStudentProgressTrackerData(studentId: number) {
  * Strictly isolated from Study Materials and Mock Tests.
  */
 export async function getStudentMcqPerformance(studentId: number, targetGroup?: string | null) {
-  const [availableRes, attemptsRes, testsRes, lessonTotalsRes] = await Promise.all([
-    pool.query(`SELECT COUNT(DISTINCT id)::int AS total_available FROM questions WHERE status = 'published'`),
+  const [availableSummary, attemptsRes, testsRes] = await Promise.all([
+    QuestionCountService.getStudentAvailableQuestionSummary(),
     pool.query(
       `SELECT
          question_id,
@@ -461,19 +462,9 @@ export async function getStudentMcqPerformance(studentId: number, targetGroup?: 
          AND assessment_type IN ('lesson_quiz', 'subject_drill')`,
       [studentId]
     ),
-    pool.query(
-      `SELECT
-         COALESCE(NULLIF(TRIM(lesson_title), ''), 'General Practice') AS lesson_title,
-         COALESCE(NULLIF(TRIM(subject), ''), 'General Studies') AS subject,
-         class_id,
-         COUNT(DISTINCT id)::int AS total_questions
-       FROM questions
-       WHERE status = 'published'
-       GROUP BY 1, 2, 3`
-    ),
   ]);
 
-  const totalQuestionsAvailable = Number(availableRes.rows[0]?.total_available || 0);
+  const totalQuestionsAvailable = availableSummary.totalAvailable;
   const attempts = attemptsRes.rows;
 
   const totalAttempted = attempts.length;
@@ -562,9 +553,9 @@ export async function getStudentMcqPerformance(studentId: number, targetGroup?: 
 
   // Lesson-wise performance
   const lessonQuestionCountMap = new Map<string, number>();
-  for (const r of lessonTotalsRes.rows) {
-    const k = `${String(r.lesson_title || '').trim().toLowerCase()}::${r.class_id ?? ''}`;
-    lessonQuestionCountMap.set(k, (lessonQuestionCountMap.get(k) || 0) + Number(r.total_questions || 0));
+  for (const r of availableSummary.lessons) {
+    const k = `${String(r.lessonTitle || '').trim().toLowerCase()}::${r.classId ?? ''}`;
+    lessonQuestionCountMap.set(k, (lessonQuestionCountMap.get(k) || 0) + Number(r.totalQuestions || 0));
   }
 
   const lessonMap = new Map<

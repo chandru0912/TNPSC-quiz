@@ -29,6 +29,12 @@ import {
   PublishResult,
 } from '../types/aiSyllabusTypes';
 import { CANONICAL_SYLLABUS_LESSONS, CanonicalLesson } from '../data/canonicalSyllabusLessons';
+import {
+  TamilSyllabusSpellChecker,
+  TAMIL_CHAR_REGEX,
+  type TamilSpellValidationOutput,
+  type TamilRecordType,
+} from './TamilSyllabusSpellChecker';
 
 export const CANONICAL_SUBJECT_DEFINITIONS = [
   {
@@ -426,41 +432,7 @@ function splitSyllabusIntoBatches(text: string, maxCharsPerBatch = 10000): strin
 
 export function repairCorruptedTamilPdfText(raw: string): string {
   if (!raw) return '';
-  let text = raw.normalize('NFC');
-
-  const exactDictionary: Array<[RegExp, string]> = [
-    [/தகள்விகள்/g, 'கேள்விகள்'],
-    [/ேந்திப்பிழை/g, 'சந்திப்பிழை'],
-    [/சேறுபாடு/g, 'வேறுபாடு'],
-    [/ைகர/g, 'ழகர'],
-    [/இனநேழுத்துகள்/g, 'இனவெழுத்துகள்'],
-    [/ேினா/g, 'வினா'],
-    [/ஒருழைப்/g, 'ஒருமைப்'],
-    [/பன்ழை/g, 'பன்மை'],
-    [/ச\s*ொல்\s*:/g, 'சொல்:'],
-    [/சொல்\s*:/g, 'சொல்:'],
-    [/சேர்ச்(?:நோல்|நோல்)லில்/g, 'வேர்ச்சொல்லில்'],
-    [/சேர்ச்(?:நோல்|நோல்)/g, 'வேர்ச்சொல்'],
-    [/ேிழனமுற்று/g, 'வினைமுற்று'],
-    [/ேிழன(?:நெச்ேம்|யெச்சம்)/g, 'வினையெச்சம்'],
-    [/ேிழன(?:ொல|ொல)ழணயும்/g, 'வினையாலணையும்'],
-    [/நபெநரச்ேம்/g, 'பெயரெச்சம்'],
-    [/நபெர்/g, 'பெயர்'],
-    [/ேழக/g, 'வகை'],
-    [/அெற்(?:நோல்|நோல்)/g, 'அயற்சொல்'],
-    [/தைிழ்ச்(?:நோல்|நோல்)/g, 'தமிழ்ச்சொல்'],
-    [/எதிர்ச்(?:நோல்|நோல்)/g, 'எதிர்ச்சொல்'],
-    [/(?:ேிழன|வினை)ச்(?:நோல்|நோல்)/g, 'வினைச்சொல்'],
-    [/ேிழனச்/g, 'வினைச்'],
-    [/(?:நோற்களின்|நோற்களின்)/g, 'சொற்களின்'],
-    [/அறிதல(?=\s|$|[.,;–—-])/g, 'அறிதல்'],
-  ];
-
-  for (const [pattern, replacement] of exactDictionary) {
-    text = text.replace(pattern, replacement);
-  }
-
-  return text;
+  return TamilSyllabusSpellChecker.runDeterministicRules(raw).correctedText;
 }
 
 export function normalizeTamilText(str: string): string {
@@ -1988,6 +1960,7 @@ Return a JSON array of 5 questions with this exact structure:
           subject VARCHAR(100) NOT NULL,
           tnpsc_unit VARCHAR(100) NOT NULL,
           standard INT NOT NULL,
+          medium VARCHAR(30) NOT NULL DEFAULT 'English',
           textbook_id INT,
           textbook_unit_number VARCHAR(50),
           textbook_unit_title TEXT,
@@ -2002,12 +1975,32 @@ Return a JSON array of 5 questions with this exact structure:
           created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
           updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
         );
+        -- Canonical dedupe key must include medium (matches every ON CONFLICT target in the codebase).
+        -- Older builds created the same index name on 6 columns without medium; repair it in place.
+        -- The 7-column key is a strict superset of the 6-column key, so this cannot reject existing rows.
+        ALTER TABLE syllabus_textbook_mappings ADD COLUMN IF NOT EXISTS medium VARCHAR(30) NOT NULL DEFAULT 'English';
+        DO $$
+        DECLARE idx_def TEXT;
+        BEGIN
+          SELECT indexdef INTO idx_def FROM pg_indexes
+           WHERE schemaname = 'public' AND indexname = 'uq_syllabus_textbook_mappings_dedupe';
+          IF idx_def IS NOT NULL AND position('medium' IN idx_def) = 0 THEN
+            DROP INDEX uq_syllabus_textbook_mappings_dedupe;
+          END IF;
+        END $$;
         CREATE UNIQUE INDEX IF NOT EXISTS uq_syllabus_textbook_mappings_dedupe
-          ON syllabus_textbook_mappings (tnpsc_group, subject, tnpsc_unit, standard, lesson_number, lesson_title);
+          ON syllabus_textbook_mappings (tnpsc_group, subject, tnpsc_unit, standard, medium, lesson_number, lesson_title);
       `);
 
       for (const unit of units) {
         if (unit.selected_for_publish === false) continue;
+
+        const safeUnitTitle = TAMIL_CHAR_REGEX.test(unit.title || '')
+          ? repairCorruptedTamilPdfText(unit.title)
+          : unit.title;
+        const safeUnitDesc = unit.description && TAMIL_CHAR_REGEX.test(unit.description)
+          ? repairCorruptedTamilPdfText(unit.description)
+          : (unit.description || null);
 
         // 1. Resolve subject_id from syllabus_subjects for this specific unit
         const currentSubjectSlug = (unit.subject_slug || subjectSlug || 'general-studies').toLowerCase().trim();
@@ -2058,7 +2051,7 @@ Return a JSON array of 5 questions with this exact structure:
              SET title = $1, unit_code = $2, subject_id = $3, subject_name = $4,
                  description = COALESCE($5, description), is_active = true, updated_at = NOW()
              WHERE id = $6`,
-            [unit.title, unit.unit_code, unitSubIdToKeep, unit.title, unit.description || null, unitId]
+            [safeUnitTitle, unit.unit_code, unitSubIdToKeep, safeUnitTitle, safeUnitDesc, unitId]
           );
           stats.units_updated++;
         } else {
@@ -2071,9 +2064,9 @@ Return a JSON array of 5 questions with this exact structure:
               currentSubjectSlug,
               unit.unit_number,
               unit.unit_code,
-              unit.title,
-              unit.title,
-              unit.description || null,
+              safeUnitTitle,
+              safeUnitTitle,
+              safeUnitDesc,
               unit.unit_number,
             ]
           );
@@ -2094,6 +2087,10 @@ Return a JSON array of 5 questions with this exact structure:
 
         for (const lesson of unit.lessons || []) {
           if (lesson.selected_for_publish === false) continue;
+
+          const safeLessonTitle = TAMIL_CHAR_REGEX.test(lesson.title || '')
+            ? repairCorruptedTamilPdfText(lesson.title)
+            : lesson.title;
 
           let lessonId: string;
           const numMatches = (lesson.lesson_number || '').match(/\d+/g);
@@ -2158,7 +2155,7 @@ Return a JSON array of 5 questions with this exact structure:
                    is_active = true, updated_at = NOW()
                WHERE id = $14`,
               [
-                lesson.title,
+                safeLessonTitle,
                 lesson.term || matchedExisting.term || 'Term 1',
                 lesson.textbook_id || null,
                 lesson.textbook_title || null,
@@ -2207,7 +2204,7 @@ Return a JSON array of 5 questions with this exact structure:
                 resolvedSubjectId,
                 lesson.standard_number,
                 lesson.lesson_number,
-                lesson.title,
+                safeLessonTitle,
                 lesson.term || 'Term 1',
                 lesson.textbook_id || null,
                 lesson.textbook_title || null,
@@ -2237,7 +2234,7 @@ Return a JSON array of 5 questions with this exact structure:
               matched_topics, syllabus_reference, textbook_page_reference,
               mapping_status, verification_status, import_batch_id
             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11, $12, $13, $14, $15)
-            ON CONFLICT (tnpsc_group, subject, tnpsc_unit, standard, lesson_number, lesson_title) DO UPDATE SET
+            ON CONFLICT (tnpsc_group, subject, tnpsc_unit, standard, medium, lesson_number, lesson_title) DO UPDATE SET
               textbook_id = COALESCE(EXCLUDED.textbook_id, syllabus_textbook_mappings.textbook_id),
               textbook_unit_number = EXCLUDED.textbook_unit_number,
               textbook_unit_title = EXCLUDED.textbook_unit_title,
@@ -2276,7 +2273,10 @@ Return a JSON array of 5 questions with this exact structure:
 
           let tIdx = 1;
           for (const topic of lesson.topics || []) {
-            const normTopicName = normalizeTamilText(topic.topic_name);
+            const safeTopicName = TAMIL_CHAR_REGEX.test(topic.topic_name || '')
+              ? repairCorruptedTamilPdfText(topic.topic_name)
+              : topic.topic_name;
+            const normTopicName = normalizeTamilText(safeTopicName);
             const topicFound = existingTopics.some(
               (et) => normalizeTamilText(et.topic_name) === normTopicName
             );
@@ -2284,7 +2284,7 @@ Return a JSON array of 5 questions with this exact structure:
               await client.query(
                 `INSERT INTO syllabus_topics (lesson_id, unit_id, topic_name, display_order)
                  VALUES ($1, $2, $3, $4)`,
-                [lessonId, unitId, topic.topic_name, topic.display_order || tIdx++]
+                [lessonId, unitId, safeTopicName, topic.display_order || tIdx++]
               );
               stats.topics_created++;
             } else {
@@ -2362,7 +2362,7 @@ Return a JSON array of 5 questions with this exact structure:
                   $8, $9::jsonb, $10, $11, $12, 'published',
                   $13, $14, $15, $16, $17, 'gemini'
                 )
-                ON CONFLICT (lesson_title, question_text) DO UPDATE SET
+                ON CONFLICT (lesson_title, question_text) WHERE COALESCE(source_type, '') <> 'bulk_unit_json' DO UPDATE SET
                   options = EXCLUDED.options,
                   correct_answer = EXCLUDED.correct_answer,
                   explanation = EXCLUDED.explanation,
@@ -2801,6 +2801,172 @@ Return a JSON array of 5 questions with this exact structure:
       },
       nineStepVerification,
       tenPointChecklist,
+    };
+  }
+
+  /**
+   * Validates Tamil spelling, grammar, and Samacheer Kalvi terminology across
+   * all AI Syllabus Import draft units, descriptions, unit topics, lessons, and subtopics.
+   */
+  static async validateDraftUnitsTamil(payload: {
+    examId: string;
+    units: CanonicalUnitDraft[];
+    useAi?: boolean;
+  }): Promise<{
+    metrics: {
+      unitsChecked: number;
+      lessonsChecked: number;
+      topicsChecked: number;
+      spellingMistakesFound: number;
+      correctionsSuggested: number;
+      cleanCount: number;
+      pendingReviewCount: number;
+      validationStatus: 'clean' | 'needs_review' | 'approved';
+    };
+    findings: Array<{
+      draftKey: string;
+      recordType: TamilRecordType;
+      unitIndex: number;
+      unitTitle: string;
+      lessonIndex?: number;
+      lessonTitle?: string;
+      topicIndex?: number;
+      standardNumber?: number;
+      result: TamilSpellValidationOutput;
+    }>;
+  }> {
+    const units = Array.isArray(payload.units) ? payload.units : [];
+    interface DraftTarget {
+      draftKey: string;
+      recordType: TamilRecordType;
+      unitIndex: number;
+      unitTitle: string;
+      lessonIndex?: number;
+      lessonTitle?: string;
+      topicIndex?: number;
+      standardNumber?: number;
+      subjectSlug?: string;
+      tamilText: string;
+    }
+
+    const targets: DraftTarget[] = [];
+    units.forEach((u, uIdx) => {
+      if (u.selected_for_publish === false) return;
+      if (TAMIL_CHAR_REGEX.test(u.title || '')) {
+        targets.push({
+          draftKey: `u:${uIdx}:title`,
+          recordType: 'draft_unit_title',
+          unitIndex: uIdx,
+          unitTitle: u.title,
+          subjectSlug: u.subject_slug,
+          tamilText: u.title,
+        });
+      }
+      if (TAMIL_CHAR_REGEX.test(u.description || '')) {
+        targets.push({
+          draftKey: `u:${uIdx}:desc`,
+          recordType: 'draft_unit_description',
+          unitIndex: uIdx,
+          unitTitle: u.title,
+          subjectSlug: u.subject_slug,
+          tamilText: u.description || '',
+        });
+      }
+      (u.syllabus_topics || []).forEach((ut, utIdx) => {
+        if (TAMIL_CHAR_REGEX.test(ut || '')) {
+          targets.push({
+            draftKey: `u:${uIdx}:ut:${utIdx}`,
+            recordType: 'draft_unit_topic',
+            unitIndex: uIdx,
+            unitTitle: u.title,
+            topicIndex: utIdx,
+            subjectSlug: u.subject_slug,
+            tamilText: ut,
+          });
+        }
+      });
+      (u.lessons || []).forEach((l, lIdx) => {
+        if (l.selected_for_publish === false) return;
+        if (TAMIL_CHAR_REGEX.test(l.title || '')) {
+          targets.push({
+            draftKey: `u:${uIdx}:l:${lIdx}:title`,
+            recordType: 'draft_lesson_title',
+            unitIndex: uIdx,
+            unitTitle: u.title,
+            lessonIndex: lIdx,
+            lessonTitle: l.title,
+            standardNumber: l.standard_number,
+            subjectSlug: u.subject_slug,
+            tamilText: l.title,
+          });
+        }
+        (l.topics || []).forEach((t, tIdx) => {
+          if (TAMIL_CHAR_REGEX.test(t.topic_name || '')) {
+            targets.push({
+              draftKey: `u:${uIdx}:l:${lIdx}:t:${tIdx}`,
+              recordType: 'draft_topic_name',
+              unitIndex: uIdx,
+              unitTitle: u.title,
+              lessonIndex: lIdx,
+              lessonTitle: l.title,
+              topicIndex: tIdx,
+              standardNumber: l.standard_number,
+              subjectSlug: u.subject_slug,
+              tamilText: t.topic_name,
+            });
+          }
+        });
+      });
+    });
+
+    const validationMap = await TamilSyllabusSpellChecker.validateBatchWithNim(
+      targets.map((t) => ({
+        id: t.draftKey,
+        recordType: t.recordType,
+        tamilText: t.tamilText,
+        standard: t.standardNumber,
+        subject: t.subjectSlug,
+      })),
+      { useAi: payload.useAi !== false }
+    );
+
+    const findings = targets
+      .map((t) => {
+        const res = validationMap.get(t.draftKey);
+        if (!res) return null;
+        return {
+          draftKey: t.draftKey,
+          recordType: t.recordType,
+          unitIndex: t.unitIndex,
+          unitTitle: t.unitTitle,
+          lessonIndex: t.lessonIndex,
+          lessonTitle: t.lessonTitle,
+          topicIndex: t.topicIndex,
+          standardNumber: t.standardNumber,
+          result: res,
+        };
+      })
+      .filter((x): x is NonNullable<typeof x> => x !== null);
+
+    const unitsChecked = findings.filter((f) => f.recordType === 'draft_unit_title' || f.recordType === 'draft_unit_description').length;
+    const lessonsChecked = findings.filter((f) => f.recordType === 'draft_lesson_title').length;
+    const topicsChecked = findings.filter((f) => f.recordType === 'draft_unit_topic' || f.recordType === 'draft_topic_name').length;
+    const spellingMistakesFound = findings.filter((f) => f.result.detected_errors.length > 0 || f.result.needs_change).length;
+    const correctionsSuggested = findings.filter((f) => f.result.needs_change).length;
+    const cleanCount = findings.filter((f) => !f.result.needs_change && f.result.detected_errors.length === 0).length;
+
+    return {
+      metrics: {
+        unitsChecked,
+        lessonsChecked,
+        topicsChecked,
+        spellingMistakesFound,
+        correctionsSuggested,
+        cleanCount,
+        pendingReviewCount: correctionsSuggested,
+        validationStatus: correctionsSuggested > 0 ? 'needs_review' : 'clean',
+      },
+      findings,
     };
   }
 }

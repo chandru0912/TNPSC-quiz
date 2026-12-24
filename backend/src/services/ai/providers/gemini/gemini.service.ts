@@ -31,6 +31,34 @@ import { executeWithCircuitBreaker } from '../../../circuitBreakerService';
 import { decryptTokenValue } from '../../../driveOAuthService';
 import pool from '../../../../db';
 
+/**
+ * Resolves a model-aware per-request Gemini API timeout (separate from worker execution timeout).
+ * - Thinking / Pro / heavy Flash models default to 90s so complex JSON+explanation responses never abort prematurely.
+ * - Flash-Lite models default to 65s.
+ * - Explicit options.timeoutMs or GEMINI_REQUEST_TIMEOUT_MS env var overrides cleanly (bounded 5s..180s).
+ */
+export function getModelAwareGeminiTimeoutMs(modelName: string, overrideMs?: number): number {
+  const clamp = (ms: number) => Math.max(5_000, Math.min(180_000, Math.round(ms)));
+  if (typeof overrideMs === 'number' && Number.isFinite(overrideMs) && overrideMs > 0) {
+    return clamp(overrideMs);
+  }
+  const envTimeout = Number(process.env.GEMINI_REQUEST_TIMEOUT_MS);
+  if (Number.isFinite(envTimeout) && envTimeout >= 5_000) {
+    return clamp(envTimeout);
+  }
+  const normalized = String(modelName || '').toLowerCase();
+  if (/flash-lite/.test(normalized)) {
+    return 65_000;
+  }
+  if (/gemini-3\.[5-9]|gemini-4|pro|thinking/.test(normalized)) {
+    return 90_000;
+  }
+  if (/flash/.test(normalized)) {
+    return 80_000;
+  }
+  return 75_000;
+}
+
 export class GeminiProviderService implements IAIProvider {
   readonly name: AIProviderName = 'gemini';
   readonly displayName = 'Google Gemini AI';
@@ -280,11 +308,11 @@ export class GeminiProviderService implements IAIProvider {
               { service: 'gemini_api', maxRetries: 0 },
               async () => {
                 const isThinkingModel = /gemini-3\.[5-9]|gemini-4|gemini-2\.5-pro/i.test(currentModel);
-                const requestedMaxTokens = options?.maxTokens || 8192;
+                const requestedMaxTokens = options?.maxTokens || 16384;
                 const effectiveMaxTokens =
                   isThinkingModel && options?.responseFormat === 'json'
-                    ? Math.max(requestedMaxTokens, 16384)
-                    : requestedMaxTokens;
+                    ? Math.min(32768, Math.max(requestedMaxTokens, 20480))
+                    : Math.min(32768, requestedMaxTokens);
 
                 const modelConfig: any = {
                   model: currentModel,
@@ -305,14 +333,18 @@ export class GeminiProviderService implements IAIProvider {
                   }
                 }
 
+                // Disable hidden thinking overhead for Flash models in structured JSON MCQ batches
+                // so batches complete in ~3-8s instead of spending 40-75s on hidden thought tokens.
+                const isFlashThinkingModel =
+                  /gemini-2\.5-flash|gemini-3\.[5-9]-flash/i.test(currentModel) && !/flash-lite/i.test(currentModel);
+                let appliedThinkingConfig = false;
+                if (options?.responseFormat === 'json' && isFlashThinkingModel) {
+                  modelConfig.generationConfig.thinkingConfig = { thinkingBudget: 0 };
+                  appliedThinkingConfig = true;
+                }
+
                 const geminiModel = genAI.getGenerativeModel(modelConfig);
-                const envTimeout = Number(process.env.GEMINI_REQUEST_TIMEOUT_MS);
-                const timeoutMs =
-                  options?.timeoutMs && options.timeoutMs > 0
-                    ? options.timeoutMs
-                    : Number.isFinite(envTimeout) && envTimeout >= 5000
-                      ? envTimeout
-                      : 35_000;
+                const timeoutMs = getModelAwareGeminiTimeoutMs(currentModel, options?.timeoutMs);
 
                 const reqAbortController = new AbortController();
                 const onCallerAbort = () => reqAbortController.abort(options?.signal?.reason || new Error('Cancelled'));
@@ -338,12 +370,29 @@ export class GeminiProviderService implements IAIProvider {
                 const callStart = Date.now();
                 let result: any;
                 try {
-                  result = await geminiModel.generateContent(prompt, { signal: reqAbortController.signal } as any);
+                  try {
+                    result = await geminiModel.generateContent(prompt, { signal: reqAbortController.signal } as any);
+                  } catch (innerErr: any) {
+                    const innerMsg = String(innerErr?.message || '');
+                    if (appliedThinkingConfig && /thinkingConfig|thinkingBudget|unknown name|invalid argument/i.test(innerMsg)) {
+                      const fallbackCfg = {
+                        ...modelConfig,
+                        generationConfig: { ...modelConfig.generationConfig },
+                      };
+                      delete fallbackCfg.generationConfig.thinkingConfig;
+                      const fallbackGeminiModel = genAI.getGenerativeModel(fallbackCfg);
+                      result = await fallbackGeminiModel.generateContent(prompt, { signal: reqAbortController.signal } as any);
+                    } else {
+                      throw innerErr;
+                    }
+                  }
                 } catch (sdkErr: any) {
                   if (timedOut) {
                     const tErr = new Error(`Google Gemini API request timed out after ${timeoutMs}ms on model "${currentModel}"`);
                     (tErr as any).statusCode = 504;
-                    (tErr as any).errorType = 'timeout';
+                    (tErr as any).errorType = 'GEMINI_TIMEOUT';
+                    (tErr as any).timeoutMs = timeoutMs;
+                    (tErr as any).model = currentModel;
                     throw tErr;
                   }
                   if (options?.signal?.aborted) {

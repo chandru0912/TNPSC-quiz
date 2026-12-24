@@ -36,6 +36,8 @@ import {
 
 async function runTests() {
   const createdMappingIds: number[] = [];
+  const maxIdRes = await pool.query(`SELECT COALESCE(MAX(id), 0)::int AS max_id FROM syllabus_textbook_mappings`);
+  const baselineMaxId = Number(maxIdRes.rows[0]?.max_id || 0);
 
   try {
     // -------------------------------------------------------------------------
@@ -95,14 +97,15 @@ async function runTests() {
         [std]
       );
       const tb = tbRes.rows[0];
+      const isSocialBranch = /social|history|geography|polity|civics|economics|commerce|accountancy/i.test(String(tb.subject || ''));
       const p = await UnifiedLessonMappingService.resolveLessonMappingPacket({
         tnpscGroup: 'group4',
         subject: tb.subject === 'Tamil' ? 'General Tamil' : tb.subject === 'English' ? 'General English' : tb.subject === 'Mathematics' ? 'Aptitude' : 'General Studies',
         standard: std,
         medium: tb.medium,
         term: tb.term,
-        unitId: 1,
-        lessonTitle: `Std ${std} Unit 1 Verification Lesson`,
+        unitId: isSocialBranch ? 3 : 1,
+        lessonTitle: `Std ${std} Unit ${isSocialBranch ? 3 : 1} Verification Lesson`,
         textbookId: Number(tb.id),
         persist: false,
       });
@@ -166,6 +169,7 @@ async function runTests() {
       `SELECT t.id, t.standard, t.subject, t.medium, t.term, t.book_name
        FROM textbooks t
        WHERE t.deleted_at IS NULL
+         AND LOWER(COALESCE(t.subject, '')) IN ('science', 'general science')
          AND (SELECT COUNT(*) FROM textbook_content tc WHERE tc.textbook_id = t.id AND LENGTH(TRIM(COALESCE(tc.content, ''))) >= 20) >= 5
        ORDER BY t.id DESC LIMIT 1`
     );
@@ -224,21 +228,124 @@ async function runTests() {
     );
 
     // -------------------------------------------------------------------------
-    // TEST H: Statistics & Listing Query
+    // TEST H: Statistics, Reconciliation & No Double-Counting
     // -------------------------------------------------------------------------
     const listed = await UnifiedLessonMappingService.listLessonMappings({ group: 'all', limit: 10 });
-    assert.ok(listed.statistics.totalSyllabusTopics > 0, 'Total syllabus topics must reflect real PostgreSQL syllabus_topics');
-    assert.ok(listed.statistics.totalSyllabusLessons > 0, 'Total syllabus lessons must reflect real PostgreSQL syllabus_lessons');
+    const s = listed.statistics;
+    assert.ok(s.totalSyllabusTopics > 0, 'Total syllabus topics must reflect real PostgreSQL syllabus_topics');
+    assert.ok(s.totalSyllabusLessons > 0, 'Total syllabus lessons must reflect real PostgreSQL syllabus_lessons');
+    assert.equal(
+      s.successfullyMapped + s.pendingMappings + s.failedMappings,
+      s.totalMappings,
+      'Mutually exclusive status buckets must equal totalMappings with zero double counting'
+    );
+    assert.equal(s.brokenReferences, 0, 'Database must have zero broken textbook_id references');
+    for (const grp of ['group1', 'group2', 'group2a', 'group4'] as const) {
+      assert.ok(s.byGroup[grp] && s.byGroup[grp].total > 0, `Expected mapped/tracked records for ${grp}`);
+    }
     console.log(
-      `PASS Admin Listing & Stats: topics=${listed.statistics.totalSyllabusTopics}, lessons=${listed.statistics.totalSyllabusLessons}, mappings=${listed.statistics.totalMappings}`
+      `PASS Admin Listing & Stats: topics=${s.totalSyllabusTopics}, lessons=${s.totalSyllabusLessons}, mappings=${s.totalMappings} (mapped=${s.successfullyMapped}, pending=${s.pendingMappings}, failed=${s.failedMappings})`
+    );
+
+    // -------------------------------------------------------------------------
+    // TEST I: Polity/History vs Science Subject Guard + Term Guard
+    // -------------------------------------------------------------------------
+    const polityPacket = await UnifiedLessonMappingService.resolveLessonMappingPacket({
+      tnpscGroup: 'group1',
+      subject: 'General Studies',
+      standard: 10,
+      medium: 'English',
+      unitId: 4,
+      lessonTitle: 'India Foreign Policy & Nuclear Doctrine',
+      persist: false,
+    });
+    assert.ok(
+      !polityPacket.textbookSubject || !/science|physics/i.test(polityPacket.textbookSubject) || /social/i.test(polityPacket.textbookSubject),
+      `Polity lesson must never map to Physics/Science textbook (got ${polityPacket.textbookSubject})`
+    );
+
+    const term2Packet = await UnifiedLessonMappingService.resolveLessonMappingPacket({
+      tnpscGroup: 'group1',
+      subject: 'General Studies',
+      standard: 6,
+      medium: 'English',
+      term: 'Term 2',
+      unitId: 1,
+      lessonTitle: 'Electricity and Circuits',
+      persist: false,
+    });
+    assert.notEqual(
+      term2Packet.textbookId,
+      1779,
+      'Term 2 Science lesson must never be hijacked onto Term 1 Science textbook #1779'
+    );
+    console.log('PASS Subject & Term guards prevent cross-subject and cross-term semantic false positives');
+
+    // -------------------------------------------------------------------------
+    // TEST J: Manual Reject -> Stats Bucket -> Manual Approve & Audit Trail
+    // -------------------------------------------------------------------------
+    const disposable = await UnifiedLessonMappingService.resolveLessonMappingPacket({
+      tnpscGroup: 'group1',
+      subject: 'General Studies',
+      standard: 6,
+      medium: 'English',
+      term: 'Term 1',
+      unitId: 1,
+      lessonTitle: '__unit_test_manual_audit_check_measurements',
+      textbookId: 1779,
+      persist: true,
+    });
+    assert.ok(disposable.mappingId, 'Disposable test mapping should persist');
+    createdMappingIds.push(disposable.mappingId!);
+
+    const rejected = await UnifiedLessonMappingService.rejectMapping(
+      disposable.mappingId!,
+      'qa_tester',
+      'Unit test rejection check'
+    );
+    assert.equal(rejected.mapping_status, 'FAILED');
+    assert.equal(rejected.verification_status, 'REJECTED');
+
+    const afterRejectStats = await UnifiedLessonMappingService.getMappingStatistics();
+    assert.equal(
+      afterRejectStats.successfullyMapped + afterRejectStats.pendingMappings + afterRejectStats.failedMappings,
+      afterRejectStats.totalMappings,
+      'Rejected row must count in failedMappings only, never double-counted in pendingMappings'
+    );
+
+    const approved = await UnifiedLessonMappingService.approveMapping(
+      disposable.mappingId!,
+      'qa_tester',
+      { textbookId: 1779, sourcePageStart: 5, sourcePageEnd: 17, reviewNotes: 'Verified Std 6 Term 1 p5-17' }
+    );
+    assert.equal(approved.mapping_status, 'FULLY MAPPED');
+    assert.equal(approved.verification_status, 'MANUALLY_VERIFIED');
+    assert.ok(Array.isArray(approved.audit_history) && approved.audit_history.length >= 2, 'Audit history must record reject + manual approve');
+    console.log('PASS Manual reject/approve lifecycle & audit_history verified');
+
+    // TEST K: Extraction & mapping progress invariants
+    const extProgress = await UnifiedLessonMappingService.getExtractionAndMappingProgress();
+    assert.ok(extProgress.totalActivePdfs > 0, 'Expected active textbooks in DB');
+    assert.equal(
+      extProgress.extractedPdfs + extProgress.pendingPdfs + extProgress.failedPdfs,
+      extProgress.totalActivePdfs,
+      'PDF counts must partition totalActivePdfs cleanly without overlap'
+    );
+    assert.ok(extProgress.totalExtractedPages > 0, 'Expected extracted textbook_content pages');
+    assert.ok(extProgress.statistics && extProgress.statistics.totalMappings > 0, 'Expected statistics in extraction progress');
+    assert.ok(typeof extProgress.blockingPendingPdfs === 'number' && extProgress.blockingPendingPdfs >= 0);
+    console.log(
+      `PASS Extraction progress verified (${extProgress.extractedPdfs}/${extProgress.totalActivePdfs} PDFs, ${extProgress.totalExtractedPages} pages)`
     );
 
     console.log('\nALL UNIFIED TNPSC LESSON MAPPING TESTS PASSED.');
   } finally {
-    // Clean up test-created mappings so DB stays clean
+    // Clean up only newly created test mappings (never delete pre-existing real rows)
     const uniqueIds = Array.from(new Set(createdMappingIds)).filter((id) => Number.isInteger(id) && id > 0);
     if (uniqueIds.length > 0) {
-      await pool.query(`DELETE FROM syllabus_textbook_mappings WHERE id = ANY($1::int[])`, [uniqueIds]).catch(() => {});
+      await pool
+        .query(`DELETE FROM syllabus_textbook_mappings WHERE id = ANY($1::int[]) AND id > $2`, [uniqueIds, baselineMaxId])
+        .catch(() => {});
     }
   }
 }

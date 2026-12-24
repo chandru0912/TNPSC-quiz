@@ -9,11 +9,11 @@ import {
   Cpu,
   Eye,
   FileJson,
+  Layers,
   Loader2,
   RefreshCw,
   RotateCcw,
   Save,
-  Send,
   Settings2,
   Sparkles,
   Square,
@@ -23,9 +23,9 @@ import {
   XCircle,
 } from 'lucide-react'
 import { apiFetch } from '../../utils/api'
-import { notifyStudentSync } from '../../utils/studentSync'
 import { estimatePasteTextQuestionCount } from '../../utils/pasteTextMcqEstimator'
 import { PasteTextJsonStagingPanel, type PasteConversionSession } from './PasteTextJsonStagingPanel'
+import { BulkUnitJsonImportPanel } from './BulkUnitJsonImportPanel'
 
 export interface QuestionBankAiContext {
   category: string
@@ -76,11 +76,21 @@ interface GeminiExtractedMcq {
   optionB: string
   optionC: string
   optionD: string
+  options?: { A: string; B: string; C: string; D: string }
   originalAnswer: number | null
   aiSuggestedAnswer: number | null
   verifiedAnswer: number | null
   correctAnswer: number | null
-  verificationStatus: 'VERIFIED' | 'ORIGINAL_KEY_ONLY' | 'NEEDS_REVIEW' | 'ANSWER_MISSING' | 'ANSWER_CONFLICT'
+  verificationStatus:
+    | 'VERIFIED'
+    | 'APPROVED'
+    | 'NEEDS_REVIEW'
+    | 'DUPLICATE'
+    | 'MISSING_ANSWER'
+    | 'REJECTED'
+    | 'ORIGINAL_KEY_ONLY'
+    | 'ANSWER_MISSING'
+    | 'ANSWER_CONFLICT'
   verificationSource: string
   explanation: string
   subject: string
@@ -123,8 +133,11 @@ interface GeminiTextJob {
   extractedCount: number
   convertedMcqCount: number
   verifiedCount: number
+  approvedCount?: number
   needsReviewCount: number
   duplicateCount: number
+  missingAnswerCount?: number
+  rejectedCount?: number
   missingCount: number
   currentBatch: number
   totalBatches: number
@@ -158,6 +171,30 @@ const GROUP_OPTIONS = [
   { value: 'group4', label: 'TNPSC Group 4' },
 ]
 
+type CanonicalQuestionStatus = 'VERIFIED' | 'APPROVED' | 'NEEDS_REVIEW' | 'DUPLICATE' | 'MISSING_ANSWER' | 'REJECTED'
+
+function normalizeQuestionStatus(q: GeminiExtractedMcq): CanonicalQuestionStatus {
+  const raw = String(q.verificationStatus || '').toUpperCase()
+  if (raw === 'REJECTED') return 'REJECTED'
+  if (q.isDuplicate || raw === 'DUPLICATE') return 'DUPLICATE'
+  if (
+    q.correctAnswer === null ||
+    q.correctAnswer === undefined ||
+    !Number.isInteger(Number(q.correctAnswer)) ||
+    Number(q.correctAnswer) < 0 ||
+    Number(q.correctAnswer) > 3 ||
+    raw === 'MISSING_ANSWER' ||
+    raw === 'ANSWER_MISSING'
+  ) {
+    return 'MISSING_ANSWER'
+  }
+  if (raw === 'APPROVED' || q.isApproved) return 'APPROVED'
+  if (raw === 'NEEDS_REVIEW' || raw === 'ANSWER_CONFLICT' || q.needsReview) return 'NEEDS_REVIEW'
+  return 'VERIFIED'
+}
+
+const PLACEHOLDER_OPT_REGEX = /^(?:option\s*[a-d]|n\/a|tbd|todo|none|placeholder|undefined|null|\.+|-+)$/i
+
 export const PreviousPaperAiPdfGenerator: React.FC<Props> = ({
   token,
   mode = 'previous_papers',
@@ -186,8 +223,8 @@ export const PreviousPaperAiPdfGenerator: React.FC<Props> = ({
   const [paperType, setPaperType] = useState('Prelims')
   const [expectedQuestions, setExpectedQuestions] = useState<number>(isQuestionBank ? 100 : 200)
   const [batchSize, setBatchSize] = useState<number>(15)
-  // Input Method: [ Paste Text ] | [ Upload JSON ]
-  const [inputMethod, setInputMethod] = useState<'text' | 'json'>('text')
+  // Input Method: [ Paste Text ] | [ Upload JSON ] | [ Bulk Unit-wise JSON Import ]
+  const [inputMethod, setInputMethod] = useState<'text' | 'json' | 'bulk_json'>('text')
   const [sourceText, setSourceText] = useState<string>('')
   const [validationReport, setValidationReport] = useState<{
     valid: boolean
@@ -241,8 +278,9 @@ export const PreviousPaperAiPdfGenerator: React.FC<Props> = ({
   // Live Job, Review & Staging state
   const [submitting, setSubmitting] = useState(false)
   const [retrying, setRetrying] = useState(false)
+  const [approvingAll, setApprovingAll] = useState(false)
   const [savingStaging, setSavingStaging] = useState(false)
-  const [publishingStaging, setPublishingStaging] = useState(false)
+  const [previewNotice, setPreviewNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null)
   const [activeJob, setActiveJob] = useState<GeminiTextJob | null>(null)
   const [savedStagingPaperId, setSavedStagingPaperId] = useState<number | null>(null)
   const [savedQbQuestionIds, setSavedQbQuestionIds] = useState<number[]>([])
@@ -279,6 +317,7 @@ export const PreviousPaperAiPdfGenerator: React.FC<Props> = ({
           method: 'POST',
           headers: { ...authHeaders, 'Content-Type': 'application/json' },
           body: JSON.stringify({
+            duplicateMode: 'exact_normalized',
             lessonTitle: questionBankContext?.lessonTitle || questionBankContext?.topic || subject,
             lessonId: questionBankContext?.lessonId || null,
             subject: questionBankContext?.subject || subject,
@@ -296,28 +335,43 @@ export const PreviousPaperAiPdfGenerator: React.FC<Props> = ({
         const json = await res.json().catch(() => ({}))
         if (cancelled || !res.ok || !Array.isArray(json.results)) return
 
-        const dupByClientId = new Map<string, string>()
+        const dupByClientId = new Map<string, { reason: string; dupOf: number | null }>()
         for (const r of json.results) {
           if (r.status === 'duplicate' && r.clientId) {
-            dupByClientId.set(r.clientId, r.duplicateReason || 'Duplicate already exists in Question Bank')
+            dupByClientId.set(r.clientId, {
+              reason: r.duplicateReason || 'Duplicate already exists in Question Bank',
+              dupOf: typeof r.duplicateOfIndex === 'number' ? r.duplicateOfIndex : null,
+            })
           }
         }
         if (dupByClientId.size === 0) return
 
+        const duplicatesPayload: Array<{ clientId: string; duplicateOfNumber: number | null; note: string }> = []
         setQuestions((prev) =>
           prev.map((q) => {
-            const reason = dupByClientId.get(q.clientId)
-            if (!reason) return q
-            const note = `Question Bank Duplicate: ${reason}`
+            const hit = dupByClientId.get(q.clientId)
+            if (!hit) return q
+            const note = `Question Bank Duplicate: ${hit.reason}`
+            duplicatesPayload.push({ clientId: q.clientId, duplicateOfNumber: hit.dupOf, note })
             return {
               ...q,
               isDuplicate: true,
+              duplicateOfNumber: hit.dupOf ?? q.duplicateOfNumber,
+              verificationStatus: 'DUPLICATE',
+              verifiedAnswer: null,
               isApproved: false,
               needsReview: true,
               issues: q.issues.includes(note) ? q.issues : [...q.issues, note],
             }
           })
         )
+        if (activeJob?.id && duplicatesPayload.length > 0) {
+          void apiFetch(`/api/admin/previous-papers/ai/jobs/${activeJob.id}/questions`, {
+            method: 'PATCH',
+            headers: { ...authHeaders, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ type: 'mark_duplicates', duplicates: duplicatesPayload }),
+          }).catch(() => undefined)
+        }
       } catch {
         // non-blocking
       }
@@ -340,12 +394,8 @@ export const PreviousPaperAiPdfGenerator: React.FC<Props> = ({
     subject,
     token,
   ])
-  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set())
-  const [reviewFilter, setReviewFilter] = useState<
-    'all' | 'verified' | 'needs_review' | 'duplicates' | 'missing_answer'
-  >('all')
+  const [stagedClientIds, setStagedClientIds] = useState<Set<string>>(new Set())
   const [reviewPage, setReviewPage] = useState(1)
-  const [expandedSourceId, setExpandedSourceId] = useState<string | null>(null)
 
   const isJobRunning = Boolean(activeJob && ['queued', 'processing'].includes(activeJob.status))
 
@@ -378,7 +428,6 @@ export const PreviousPaperAiPdfGenerator: React.FC<Props> = ({
           setActiveJob(updated)
           const qs = Array.isArray(updated.extractedQuestions) ? updated.extractedQuestions : []
           setQuestions(qs)
-          setSelectedIds((prev) => (prev.size === 0 && qs.length > 0 ? new Set(qs.map((q) => q.clientId)) : prev))
         }
       } catch {
         // ignore transient poll error
@@ -605,8 +654,10 @@ export const PreviousPaperAiPdfGenerator: React.FC<Props> = ({
     }
     setSubmitting(true)
     setBanner(null)
+    setPreviewNotice(null)
     setSavedStagingPaperId(null)
     setSavedQbQuestionIds([])
+    setStagedClientIds(new Set())
     qbDupCheckedJobKeyRef.current = ''
     try {
       const effectiveGroup = isQuestionBank ? questionBankContext?.category || group : group
@@ -699,85 +750,191 @@ export const PreviousPaperAiPdfGenerator: React.FC<Props> = ({
     }
   }
 
-  const updateQuestion = (idx: number, patch: Partial<GeminiExtractedMcq>) => {
-    setQuestions((prev) => prev.map((q, i) => (i === idx ? { ...q, ...patch } : q)))
-  }
-
-  const deleteQuestion = (clientId: string) => {
-    setQuestions((prev) => prev.filter((q) => q.clientId !== clientId).map((q, i) => ({ ...q, questionNumber: i + 1 })))
-    setSelectedIds((prev) => {
-      const next = new Set(prev)
-      next.delete(clientId)
-      return next
+  const persistJobQuestionAction = (payload: Record<string, any>) => {
+    if (!activeJob?.id) return
+    void apiFetch(`/api/admin/previous-papers/ai/jobs/${activeJob.id}/questions`, {
+      method: 'PATCH',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
     })
-  }
-
-  const approveAllVerified = () => {
-    setQuestions((prev) =>
-      prev.map((q) =>
-        q.verificationStatus === 'VERIFIED' || q.verificationStatus === 'ORIGINAL_KEY_ONLY'
-          ? { ...q, isApproved: true, needsReview: false }
-          : q
-      )
-    )
-    setBanner({ type: 'success', text: 'All verified questions marked Approved for Staging.' })
-  }
-
-  const handleSaveToStaging = async (saveMode: 'verified' | 'eligible' | 'selected') => {
-    const toSave =
-      saveMode === 'verified'
-        ? questions.filter((q) => q.isApproved || q.verificationStatus === 'VERIFIED' || q.verificationStatus === 'ORIGINAL_KEY_ONLY')
-        : saveMode === 'eligible'
-          ? questions.filter(
-              (q) =>
-                q.questionText.trim().length > 0 &&
-                q.optionA.trim().length > 0 &&
-                q.optionB.trim().length > 0 &&
-                q.optionC.trim().length > 0 &&
-                q.optionD.trim().length > 0 &&
-                q.correctAnswer !== null &&
-                q.correctAnswer >= 0 &&
-                q.correctAnswer <= 3
-            )
-          : questions.filter((q) => selectedIds.has(q.clientId))
-
-    if (toSave.length === 0) {
-      setBanner({
-        type: 'error',
-        text:
-          saveMode === 'verified'
-            ? 'No verified or approved questions available to save.'
-            : saveMode === 'eligible'
-              ? 'No complete 4-option MCQs with valid answers available to save.'
-              : 'Select at least one question first.',
+      .then(async (res) => {
+        const json = await res.json().catch(() => ({}))
+        if (res.ok && json.status === 'success' && json.data?.job) {
+          setActiveJob(json.data.job)
+        }
       })
+      .catch(() => undefined)
+  }
+
+  const updateQuestion = (idx: number, patch: Partial<GeminiExtractedMcq>) => {
+    let updatedClientId: string | null = null
+    setQuestions((prev) =>
+      prev.map((q, i) => {
+        if (i !== idx) return q
+        updatedClientId = q.clientId
+        const merged: GeminiExtractedMcq = { ...q, ...patch }
+        const opts = [merged.optionA, merged.optionB, merged.optionC, merged.optionD].map((o) => String(o || '').trim())
+        const hasFourOptions = opts.every((o) => Boolean(o) && !PLACEHOLDER_OPT_REGEX.test(o))
+        const normOpts = opts.map((o) => o.toLowerCase().replace(/\s+/g, ' ')).filter(Boolean)
+        const hasDuplicateOptions = normOpts.length === 4 && new Set(normOpts).size < 4
+        merged.hasFourOptions = hasFourOptions
+        merged.hasDuplicateOptions = hasDuplicateOptions
+        merged.options = { A: merged.optionA, B: merged.optionB, C: merged.optionC, D: merged.optionD }
+
+        const hasValidAns =
+          merged.correctAnswer !== null &&
+          merged.correctAnswer !== undefined &&
+          Number.isInteger(Number(merged.correctAnswer)) &&
+          Number(merged.correctAnswer) >= 0 &&
+          Number(merged.correctAnswer) <= 3
+
+        if (patch.verificationStatus === 'REJECTED') {
+          merged.verificationStatus = 'REJECTED'
+          merged.isApproved = false
+          merged.needsReview = false
+        } else if (patch.verificationStatus === 'APPROVED') {
+          merged.verificationStatus = 'APPROVED'
+          merged.isApproved = true
+          merged.needsReview = false
+          merged.verifiedAnswer = merged.correctAnswer
+        } else if (!hasValidAns) {
+          merged.verificationStatus = 'MISSING_ANSWER'
+          merged.verifiedAnswer = null
+          merged.isApproved = false
+          merged.needsReview = true
+        } else if (merged.isDuplicate) {
+          merged.verificationStatus = 'DUPLICATE'
+          merged.verifiedAnswer = null
+          merged.isApproved = false
+          merged.needsReview = true
+        } else if (!hasFourOptions || hasDuplicateOptions || !merged.questionText.trim()) {
+          merged.verificationStatus = 'NEEDS_REVIEW'
+          merged.verifiedAnswer = null
+          merged.isApproved = false
+          merged.needsReview = true
+        } else if (merged.isApproved) {
+          merged.verificationStatus = 'APPROVED'
+          merged.verifiedAnswer = merged.correctAnswer
+          merged.needsReview = false
+        } else {
+          merged.verificationStatus = 'VERIFIED'
+          merged.verifiedAnswer = merged.correctAnswer
+          merged.needsReview = false
+        }
+
+        merged.issues = (merged.issues || []).filter((iss) => {
+          if (hasValidAns && /MISSING_ANSWER|ANSWER_MISSING/i.test(iss)) return false
+          if (!hasDuplicateOptions && /DUPLICATE_OPTIONS/i.test(iss)) return false
+          if (hasFourOptions && /MISSING_OPTIONS/i.test(iss)) return false
+          return true
+        })
+        return merged
+      })
+    )
+    if (updatedClientId) {
+      persistJobQuestionAction({ type: 'update_question', clientId: updatedClientId, patch })
+    }
+  }
+
+  const handleApproveAllQuestions = async () => {
+    if (approvingAll || questions.length === 0) return
+    setApprovingAll(true)
+    setPreviewNotice(null)
+    setBanner(null)
+    try {
+      const updatedList: GeminiExtractedMcq[] = questions.map((q) => {
+        const remainingIssues = (q.issues || []).filter(
+          (iss) => !/manual review|preliminary|confidence|conflict|uncertainty|missing_answer|duplicate/i.test(iss)
+        )
+        return {
+          ...q,
+          verificationStatus: 'APPROVED',
+          verifiedAnswer: q.correctAnswer,
+          isDuplicate: false,
+          duplicateOfNumber: null,
+          isApproved: true,
+          needsReview: false,
+          issues: remainingIssues,
+        }
+      })
+      setQuestions(updatedList)
+
+      if (activeJob?.id) {
+        const res = await apiFetch(`/api/admin/previous-papers/ai/jobs/${activeJob.id}/questions`, {
+          method: 'PATCH',
+          headers: { ...authHeaders, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ type: 'approve_all' }),
+        })
+        const json = await res.json().catch(() => ({}))
+        if (!res.ok || json.status !== 'success') {
+          const errMsg = json.message || 'Failed to update approved status in database.'
+          setPreviewNotice({ type: 'error', text: errMsg })
+          setBanner({ type: 'error', text: errMsg })
+          return
+        }
+        if (json.data?.job) {
+          setActiveJob(json.data.job)
+        }
+      }
+
+      const msg = `Approved all ${updatedList.length} extracted question(s). Status updated to APPROVED.`
+      setPreviewNotice({ type: 'success', text: msg })
+      setBanner({ type: 'success', text: msg })
+    } catch (err: any) {
+      const errMsg = err?.message || 'Failed to approve questions.'
+      setPreviewNotice({ type: 'error', text: errMsg })
+      setBanner({ type: 'error', text: errMsg })
+    } finally {
+      setApprovingAll(false)
+    }
+  }
+
+  const handleSaveApprovedToStaging = async () => {
+    if (savingStaging) return
+    const approvedQuestions = questions.filter((q) => normalizeQuestionStatus(q) === 'APPROVED' || q.isApproved)
+    if (approvedQuestions.length === 0) {
+      const msg = "No approved questions to save. Click 'Approve All Questions' first."
+      setPreviewNotice({ type: 'error', text: msg })
+      setBanner({ type: 'error', text: msg })
       return
     }
+
+    const validApproved: GeminiExtractedMcq[] = []
+    let skippedInvalidCount = 0
+    for (const q of approvedQuestions) {
+      const hasValidText = q.questionText.trim().length > 0
+      const hasFourOpts =
+        q.optionA.trim().length > 0 &&
+        q.optionB.trim().length > 0 &&
+        q.optionC.trim().length > 0 &&
+        q.optionD.trim().length > 0
+      const hasValidAns =
+        q.correctAnswer !== null &&
+        q.correctAnswer !== undefined &&
+        Number.isInteger(Number(q.correctAnswer)) &&
+        Number(q.correctAnswer) >= 0 &&
+        Number(q.correctAnswer) <= 3
+      if (hasValidText && hasFourOpts && hasValidAns) {
+        validApproved.push(q)
+      } else {
+        skippedInvalidCount += 1
+      }
+    }
+
+    if (validApproved.length === 0) {
+      const msg = 'Approved questions are missing required text, 4 options, or a valid answer (A–D).'
+      setPreviewNotice({ type: 'error', text: msg })
+      setBanner({ type: 'error', text: msg })
+      return
+    }
+
     setSavingStaging(true)
+    setPreviewNotice(null)
     setBanner(null)
     try {
       if (isQuestionBank) {
         const ctx = questionBankContext
         const lessonTitle = (ctx?.lessonTitle || ctx?.topic || subject || 'General Lesson').trim()
-        const validPayload = toSave.filter(
-          (q) =>
-            q.questionText.trim().length > 0 &&
-            q.optionA.trim().length > 0 &&
-            q.optionB.trim().length > 0 &&
-            q.optionC.trim().length > 0 &&
-            q.optionD.trim().length > 0 &&
-            q.correctAnswer !== null &&
-            q.correctAnswer >= 0 &&
-            q.correctAnswer <= 3
-        )
-        if (validPayload.length === 0) {
-          setBanner({
-            type: 'error',
-            text: 'No complete 4-option MCQs with a valid correct answer (A–D) to save. Please review and fix highlighted questions first.',
-          })
-          return
-        }
-
         const qbLang = medium === 'English' ? 'english' : medium === 'Bilingual' ? 'bilingual' : 'tamil'
         const res = await apiFetch('/api/questions/upload', {
           method: 'POST',
@@ -785,6 +942,7 @@ export const PreviousPaperAiPdfGenerator: React.FC<Props> = ({
           timeoutMs: 60000,
           body: JSON.stringify({
             allowPartialStaging: true,
+            duplicateMode: 'exact_normalized',
             aiProvider: 'gemini',
             modelId: activeJob?.model || selectedModel,
             generationJobId: activeJob ? String(activeJob.id) : null,
@@ -793,7 +951,7 @@ export const PreviousPaperAiPdfGenerator: React.FC<Props> = ({
             targetSystem: ctx?.targetSystem || 'main_practice',
             language: qbLang,
             lessonId: ctx?.lessonId || null,
-            questions: validPayload.map((q) => ({
+            questions: validApproved.map((q) => ({
               category: ctx?.category || group,
               subject: ctx?.subject || q.subject || subject,
               classId: ctx?.classId || 6,
@@ -811,7 +969,7 @@ export const PreviousPaperAiPdfGenerator: React.FC<Props> = ({
               sourceReference:
                 ctx?.sourceReference ||
                 (ctx?.classId ? `Samacheer Kalvi Class ${ctx.classId} • Gemini AI Import` : 'Gemini AI Import'),
-              verificationStatus: q.needsReview ? 'needs_review' : 'verified',
+              verificationStatus: 'verified',
               sourceQuestionId: q.sourceQuestionId,
               sourceType: inputMethod === 'json' ? 'gemini_json' : 'gemini_text',
               aiProvider: 'gemini',
@@ -821,36 +979,68 @@ export const PreviousPaperAiPdfGenerator: React.FC<Props> = ({
           }),
         })
         const json = await res.json().catch(() => ({}))
-        if (!res.ok || json.status !== 'success') {
+        if (!res.ok || (json.status !== 'success' && json.success !== true)) {
           const detailList = Array.isArray(json.errors)
             ? ` Details: ${json.errors.slice(0, 3).map((e: any) => `#${e.index}: ${e.reason}`).join('; ')}`
             : ''
-          setBanner({
-            type: 'error',
-            text: `${json.message || 'Failed to save questions to Question Bank Staging.'}${detailList}`,
-          })
+          const errMsg = `${json.message || 'Failed to save approved questions to Question Bank Staging.'}${detailList}`
+          setPreviewNotice({ type: 'error', text: errMsg })
+          setBanner({ type: 'error', text: errMsg })
           return
         }
-        const insertedIds: number[] = Array.isArray(json.insertedIds) ? json.insertedIds : []
-        const insertedCount = Number(json.insertedCount ?? insertedIds.length)
-        const skippedDups = Number(json.skippedDuplicates ?? 0)
-        const failedCount = Number(json.validationErrorsCount ?? 0)
-        if (insertedCount === 0) {
-          setBanner({
-            type: 'error',
-            text: `0 new questions were inserted into Question Bank Staging (${skippedDups} duplicate(s) already exist in Question Bank${failedCount > 0 ? `, ${failedCount} failed validation` : ''}).`,
-          })
+
+        const insertedCount = Number(json.inserted ?? json.insertedCount ?? 0)
+        const updatedCount = Number(json.updated ?? json.updatedCount ?? 0)
+        const skippedDups = Number(json.skipped ?? json.skippedDuplicates ?? 0)
+        const failedCount = Number(json.failed ?? json.validationErrorsCount ?? 0) + skippedInvalidCount
+        const committedCount = insertedCount + updatedCount
+        const savedIds: number[] = Array.isArray(json.savedIds)
+          ? json.savedIds
+          : Array.isArray(json.insertedIds)
+            ? json.insertedIds
+            : []
+        const existingStagingIds: number[] = Array.isArray(json.existingStagingIds) ? json.existingStagingIds : []
+
+        if (committedCount === 0 && existingStagingIds.length === 0) {
+          const warnMsg = `0 questions saved to Question Bank Staging (${skippedDups} skipped as already published/unavailable${failedCount > 0 ? `, ${failedCount} failed validation` : ''}).`
+          setPreviewNotice({ type: 'error', text: warnMsg })
+          setBanner({ type: 'error', text: warnMsg })
           return
         }
-        setSavedQbQuestionIds((prev) => Array.from(new Set([...prev, ...insertedIds])))
-        onSavedToQuestionBank?.(insertedIds, insertedCount)
-        setBanner({
-          type: 'success',
-          text: `Confirmed: ${insertedCount} question(s) inserted into Question Bank STAGING${skippedDups > 0 ? ` (${skippedDups} duplicate(s) skipped)` : ''}${failedCount > 0 ? ` (${failedCount} failed validation)` : ''}. Questions are NOT published yet — open Question Bank Staging/Review or click Publish Approved Questions.`,
+
+        setStagedClientIds((prev) => {
+          const next = new Set(prev)
+          validApproved.forEach((q) => next.add(q.clientId))
+          return next
         })
+        if (savedIds.length > 0 || existingStagingIds.length > 0) {
+          setSavedQbQuestionIds((prev) => Array.from(new Set([...prev, ...savedIds, ...existingStagingIds])))
+        }
+        onSavedToQuestionBank?.(savedIds.length > 0 ? savedIds : existingStagingIds, committedCount)
+
+        if (committedCount === 0 && existingStagingIds.length > 0) {
+          const dupMsg = `All ${existingStagingIds.length} approved question(s) already exist in Question Bank Staging — duplicate insertion prevented.`
+          setPreviewNotice({ type: 'success', text: dupMsg })
+          setBanner({ type: 'success', text: dupMsg })
+          return
+        }
+
+        const detailParts = [
+          insertedCount > 0 ? `${insertedCount} inserted` : '',
+          updatedCount > 0 ? `${updatedCount} updated/restored` : '',
+          skippedDups > 0 ? `${skippedDups} already in staging/skipped` : '',
+          failedCount > 0 ? `${failedCount} skipped/incomplete` : '',
+        ]
+          .filter(Boolean)
+          .join(', ')
+        const successMsg = `Approved questions saved to Question Bank Staging: ${committedCount} committed (${detailParts}).`
+        setPreviewNotice({ type: 'success', text: successMsg })
+        setBanner({ type: 'success', text: successMsg })
         return
       }
 
+      const unsavedPyp = validApproved.filter((q) => !stagedClientIds.has(q.clientId))
+      const pypPayload = unsavedPyp.length > 0 ? unsavedPyp : validApproved
       const res = await apiFetch('/api/admin/previous-papers/manual-paste', {
         method: 'POST',
         headers: { ...authHeaders, 'Content-Type': 'application/json' },
@@ -863,8 +1053,8 @@ export const PreviousPaperAiPdfGenerator: React.FC<Props> = ({
           paperTitle: examName.trim() || `TNPSC ${year} Gemini Verified Paper`,
           paperType,
           medium,
-          totalQuestions: Math.max(expectedQuestions, toSave.length),
-          questions: toSave.map((q) => ({
+          totalQuestions: Math.max(expectedQuestions, pypPayload.length),
+          questions: pypPayload.map((q) => ({
             originalQuestionNumber: q.originalQuestionNumber,
             questionText: q.questionText,
             optionA: q.optionA,
@@ -872,117 +1062,97 @@ export const PreviousPaperAiPdfGenerator: React.FC<Props> = ({
             optionC: q.optionC,
             optionD: q.optionD,
             correctAnswer: q.correctAnswer,
+            verificationStatus: 'APPROVED',
+            answerVerificationStatus: 'APPROVED',
+            verificationSource: q.verificationSource,
+            isApproved: true,
             explanation: q.explanation,
             subject: q.subject,
             topic: q.topic,
             isDuplicate: q.isDuplicate,
-            needsReview: q.needsReview,
-            reviewNote: q.issues.length > 0 ? q.issues.join(' | ') : null,
+            needsReview: false,
+            reviewNote: null,
           })),
         }),
       })
       const json = await res.json().catch(() => ({}))
       if (!res.ok || json.status !== 'success') {
-        setBanner({ type: 'error', text: json.message || 'Failed to save questions to Staging.' })
+        const errMsg = json.message || 'Failed to save approved questions to Staging.'
+        setPreviewNotice({ type: 'error', text: errMsg })
+        setBanner({ type: 'error', text: errMsg })
         return
       }
       const paperId = Number(json.data.paper.id)
-      const insertedCount = json.data.questions?.length ?? toSave.length
+      const insertedCount = json.data.questions?.length ?? pypPayload.length
       setSavedStagingPaperId(paperId)
-      setBanner({
-        type: 'success',
-        text: `Saved ${insertedCount} question(s) to STAGING (Examination #${paperId}). Questions are NOT published yet — preview or publish approved questions below.`,
+      setStagedClientIds((prev) => {
+        const next = new Set(prev)
+        pypPayload.forEach((q) => next.add(q.clientId))
+        return next
       })
+      const successMsg = `Saved ${insertedCount} approved question(s) to Staging (Examination #${paperId})${skippedInvalidCount > 0 ? ` (${skippedInvalidCount} incomplete skipped)` : ''}.`
+      setPreviewNotice({ type: 'success', text: successMsg })
+      setBanner({ type: 'success', text: successMsg })
+      onSavedToStaging?.(paperId, insertedCount)
     } catch (err: any) {
-      setBanner({ type: 'error', text: err?.message || 'Staging save failed.' })
+      const errMsg = err?.message || 'Staging save failed.'
+      setPreviewNotice({ type: 'error', text: errMsg })
+      setBanner({ type: 'error', text: errMsg })
     } finally {
       setSavingStaging(false)
     }
   }
 
-  const handlePublishApprovedPaper = async () => {
-    if (publishingStaging) return
-    if (isQuestionBank) {
-      if (savedQbQuestionIds.length === 0) return
-      setPublishingStaging(true)
-      setBanner(null)
-      try {
-        const pubRes = await apiFetch('/api/questions/publish', {
-          method: 'PATCH',
-          headers: { ...authHeaders, 'Content-Type': 'application/json' },
-          body: JSON.stringify({ ids: savedQbQuestionIds }),
-        })
-        const pubJson = await pubRes.json().catch(() => ({}))
-        if (!pubRes.ok || pubJson.status !== 'success') {
-          setBanner({ type: 'error', text: pubJson.message || 'Publishing staged Question Bank MCQs failed.' })
-          return
-        }
-        notifyStudentSync()
-        const publishedCount = Number(pubJson.publishedCount ?? savedQbQuestionIds.length)
-        setBanner({
-          type: 'success',
-          text: `Published ${publishedCount} approved MCQ(s) to the live Question Bank and Student Practice portal!`,
-        })
-        onSavedToQuestionBank?.(savedQbQuestionIds, publishedCount)
-      } catch (err: any) {
-        setBanner({ type: 'error', text: err?.message || 'Publishing failed.' })
-      } finally {
-        setPublishingStaging(false)
-      }
-      return
-    }
-
-    if (!savedStagingPaperId) return
-    setPublishingStaging(true)
-    setBanner(null)
-    try {
-      // First approve valid questions on the staged examination, then publish via transactional API
-      await apiFetch(`/api/admin/previous-papers/${savedStagingPaperId}/questions/approve`, {
-        method: 'PATCH',
-        headers: { ...authHeaders, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ approveAllValid: true }),
-      })
-      const pubRes = await apiFetch(`/api/admin/previous-papers/${savedStagingPaperId}/status`, {
-        method: 'PATCH',
-        headers: { ...authHeaders, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ status: 'published' }),
-      })
-      const pubJson = await pubRes.json().catch(() => ({}))
-      if (!pubRes.ok || pubJson.status !== 'success') {
-        setBanner({ type: 'error', text: pubJson.message || 'Only administrator-approved examinations with all valid questions can be published.' })
-        return
-      }
-      notifyStudentSync()
-      setBanner({ type: 'success', text: `Examination #${savedStagingPaperId} published to Student Website!` })
-      onSavedToStaging?.(savedStagingPaperId, questions.length)
-    } finally {
-      setPublishingStaging(false)
-    }
-  }
-
-  const filteredQuestions = useMemo(() => {
-    return questions
-      .map((q, idx) => ({ q, idx }))
-      .filter(({ q }) => {
-        if (reviewFilter === 'verified') return q.verificationStatus === 'VERIFIED' || q.verificationStatus === 'ORIGINAL_KEY_ONLY'
-        if (reviewFilter === 'needs_review') return q.needsReview
-        if (reviewFilter === 'duplicates') return q.isDuplicate
-        if (reviewFilter === 'missing_answer') return q.verificationStatus === 'ANSWER_MISSING'
-        return true
-      })
-  }, [questions, reviewFilter])
+  const allPreviewQuestions = useMemo(
+    () => questions.map((q, idx) => ({ q, idx })),
+    [questions]
+  )
 
   const PAGE_SIZE = 20
-  const totalPages = Math.max(1, Math.ceil(filteredQuestions.length / PAGE_SIZE))
+  const totalPages = Math.max(1, Math.ceil(allPreviewQuestions.length / PAGE_SIZE))
   const safePage = Math.min(reviewPage, totalPages)
   const paginatedQuestions = useMemo(() => {
     const start = (safePage - 1) * PAGE_SIZE
-    return filteredQuestions.slice(start, start + PAGE_SIZE)
-  }, [filteredQuestions, safePage])
+    return allPreviewQuestions.slice(start, start + PAGE_SIZE)
+  }, [allPreviewQuestions, safePage])
 
-  const verifiedCount = questions.filter((q) => q.verificationStatus === 'VERIFIED' || q.verificationStatus === 'ORIGINAL_KEY_ONLY').length
-  const needsReviewCount = questions.filter((q) => q.needsReview).length
-  const dupCount = questions.filter((q) => q.isDuplicate).length
+  const liveCounts = useMemo(() => {
+    let convertedMcqCount = 0
+    let verifiedCount = 0
+    let approvedCount = 0
+    let needsReviewCount = 0
+    let dupCount = 0
+    let missingAnswerCount = 0
+    let rejectedCount = 0
+    for (const q of questions) {
+      if (q.hasFourOptions && !q.hasDuplicateOptions) convertedMcqCount += 1
+      const st = normalizeQuestionStatus(q)
+      if (st === 'VERIFIED') verifiedCount += 1
+      else if (st === 'APPROVED') approvedCount += 1
+      else if (st === 'NEEDS_REVIEW') needsReviewCount += 1
+      else if (st === 'DUPLICATE') dupCount += 1
+      else if (st === 'MISSING_ANSWER') missingAnswerCount += 1
+      else if (st === 'REJECTED') rejectedCount += 1
+    }
+    return {
+      extractedCount: questions.length,
+      convertedMcqCount,
+      verifiedCount,
+      approvedCount,
+      needsReviewCount,
+      dupCount,
+      missingAnswerCount,
+      rejectedCount,
+      missingFailedCount: activeJob?.missingCount ?? 0,
+    }
+  }, [questions, activeJob?.missingCount])
+
+  const verifiedCount = liveCounts.verifiedCount
+  const approvedCount = liveCounts.approvedCount
+  const needsReviewCount = liveCounts.needsReviewCount
+  const dupCount = liveCounts.dupCount
+  const missingAnswerCount = liveCounts.missingAnswerCount
+  const rejectedCount = liveCounts.rejectedCount
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '1.1rem' }}>
@@ -1202,7 +1372,7 @@ export const PreviousPaperAiPdfGenerator: React.FC<Props> = ({
       <div className="pypm-card">
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.65rem' }}>
           <h3 className="pypm-section-heading" style={{ margin: 0, borderBottom: 'none', paddingBottom: 0 }}>
-            {inputMethod === 'json' ? <FileJson size={19} /> : <ClipboardPaste size={19} />}
+            {inputMethod === 'bulk_json' ? <Layers size={19} /> : inputMethod === 'json' ? <FileJson size={19} /> : <ClipboardPaste size={19} />}
             <span>
               {isQuestionBank
                 ? 'STEP 2 — Paste MCQ Source Text or Upload JSON File'
@@ -1210,7 +1380,7 @@ export const PreviousPaperAiPdfGenerator: React.FC<Props> = ({
             </span>
           </h3>
 
-          {/* Segmented Control: [ Paste Text ] [ Upload JSON ] */}
+          {/* Segmented Control: [ Paste Text ] [ Upload JSON ] [ Bulk Unit-wise JSON Import ] */}
           <div
             role="tablist"
             aria-label="Input Method"
@@ -1221,6 +1391,7 @@ export const PreviousPaperAiPdfGenerator: React.FC<Props> = ({
               background: 'rgba(15,23,42,0.85)',
               border: '1px solid rgba(148,163,184,0.24)',
               gap: '4px',
+              flexWrap: 'wrap',
             }}
           >
             <button
@@ -1247,6 +1418,20 @@ export const PreviousPaperAiPdfGenerator: React.FC<Props> = ({
             >
               <FileJson size={14} /> Upload JSON
             </button>
+            {isQuestionBank && (
+              <button
+                type="button"
+                role="tab"
+                aria-selected={inputMethod === 'bulk_json'}
+                className={`pypm-btn pypm-btn-sm ${inputMethod === 'bulk_json' ? 'pypm-btn-purple' : 'pypm-btn-secondary'}`}
+                onClick={() => {
+                  setInputMethod('bulk_json')
+                  setBanner(null)
+                }}
+              >
+                <Layers size={14} /> Bulk Unit-wise JSON Import
+              </button>
+            )}
           </div>
         </div>
 
@@ -1431,7 +1616,27 @@ export const PreviousPaperAiPdfGenerator: React.FC<Props> = ({
           </div>
         )}
 
-        {/* STEP 3 CTA FOOTER */}
+        {/* OPTION C: BULK UNIT-WISE JSON IMPORT WITH AI SYLLABUS MAPPING */}
+        {inputMethod === 'bulk_json' && isQuestionBank && (
+          <BulkUnitJsonImportPanel
+            token={token}
+            defaultContext={{
+              category: questionBankContext?.category || group,
+              subject: questionBankContext?.subject || subject,
+              classId: questionBankContext?.classId,
+              unitId: questionBankContext?.unitId,
+              medium,
+              difficulty,
+              targetSystem: questionBankContext?.targetSystem || 'main_practice',
+              sourceReference: questionBankContext?.sourceReference,
+            }}
+            onSavedToQuestionBank={onSavedToQuestionBank}
+            onViewInQuestionBank={onViewInQuestionBank}
+          />
+        )}
+
+        {/* STEP 3 CTA FOOTER (Paste Text & Single JSON only) */}
+        {inputMethod !== 'bulk_json' && (
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.75rem', paddingTop: '0.5rem', borderTop: '1px solid rgba(255,255,255,0.08)' }}>
           <div style={{ display: 'flex', gap: '1.1rem', flexWrap: 'wrap', fontSize: '0.8rem', color: '#cbd5e1' }}>
             {inputMethod === 'text' ? (
@@ -1474,6 +1679,7 @@ export const PreviousPaperAiPdfGenerator: React.FC<Props> = ({
             </span>
           </button>
         </div>
+        )}
       </div>
 
       {/* SHARED PASTE TEXT -> EXACT JSON PREVIEW & SEQUENTIAL STAGING UPLOAD PANEL (Question Bank & Previous Year Papers) */}
@@ -1557,12 +1763,15 @@ export const PreviousPaperAiPdfGenerator: React.FC<Props> = ({
             {[
               { label: 'Expected Source Qs', value: activeJob.expectedQuestions, color: '#94a3b8' },
               { label: 'Identified in Source', value: activeJob.identifiedQuestions, color: '#38bdf8' },
-              { label: 'Extracted MCQs', value: activeJob.extractedCount, color: '#e2e8f0' },
-              { label: 'Converted 4-Opt MCQs', value: activeJob.convertedMcqCount, color: '#34d399' },
-              { label: 'Answer Verified', value: activeJob.verifiedCount, color: '#4ade80' },
-              { label: 'Needs Manual Review', value: activeJob.needsReviewCount, color: '#fbbf24' },
-              { label: 'Duplicates Flagged', value: activeJob.duplicateCount, color: '#c084fc' },
-              { label: 'Missing / Failed', value: activeJob.missingCount, color: activeJob.missingCount > 0 ? '#f87171' : '#64748b' },
+              { label: 'Extracted MCQs', value: questions.length > 0 ? liveCounts.extractedCount : activeJob.extractedCount, color: '#e2e8f0' },
+              { label: 'Converted 4-Opt MCQs', value: questions.length > 0 ? liveCounts.convertedMcqCount : activeJob.convertedMcqCount, color: '#34d399' },
+              { label: 'Answer Verified', value: questions.length > 0 ? verifiedCount : activeJob.verifiedCount, color: '#4ade80' },
+              { label: 'Approved', value: questions.length > 0 ? approvedCount : (activeJob.approvedCount ?? 0), color: '#22c55e' },
+              { label: 'Needs Manual Review', value: questions.length > 0 ? needsReviewCount : activeJob.needsReviewCount, color: '#fbbf24' },
+              { label: 'Duplicates Flagged', value: questions.length > 0 ? dupCount : activeJob.duplicateCount, color: '#c084fc' },
+              { label: 'Missing Answers', value: questions.length > 0 ? missingAnswerCount : (activeJob.missingAnswerCount ?? 0), color: missingAnswerCount > 0 ? '#f87171' : '#64748b' },
+              { label: 'Rejected', value: questions.length > 0 ? rejectedCount : (activeJob.rejectedCount ?? 0), color: rejectedCount > 0 ? '#fb7185' : '#64748b' },
+              { label: 'Missing / Failed', value: liveCounts.missingFailedCount, color: liveCounts.missingFailedCount > 0 ? '#f87171' : '#64748b' },
             ].map((m) => (
               <div key={m.label} className="pypm-preview-stat">
                 <div style={{ fontSize: '0.7rem', color: '#94a3b8' }}>{m.label}</div>
@@ -1671,278 +1880,174 @@ export const PreviousPaperAiPdfGenerator: React.FC<Props> = ({
         </div>
       )}
 
-      {/* SECTION 4: ADMIN PREVIEW INTERFACE & STAGING / PUBLISHING CONTROLS */}
+      {/* SECTION 4: ADMIN PREVIEW INTERFACE & STAGING CONTROLS */}
       {questions.length > 0 && (
         <div className="pypm-card">
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.65rem' }}>
-            <h3 className="pypm-section-heading" style={{ margin: 0, borderBottom: 'none', paddingBottom: 0 }}>
-              <CheckCircle2 size={18} />
-              <span>Admin MCQ Preview &amp; Verification ({questions.length} Questions)</span>
-            </h3>
-            <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}>
-              <button type="button" className="pypm-btn pypm-btn-purple pypm-btn-sm" onClick={approveAllVerified}>
-                <CheckSquare size={14} /> Approve All Verified ({verifiedCount})
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.75rem' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', flexWrap: 'wrap' }}>
+              <h3 className="pypm-section-heading" style={{ margin: 0, borderBottom: 'none', paddingBottom: 0 }}>
+                <CheckCircle2 size={18} />
+                <span>Admin MCQ Preview &amp; Verification ({questions.length} Questions)</span>
+              </h3>
+              <span
+                style={{
+                  fontSize: '0.74rem',
+                  fontWeight: 700,
+                  padding: '0.2rem 0.6rem',
+                  borderRadius: '999px',
+                  background: approvedCount > 0 ? 'rgba(34,197,94,0.2)' : 'rgba(148,163,184,0.16)',
+                  color: approvedCount > 0 ? '#4ade80' : '#cbd5e1',
+                  border: `1px solid ${approvedCount > 0 ? 'rgba(74,222,128,0.4)' : 'rgba(148,163,184,0.25)'}`,
+                }}
+              >
+                {approvedCount} / {questions.length} Approved
+              </span>
+            </div>
+            <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className="pypm-btn pypm-btn-purple pypm-btn-sm"
+                disabled={approvingAll || savingStaging}
+                onClick={() => void handleApproveAllQuestions()}
+              >
+                {approvingAll ? <Loader2 size={14} className="pypm-spin" /> : <CheckSquare size={14} />}
+                <span>Approve All Questions</span>
               </button>
               <button
                 type="button"
                 className="pypm-btn pypm-btn-green pypm-btn-sm"
-                disabled={savingStaging}
-                onClick={() => void handleSaveToStaging('verified')}
+                disabled={savingStaging || approvingAll || approvedCount === 0}
+                onClick={() => void handleSaveApprovedToStaging()}
               >
                 {savingStaging ? <Loader2 size={14} className="pypm-spin" /> : <Save size={14} />}
-                <span>{isQuestionBank ? 'Save Approved Questions to Staging' : 'Save All Verified to Staging'}</span>
+                <span>Save Approved Questions to Staging</span>
               </button>
-              {isQuestionBank && (
-                <button
-                  type="button"
-                  className="pypm-btn pypm-btn-purple pypm-btn-sm"
-                  disabled={savingStaging}
-                  onClick={() => void handleSaveToStaging('eligible')}
-                >
-                  {savingStaging ? <Loader2 size={14} className="pypm-spin" /> : <Save size={14} />}
-                  <span>Save All Eligible Questions to Staging</span>
-                </button>
-              )}
-              <button
-                type="button"
-                className="pypm-btn pypm-btn-secondary pypm-btn-sm"
-                disabled={savingStaging || selectedIds.size === 0}
-                onClick={() => void handleSaveToStaging('selected')}
-              >
-                <Save size={14} /> Save Selected ({selectedIds.size}) to Staging
-              </button>
-              {!isQuestionBank && savedStagingPaperId && (
-                <>
-                  <button
-                    type="button"
-                    className="pypm-btn pypm-btn-secondary pypm-btn-sm"
-                    onClick={() => onSavedToStaging?.(savedStagingPaperId, questions.length)}
-                  >
-                    <Eye size={14} /> Preview Staging Questions
-                  </button>
-                  <button
-                    type="button"
-                    className="pypm-btn pypm-btn-emerald pypm-btn-sm"
-                    disabled={publishingStaging}
-                    onClick={() => void handlePublishApprovedPaper()}
-                  >
-                    {publishingStaging ? <Loader2 size={14} className="pypm-spin" /> : <Send size={14} />}
-                    <span>Publish Approved Questions</span>
-                  </button>
-                </>
-              )}
-              {isQuestionBank && savedQbQuestionIds.length > 0 && (
-                <>
-                  {onViewInQuestionBank && (
-                    <button
-                      type="button"
-                      className="pypm-btn pypm-btn-secondary pypm-btn-sm"
-                      onClick={onViewInQuestionBank}
-                    >
-                      <Eye size={14} /> View in Question Bank (Staging)
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    className="pypm-btn pypm-btn-emerald pypm-btn-sm"
-                    disabled={publishingStaging}
-                    onClick={() => void handlePublishApprovedPaper()}
-                  >
-                    {publishingStaging ? <Loader2 size={14} className="pypm-spin" /> : <Send size={14} />}
-                    <span>Publish Approved Questions ({savedQbQuestionIds.length})</span>
-                  </button>
-                </>
-              )}
             </div>
           </div>
 
-          <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}>
-            {[
-              { id: 'all', label: `View All Questions (${questions.length})` },
-              { id: 'verified', label: `Verified (${verifiedCount})` },
-              { id: 'needs_review', label: `Needs Review (${needsReviewCount})` },
-              { id: 'duplicates', label: `Duplicates (${dupCount})` },
-              { id: 'missing_answer', label: `Missing Answers (${questions.filter((q) => q.verificationStatus === 'ANSWER_MISSING').length})` },
-            ].map((f) => (
-              <button
-                key={f.id}
-                type="button"
-                className={`pypm-btn pypm-btn-sm ${reviewFilter === f.id ? 'pypm-btn-purple' : 'pypm-btn-secondary'}`}
-                onClick={() => {
-                  setReviewFilter(f.id as any)
-                  setReviewPage(1)
-                }}
-              >
-                {f.label}
-              </button>
-            ))}
-          </div>
+          {previewNotice && (
+            <div
+              style={{
+                padding: '0.65rem 0.85rem',
+                borderRadius: '10px',
+                fontSize: '0.8rem',
+                fontWeight: 600,
+                display: 'flex',
+                alignItems: 'center',
+                gap: '0.45rem',
+                background: previewNotice.type === 'success' ? 'rgba(16,185,129,0.16)' : 'rgba(239,68,68,0.16)',
+                border: `1px solid ${previewNotice.type === 'success' ? 'rgba(52,211,153,0.4)' : 'rgba(248,113,113,0.45)'}`,
+                color: previewNotice.type === 'success' ? '#6ee7b7' : '#fca5a5',
+              }}
+            >
+              {previewNotice.type === 'success' ? <CheckCircle2 size={15} /> : <XCircle size={15} />}
+              <span>{previewNotice.text}</span>
+            </div>
+          )}
 
           <div style={{ display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
-            {paginatedQuestions.map(({ q, idx }) => (
-              <div
-                key={q.clientId}
-                style={{
-                  padding: '0.95rem 1.05rem',
-                  borderRadius: '13px',
-                  background: 'rgba(15,23,42,0.78)',
-                  border: `1px solid ${q.isApproved ? 'rgba(52,211,153,0.45)' : q.needsReview ? 'rgba(251,191,36,0.4)' : 'rgba(148,163,184,0.22)'}`,
-                  display: 'flex',
-                  flexDirection: 'column',
-                  gap: '0.6rem',
-                }}
-              >
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap', fontSize: '0.76rem' }}>
-                    <input
-                      type="checkbox"
-                      className="pypm-checkbox"
-                      checked={selectedIds.has(q.clientId)}
-                      onChange={() =>
-                        setSelectedIds((prev) => {
-                          const next = new Set(prev)
-                          if (next.has(q.clientId)) next.delete(q.clientId)
-                          else next.add(q.clientId)
-                          return next
-                        })
-                      }
-                    />
-                    <strong style={{ color: '#fde047' }}>{q.sourceQuestionId} (#{q.originalQuestionNumber})</strong>
-                    <span
-                      style={{
-                        padding: '0.15rem 0.5rem',
-                        borderRadius: '999px',
-                        fontWeight: 700,
-                        background: q.verificationStatus === 'VERIFIED' || q.verificationStatus === 'ORIGINAL_KEY_ONLY' ? 'rgba(16,185,129,0.2)' : 'rgba(245,158,11,0.2)',
-                        color: q.verificationStatus === 'VERIFIED' || q.verificationStatus === 'ORIGINAL_KEY_ONLY' ? '#34d399' : '#fbbf24',
-                      }}
-                    >
-                      {q.verificationStatus}
-                    </span>
-                    <span style={{ color: '#7dd3fc' }}>{q.subject}</span>
-                    {q.isApproved && <span style={{ color: '#4ade80', fontWeight: 700 }}>APPROVED</span>}
-                    {q.isDuplicate && <span style={{ color: '#f87171', fontWeight: 700 }}>DUPLICATE</span>}
-                  </div>
-                  <div style={{ display: 'inline-flex', gap: '0.35rem' }}>
-                    <button
-                      type="button"
-                      className={`pypm-btn pypm-btn-sm ${q.isApproved ? 'pypm-btn-green' : 'pypm-btn-secondary'}`}
-                      onClick={() => updateQuestion(idx, { isApproved: true, needsReview: false })}
-                    >
-                      <CheckCircle2 size={12} /> Approve
-                    </button>
-                    <button
-                      type="button"
-                      className="pypm-btn pypm-btn-orange pypm-btn-sm"
-                      onClick={() => updateQuestion(idx, { isApproved: false, needsReview: true })}
-                    >
-                      <XCircle size={12} /> Reject
-                    </button>
-                    <button
-                      type="button"
-                      className="pypm-btn pypm-btn-secondary pypm-btn-sm"
-                      onClick={() => setExpandedSourceId(expandedSourceId === q.clientId ? null : q.clientId)}
-                    >
-                      <Eye size={12} /> Source
-                    </button>
-                    <button
-                      type="button"
-                      className="pypm-btn pypm-btn-danger pypm-btn-sm"
-                      onClick={() => deleteQuestion(q.clientId)}
-                      title="Delete Question"
-                    >
-                      <Trash2 size={12} />
-                    </button>
-                  </div>
-                </div>
-
-                {q.issues.length > 0 && (
-                  <div style={{ fontSize: '0.75rem', color: '#fcd34d', display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
-                    <AlertTriangle size={13} /> {q.issues.join(' · ')}
-                  </div>
-                )}
-
-                {expandedSourceId === q.clientId && (
-                  <pre
-                    style={{
-                      margin: 0,
-                      padding: '0.65rem',
-                      borderRadius: '8px',
-                      background: 'rgba(2,6,23,0.85)',
-                      color: '#94a3b8',
-                      fontSize: '0.74rem',
-                      whiteSpace: 'pre-wrap',
-                    }}
-                  >
-                    {q.rawSourceText}
-                  </pre>
-                )}
-
-                <textarea
-                  rows={2}
-                  className="pypm-input"
-                  value={q.questionText}
-                  onChange={(e) => updateQuestion(idx, { questionText: e.target.value })}
-                />
-
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '0.45rem' }}>
-                  {(['optionA', 'optionB', 'optionC', 'optionD'] as const).map((optKey, oIdx) => (
-                    <div key={optKey} style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
-                      <input
-                        type="radio"
-                        name={`gem-ans-${q.clientId}`}
-                        checked={q.correctAnswer === oIdx}
-                        onChange={() =>
-                          updateQuestion(idx, {
-                            correctAnswer: oIdx,
-                            verifiedAnswer: oIdx,
-                            verificationStatus: 'VERIFIED',
-                            needsReview: false,
-                          })
-                        }
-                      />
-                      <strong style={{ color: q.correctAnswer === oIdx ? '#34d399' : '#94a3b8', fontSize: '0.78rem' }}>
-                        {String.fromCharCode(65 + oIdx)})
-                      </strong>
-                      <input
-                        type="text"
-                        className="pypm-input"
-                        value={q[optKey]}
-                        onChange={(e) => updateQuestion(idx, { [optKey]: e.target.value })}
-                      />
+            {paginatedQuestions.map(({ q, idx }) => {
+              const isApproved = normalizeQuestionStatus(q) === 'APPROVED' || q.isApproved
+              return (
+                <div
+                  key={q.clientId}
+                  style={{
+                    padding: '0.95rem 1.05rem',
+                    borderRadius: '13px',
+                    background: 'rgba(15,23,42,0.78)',
+                    border: `1px solid ${isApproved ? 'rgba(52,211,153,0.45)' : 'rgba(148,163,184,0.22)'}`,
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: '0.6rem',
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap', fontSize: '0.76rem' }}>
+                      <strong style={{ color: '#fde047' }}>{q.sourceQuestionId} (#{q.originalQuestionNumber})</strong>
+                      <span
+                        style={{
+                          padding: '0.15rem 0.5rem',
+                          borderRadius: '999px',
+                          fontWeight: 700,
+                          background: isApproved ? 'rgba(34,197,94,0.22)' : 'rgba(245,158,11,0.18)',
+                          color: isApproved ? '#4ade80' : '#fbbf24',
+                        }}
+                      >
+                        {isApproved ? 'APPROVED' : 'PENDING APPROVAL'}
+                      </span>
+                      <span style={{ color: '#7dd3fc' }}>{q.subject}</span>
+                      {stagedClientIds.has(q.clientId) && (
+                        <span style={{ color: '#38bdf8', fontWeight: 700 }}>STAGED</span>
+                      )}
                     </div>
-                  ))}
-                </div>
+                  </div>
 
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 2fr', gap: '0.5rem' }}>
-                  <select className="pypm-input" value={q.subject} onChange={(e) => updateQuestion(idx, { subject: e.target.value })}>
-                    {CANONICAL_SUBJECTS.map((s) => (
-                      <option key={s} value={s}>{s}</option>
+                  <textarea
+                    rows={2}
+                    className="pypm-input"
+                    value={q.questionText}
+                    onChange={(e) => updateQuestion(idx, { questionText: e.target.value })}
+                  />
+
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '0.45rem' }}>
+                    {(['optionA', 'optionB', 'optionC', 'optionD'] as const).map((optKey, oIdx) => (
+                      <div key={optKey} style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
+                        <input
+                          type="radio"
+                          name={`gem-ans-${q.clientId}`}
+                          checked={q.correctAnswer === oIdx}
+                          onChange={() =>
+                            updateQuestion(idx, {
+                              correctAnswer: oIdx,
+                              verifiedAnswer: oIdx,
+                              verificationStatus: isApproved ? 'APPROVED' : 'VERIFIED',
+                              needsReview: false,
+                            })
+                          }
+                        />
+                        <strong style={{ color: q.correctAnswer === oIdx ? '#34d399' : '#94a3b8', fontSize: '0.78rem' }}>
+                          {String.fromCharCode(65 + oIdx)})
+                        </strong>
+                        <input
+                          type="text"
+                          className="pypm-input"
+                          value={q[optKey]}
+                          onChange={(e) => updateQuestion(idx, { [optKey]: e.target.value })}
+                        />
+                      </div>
                     ))}
-                  </select>
-                  <input
-                    type="text"
-                    className="pypm-input"
-                    value={q.topic}
-                    onChange={(e) => updateQuestion(idx, { topic: e.target.value })}
-                    placeholder="Topic..."
-                  />
-                  <input
-                    type="text"
-                    className="pypm-input"
-                    value={q.explanation}
-                    onChange={(e) => updateQuestion(idx, { explanation: e.target.value })}
-                    placeholder="Explanation..."
-                  />
+                  </div>
+
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 2fr', gap: '0.5rem' }}>
+                    <select className="pypm-input" value={q.subject} onChange={(e) => updateQuestion(idx, { subject: e.target.value })}>
+                      {CANONICAL_SUBJECTS.map((s) => (
+                        <option key={s} value={s}>{s}</option>
+                      ))}
+                    </select>
+                    <input
+                      type="text"
+                      className="pypm-input"
+                      value={q.topic}
+                      onChange={(e) => updateQuestion(idx, { topic: e.target.value })}
+                      placeholder="Topic..."
+                    />
+                    <input
+                      type="text"
+                      className="pypm-input"
+                      value={q.explanation}
+                      onChange={(e) => updateQuestion(idx, { explanation: e.target.value })}
+                      placeholder="Explanation..."
+                    />
+                  </div>
                 </div>
-              </div>
-            ))}
+              )
+            })}
           </div>
 
           {totalPages > 1 && (
             <div className="pypm-pagination-bar">
               <span>
-                Page <strong>{safePage}</strong> of <strong>{totalPages}</strong> (<strong>{filteredQuestions.length}</strong> questions)
+                Page <strong>{safePage}</strong> of <strong>{totalPages}</strong> (<strong>{allPreviewQuestions.length}</strong> questions)
               </span>
               <div style={{ display: 'inline-flex', gap: '0.45rem' }}>
                 <button

@@ -240,6 +240,8 @@ const MCQPractice = () => {
     units: [],
     lessons: [],
   })
+  const [facetsError, setFacetsError] = useState<string | null>(null)
+  const [facetsLoading, setFacetsLoading] = useState<boolean>(false)
 
   useEffect(() => {
     setSelectedGroup(urlGroup || 'group1')
@@ -270,7 +272,12 @@ const MCQPractice = () => {
   // Fetch live syllabus facets (Group -> Subject -> Standard -> Unit -> Lesson) across Study Materials + Main Practice
   useEffect(() => {
     let isMounted = true
+    const controller = new AbortController()
     const fetchFacets = async () => {
+      if (isMounted) {
+        setFacetsLoading(true)
+        setFacetsError(null)
+      }
       try {
         const params = new URLSearchParams()
         if (selectedGroup) params.set('category', selectedGroup)
@@ -281,28 +288,45 @@ const MCQPractice = () => {
         const facetClassId = urlClassId ?? selectedStandardId
         if (facetClassId) params.set('classId', facetClassId.toString())
         if (activeUnitFilter) params.set('unitId', activeUnitFilter.toString())
+        if (urlTopic && urlTopic.trim()) params.set('topic', urlTopic.trim())
 
-        const res = await apiFetch(`/api/questions/syllabus-facets?${params.toString()}`)
-        if (!res.ok) return
+        const res = await apiFetch(`/api/questions/syllabus-facets?${params.toString()}`, {
+          signal: controller.signal,
+        })
+        if (!res.ok) {
+          throw new Error(`Failed to load live question counts (HTTP ${res.status})`)
+        }
         const data = await res.json()
         if (isMounted && data?.status === 'success') {
           setSyllabusFacets({
-            totalQuestions: data.totalQuestions || 0,
+            totalQuestions: Number(data.totalQuestions || 0),
             subjects: Array.isArray(data.subjects) ? data.subjects : [],
             standards: Array.isArray(data.standards) ? data.standards : [],
             units: Array.isArray(data.units) ? data.units : [],
             lessons: Array.isArray(data.lessons) ? data.lessons : [],
           })
+          setFacetsError(null)
+        } else if (isMounted) {
+          throw new Error(data?.message || 'Unable to load live question counts')
         }
-      } catch (err) {
+      } catch (err: any) {
+        if (err?.name === 'AbortError' || controller.signal.aborted) return
         console.warn('[MCQPractice] Failed to fetch syllabus facets:', err)
+        if (isMounted) {
+          setFacetsError(err?.message || 'Unable to sync live question counts right now.')
+        }
+      } finally {
+        if (isMounted) {
+          setFacetsLoading(false)
+        }
       }
     }
     fetchFacets()
     return () => {
       isMounted = false
+      controller.abort()
     }
-  }, [selectedGroup, urlSubjectId, selectedSubjectId, urlClassId, selectedStandardId, activeUnitFilter])
+  }, [selectedGroup, urlSubjectId, selectedSubjectId, urlClassId, selectedStandardId, activeUnitFilter, urlTopic, syllabusRefreshTick])
 
   // Fetch directly from PostgreSQL Questions API ONLY when a specific Lesson (or Mock Test) is selected
   useEffect(() => {
@@ -455,11 +479,19 @@ const MCQPractice = () => {
     return unsubscribe
   }, [])
 
-  // Subscribe to student sync events to refresh progress live
+  // Subscribe to student sync events & tab focus to refresh both counts and progress live
   useEffect(() => {
-    return subscribeStudentSync(() => {
+    const triggerRefresh = () => {
+      setSyllabusRefreshTick((t) => t + 1)
       setProgressRefreshTick((t) => t + 1)
-    })
+    }
+    const unsubSync = subscribeStudentSync(triggerRefresh)
+    const onFocus = () => triggerRefresh()
+    window.addEventListener('focus', onFocus)
+    return () => {
+      unsubSync()
+      window.removeEventListener('focus', onFocus)
+    }
   }, [])
 
   // Fetch authenticated student's Unit & Lesson progress from PostgreSQL
@@ -702,6 +734,7 @@ const MCQPractice = () => {
     questionLang === 'ta' && questionItem ? translations[Number(questionItem.id)] : undefined
   const displayedQuestion = activeTranslation?.question || questionItem?.question || ''
   const displayedOptions = activeTranslation?.options || questionItem?.options || []
+  const displayedExplanation = activeTranslation?.explanation || questionItem?.explanation || ''
 
   const resetQuizState = () => {
     setCurrentQuestion(0)
@@ -1287,6 +1320,43 @@ const MCQPractice = () => {
         {/* UNIFIED SINGLE-PAGE SELECTION (Desktop/Tablet) & MULTI-PAGE STEP SELECTION (Mobile <= 767px) */}
         {currentView === 'browse' && (
           <div className="hierarchy-navigator">
+            {facetsError && (
+              <div
+                className="glass"
+                role="alert"
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: '0.75rem',
+                  padding: '0.65rem 1rem',
+                  marginBottom: '0.85rem',
+                  borderRadius: '12px',
+                  border: '1px solid rgba(248, 113, 113, 0.35)',
+                  background: 'rgba(127, 29, 29, 0.2)',
+                  color: '#fecaca',
+                  fontSize: '0.85rem',
+                }}
+              >
+                <span>{facetsError}</span>
+                <button
+                  type="button"
+                  onClick={() => setSyllabusRefreshTick((t) => t + 1)}
+                  style={{
+                    padding: '0.3rem 0.7rem',
+                    borderRadius: '8px',
+                    border: '1px solid rgba(254, 202, 202, 0.35)',
+                    background: 'rgba(255,255,255,0.08)',
+                    color: '#fff',
+                    cursor: 'pointer',
+                    fontSize: '0.78rem',
+                    fontWeight: 600,
+                  }}
+                >
+                  Retry
+                </button>
+              </div>
+            )}
             {/* Mobile-only Back to Standards button on dedicated Unit Selection page */}
             {isMobile && Boolean(urlClassId) && (
               <div className="page-step-back-row">
@@ -1340,7 +1410,7 @@ const MCQPractice = () => {
                         <span className="compact-subject-title">{sub.name}</span>
                       </div>
                       <span className={`compact-count-badge ${sub.questionCount > 0 ? 'has-qs' : ''}`}>
-                        {sub.questionCount} Qs
+                        {facetsLoading && sub.questionCount === 0 ? '…' : `${sub.questionCount} Qs`}
                       </span>
                     </button>
                   )
@@ -1700,7 +1770,7 @@ const MCQPractice = () => {
 
                 <div className="mcq-header-controls-row">
                   {filteredQuestions.length > 0 && (
-                    <div className="mcq-lang-switch glass" role="group" aria-label="Question language">
+                    <div className="mcq-lang-switch glass" role="group" aria-label="Question language" data-no-translate="true">
                       <Languages size={14} className="mcq-lang-icon" />
                       <button
                         type="button"
@@ -1912,12 +1982,13 @@ const MCQPractice = () => {
                     )}
                   </div>
 
-                  <h2 className="pyp-q-text">{displayedQuestion}</h2>
+                  <h2 className="pyp-q-text" data-no-translate="true">{displayedQuestion}</h2>
 
                   <div
                     className="pyp-options-list"
                     role="radiogroup"
                     aria-label={`Question ${activeQuestionIndex + 1} options`}
+                    data-no-translate="true"
                   >
                     {displayedOptions.map((option, index) => {
                       const currentSelected = userAnswers[activeQuestionIndex]?.selected ?? selectedAnswer
@@ -1957,6 +2028,13 @@ const MCQPractice = () => {
                       )
                     })}
                   </div>
+
+                  {/* Review Mode Explanation */}
+                  {isReviewMode && displayedExplanation && (
+                    <div className="pyp-review-explanation" style={{ marginTop: '1rem' }} data-no-translate="true">
+                      <strong>{questionLang === 'ta' ? 'விளக்கம்:' : 'Explanation:'}</strong> {displayedExplanation}
+                    </div>
+                  )}
 
                   {/* Examination Controls */}
                   <div className="pyp-q-controls">

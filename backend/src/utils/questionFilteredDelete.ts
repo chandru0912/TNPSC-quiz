@@ -12,6 +12,10 @@
  */
 
 import { PoolClient } from 'pg';
+import {
+  ensureQuestionProtectionSchema,
+  snapshotAndSoftDeleteQuestions,
+} from '../services/questionDeletionProtectionService';
 
 export type CanonicalTnpscGroupKey = 'group1' | 'group2a' | 'group4';
 
@@ -159,11 +163,11 @@ export interface BuiltFilteredQuery {
  * Builds a strictly parameterized SQL WHERE clause matching the active Question Bank filters.
  */
 export function buildFilteredQuestionsWhere(
-  targetSystem: 'study_materials' | 'main_practice',
+  targetSystem: 'study_materials' | 'main_practice' | 'all',
   group: ResolvedGroupSpec,
   params: FilteredDeleteRequestParams
 ): BuiltFilteredQuery {
-  const conditions: string[] = [];
+  const conditions: string[] = ['deleted_at IS NULL'];
   const values: any[] = [];
   let paramIndex = 1;
   const activeFilters: Record<string, string> = {
@@ -173,9 +177,10 @@ export function buildFilteredQuestionsWhere(
   // 1. Target system isolation
   if (targetSystem === 'study_materials') {
     conditions.push(`target_system = 'study_materials'`);
-  } else {
+  } else if (targetSystem === 'main_practice') {
     conditions.push(`(target_system = 'main_practice' OR target_system IS NULL)`);
   }
+  // When targetSystem === 'all', match across all target systems in Question Bank
 
   // 2. Mandatory TNPSC Group isolation (when single_group)
   let groupAliasParamIndex: number | null = null;
@@ -333,7 +338,7 @@ function classifyRowGroup(cat: string, eg: string): CanonicalTnpscGroupKey | 'ot
  */
 export async function previewSafeFilteredDelete(
   client: PoolClient,
-  targetSystem: 'study_materials' | 'main_practice',
+  targetSystem: 'study_materials' | 'main_practice' | 'all',
   params: FilteredDeleteRequestParams
 ): Promise<
   | {
@@ -347,6 +352,7 @@ export async function previewSafeFilteredDelete(
     }
   | { ok: false; statusCode: number; message: string }
 > {
+  await ensureQuestionProtectionSchema();
   const resolved = validateAndResolveDeleteGroup(params, { isExecution: false });
   if (!resolved.ok) return resolved;
 
@@ -393,12 +399,13 @@ export async function previewSafeFilteredDelete(
  */
 export async function executeSafeFilteredDelete(
   client: PoolClient,
-  targetSystem: 'study_materials' | 'main_practice',
+  targetSystem: 'study_materials' | 'main_practice' | 'all',
   params: FilteredDeleteRequestParams
 ): Promise<
   | {
       ok: true;
       deletedCount: number;
+      auditLogId: number | null;
       groupKey: CanonicalTnpscGroupKey | 'all';
       groupLabel: string;
       mode: 'single_group' | 'all_groups';
@@ -406,6 +413,7 @@ export async function executeSafeFilteredDelete(
     }
   | { ok: false; statusCode: number; message: string }
 > {
+  await ensureQuestionProtectionSchema();
   const resolved = validateAndResolveDeleteGroup(params, { isExecution: true });
   if (!resolved.ok) return resolved;
 
@@ -426,13 +434,10 @@ export async function executeSafeFilteredDelete(
     );
 
     if (lockedRes.rows.length === 0) {
-      await client.query('COMMIT');
+      await client.query('ROLLBACK');
       return {
-        ok: true,
-        deletedCount: 0,
-        groupKey: resolved.group.groupKey,
-        groupLabel: resolved.group.groupLabel,
-        mode: resolved.group.mode,
+        ok: false,
+        statusCode: 404,
         message: `No matching ${resolved.group.groupLabel} questions found to delete.`,
       };
     }
@@ -459,24 +464,14 @@ export async function executeSafeFilteredDelete(
 
     const lockedIds: number[] = lockedRes.rows.map((r: any) => Number(r.id));
 
-    // 3. Execute strictly scoped DELETE on the exact locked IDs (+ redundant group SQL guard)
-    let deleteResult;
-    if (resolved.group.mode === 'single_group') {
-      deleteResult = await client.query(
-        `DELETE FROM questions
-         WHERE id = ANY($1::int[])
-           AND (LOWER(TRIM(COALESCE(category, ''))) = ANY($2::text[]) OR LOWER(TRIM(COALESCE(exam_group_id, ''))) = ANY($2::text[]))
-         RETURNING id`,
-        [lockedIds, resolved.group.dbAliases]
-      );
-    } else {
-      deleteResult = await client.query(
-        `DELETE FROM questions
-         WHERE id = ANY($1::int[])
-         RETURNING id`,
-        [lockedIds]
-      );
-    }
+    // 3. Execute reversible audited soft-delete on the exact locked IDs (full JSONB snapshot saved first)
+    await ensureQuestionProtectionSchema();
+    const softDel = await snapshotAndSoftDeleteQuestions(client, lockedIds, {
+      actionType: 'filtered_delete',
+      deletedBy: String((params as any)?.deletedBy || 'admin'),
+      reason: `Delete All Filtered (${resolved.group.groupLabel})`,
+    });
+    const deleteResult = { rowCount: softDel.deletedCount };
 
     if ((deleteResult.rowCount ?? 0) !== lockedIds.length) {
       await client.query('ROLLBACK');
@@ -492,13 +487,11 @@ export async function executeSafeFilteredDelete(
     return {
       ok: true,
       deletedCount: deleteResult.rowCount ?? 0,
+      auditLogId: softDel.auditLogId,
       groupKey: resolved.group.groupKey,
       groupLabel: resolved.group.groupLabel,
       mode: resolved.group.mode,
-      message:
-        resolved.group.mode === 'single_group'
-          ? `Deleted ${deleteResult.rowCount} ${resolved.group.groupLabel} question(s). Other TNPSC Groups were untouched.`
-          : `Deleted ${deleteResult.rowCount} question(s) across All TNPSC Groups.`,
+      message: `${deleteResult.rowCount ?? 0} question${(deleteResult.rowCount ?? 0) === 1 ? '' : 's'} successfully deleted.`,
     };
   } catch (err) {
     await client.query('ROLLBACK').catch(() => {});

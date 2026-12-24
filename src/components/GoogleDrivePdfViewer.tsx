@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   X,
   FileText,
@@ -10,7 +10,7 @@ import {
   AlertCircle,
   RotateCcw,
 } from 'lucide-react';
-import { getAuthenticatedApiUrl } from '../utils/api';
+import { fetchVerifiedPdfBlob, downloadVerifiedPdf } from '../utils/pdfViewerHelper';
 import { useScrollLock } from '../hooks/useScrollLock';
 import './GoogleDrivePdfViewer.css';
 
@@ -60,19 +60,75 @@ export const GoogleDrivePdfViewer: React.FC<GoogleDrivePdfViewerProps> = ({
   useScrollLock(isOpen);
 
   const [isLoading, setIsLoading] = useState<boolean>(true);
-  const [hasError, setHasError] = useState<boolean>(false);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [blobUrl, setBlobUrl] = useState<string | null>(null);
+  const [resolvedFileName, setResolvedFileName] = useState<string>('textbook.pdf');
+  const [downloading, setDownloading] = useState<boolean>(false);
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
+  const [retryCount, setRetryCount] = useState<number>(0);
+  const activeObjectUrlRef = useRef<string | null>(null);
+
+  const rawViewUrl = material ? (material.viewUrl || `/api/drive/view/${material.id}`) : '';
+  const rawDownloadUrl = material ? (material.downloadUrl || rawViewUrl) : '';
+
+  const revokeActiveBlobUrl = useCallback(() => {
+    if (activeObjectUrlRef.current) {
+      URL.revokeObjectURL(activeObjectUrlRef.current);
+      activeObjectUrlRef.current = null;
+    }
+  }, []);
 
   useEffect(() => {
+    if (!isOpen || !material || !rawViewUrl) {
+      revokeActiveBlobUrl();
+      setBlobUrl(null);
+      setIsLoading(false);
+      setErrorMessage(null);
+      return;
+    }
+
+    const controller = new AbortController();
+    let cancelled = false;
+
+    revokeActiveBlobUrl();
+    setBlobUrl(null);
+    setErrorMessage(null);
     setIsLoading(true);
-    setHasError(false);
-  }, [material?.id, material?.viewUrl]);
+
+    void (async () => {
+      try {
+        const res = await fetchVerifiedPdfBlob(rawViewUrl, {
+          signal: controller.signal,
+          fallbackFileName: material.fileName,
+          timeoutMs: 120_000,
+        });
+        if (cancelled) {
+          URL.revokeObjectURL(res.objectUrl);
+          return;
+        }
+        activeObjectUrlRef.current = res.objectUrl;
+        setResolvedFileName(res.fileName);
+        setBlobUrl(res.objectUrl);
+        setIsLoading(false);
+      } catch (err: any) {
+        if (cancelled || err?.name === 'AbortError' || controller.signal.aborted) {
+          return;
+        }
+        setErrorMessage(
+          err?.message || 'Failed to stream PDF from Google Drive. Please retry.'
+        );
+        setIsLoading(false);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+      revokeActiveBlobUrl();
+    };
+  }, [isOpen, material?.id, rawViewUrl, material?.fileName, retryCount, revokeActiveBlobUrl]);
 
   if (!isOpen || !material) return null;
-
-  const rawViewUrl = material.viewUrl || `/api/drive/view/${material.id}`;
-  const fullPdfUrl = getAuthenticatedApiUrl(rawViewUrl);
-  const fullDownloadUrl = getAuthenticatedApiUrl(material.downloadUrl || rawViewUrl);
 
   const formatFileSize = (bytes?: number): string => {
     if (!bytes) return '';
@@ -83,6 +139,32 @@ export const GoogleDrivePdfViewer: React.FC<GoogleDrivePdfViewerProps> = ({
 
   const toggleFullscreen = () => {
     setIsFullscreen(!isFullscreen);
+  };
+
+  const handleOpenInTab = () => {
+    if (!blobUrl) return;
+    window.open(blobUrl, '_blank', 'noopener,noreferrer');
+  };
+
+  const handleDownloadPdf = async () => {
+    setDownloading(true);
+    setErrorMessage(null);
+    try {
+      if (blobUrl) {
+        const link = document.createElement('a');
+        link.href = blobUrl;
+        link.download = resolvedFileName || material.fileName || 'textbook.pdf';
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+      } else if (rawDownloadUrl) {
+        await downloadVerifiedPdf(rawDownloadUrl, material.fileName);
+      }
+    } catch (err: any) {
+      setErrorMessage(err?.message || 'Failed to download PDF file.');
+    } finally {
+      setDownloading(false);
+    }
   };
 
   return (
@@ -113,26 +195,27 @@ export const GoogleDrivePdfViewer: React.FC<GoogleDrivePdfViewerProps> = ({
           </div>
 
           <div className="gdrive-pdf-controls">
-            <a
-              href={fullPdfUrl}
-              target="_blank"
-              rel="noopener noreferrer"
+            <button
+              type="button"
+              onClick={handleOpenInTab}
+              disabled={!blobUrl || isLoading}
               className="gdrive-pdf-btn"
               title="Open PDF in new browser tab"
             >
               <ExternalLink size={14} />
               <span>Open Tab</span>
-            </a>
+            </button>
 
-            <a
-              href={fullDownloadUrl}
-              download={material.fileName}
+            <button
+              type="button"
+              onClick={() => void handleDownloadPdf()}
+              disabled={downloading || isLoading}
               className="gdrive-pdf-btn gdrive-pdf-btn-gold"
               title="Save or Download PDF"
             >
-              <Download size={14} />
-              <span>Download</span>
-            </a>
+              {downloading ? <Loader2 size={14} className="animate-spin" /> : <Download size={14} />}
+              <span>{downloading ? 'Downloading...' : 'Download'}</span>
+            </button>
 
             <button
               type="button"
@@ -156,43 +239,40 @@ export const GoogleDrivePdfViewer: React.FC<GoogleDrivePdfViewerProps> = ({
 
         {/* PDF Viewer Body */}
         <div className="gdrive-pdf-body">
-          {isLoading && !hasError && (
+          {isLoading && !errorMessage && (
             <div className="gdrive-pdf-loading">
               <Loader2 size={36} className="animate-spin" style={{ color: '#ffd700' }} />
-              <span>Streaming secure PDF from Google Drive...</span>
+              <span>Streaming verified PDF from Google Drive...</span>
             </div>
           )}
 
-          {hasError ? (
+          {errorMessage ? (
             <div className="gdrive-pdf-error-box">
               <AlertCircle size={44} />
-              <h3>Failed to stream PDF from Google Drive</h3>
-              <p>Please check your internet connection or verify Google Drive integration.</p>
+              <h3>Failed to load PDF from Google Drive</h3>
+              <p>{errorMessage}</p>
               <button
                 type="button"
                 className="gdrive-pdf-btn gdrive-pdf-btn-gold"
-                onClick={() => {
-                  setHasError(false);
-                  setIsLoading(true);
-                }}
+                onClick={() => setRetryCount((c) => c + 1)}
               >
                 <RotateCcw size={14} />
                 <span>Retry</span>
               </button>
             </div>
-          ) : (
+          ) : blobUrl ? (
             <iframe
-              key={fullPdfUrl}
-              src={`${fullPdfUrl}#toolbar=1&navpanes=1&statusbar=1&view=FitH`}
+              key={blobUrl}
+              src={`${blobUrl}#toolbar=1&navpanes=1&statusbar=1&view=FitH`}
               className="gdrive-pdf-iframe"
               title={material.fileName}
               onLoad={() => setIsLoading(false)}
               onError={() => {
                 setIsLoading(false);
-                setHasError(true);
+                setErrorMessage('Browser PDF renderer could not display this document.');
               }}
             />
-          )}
+          ) : null}
         </div>
       </div>
     </div>

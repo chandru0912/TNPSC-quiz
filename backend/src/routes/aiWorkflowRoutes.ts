@@ -16,10 +16,24 @@ import {
 import {
   fullSyllabusAutomationService,
   ALLOWED_QUESTIONS_PER_LESSON,
+  AllowedQuestionsPerLesson,
   AUTOMATION_BATCH_SIZE,
 } from '../services/fullSyllabusAutomationService';
 import { geminiQueueService } from '../services/ai/providers/gemini/geminiQueueService';
 import { getGeminiModel, getGeminiApiKey } from '../services/ai/providers/gemini/gemini.config';
+import {
+  getOllamaBaseUrl,
+  getOllamaModel,
+  isLocalOllamaEnvironmentAllowed,
+} from '../services/ai/providers/ollama/ollama.config';
+import { OllamaService } from '../services/ai/providers/ollama/ollama.service';
+import {
+  getNvidiaApiKey,
+  getNvidiaBaseUrl,
+  getNvidiaModel,
+} from '../services/ai/providers/nemotron/nemotron.config';
+import { NemotronService } from '../services/ai/providers/nemotron/nemotron.service';
+import { AIProviderConfigService } from '../services/ai/ai-provider-config.service';
 import { checkGoogleDrivePreflightHealth } from '../services/aiWorkflowTextbookResolver';
 
 const router = Router();
@@ -43,13 +57,34 @@ router.get('/stream', requireAdminAuth, async (req: Request, res: Response) => {
 
   // Send current persisted snapshots so dashboard synchronizes on connect / reconnect
   try {
-    const [activeWorkflow, activeFullSyllabusJob] = await Promise.all([
+    const [activeWorkflow, activeFullSyllabusJob, activeProviderCfg] = await Promise.all([
       aiWorkflowOrchestratorService.getLatestWorkflow().catch(() => null),
       fullSyllabusAutomationService.getLatestJob().catch(() => null),
+      AIProviderConfigService.getActiveProvider().catch(() => null),
     ]);
     if (!res.writableEnded) {
       res.write(`event: snapshot\n`);
-      res.write(`data: ${JSON.stringify({ workflow: activeWorkflow, fullSyllabusJob: activeFullSyllabusJob })}\n\n`);
+      res.write(
+        `data: ${JSON.stringify({
+          workflow: activeWorkflow,
+          fullSyllabusJob: activeFullSyllabusJob,
+          activeProvider: activeProviderCfg
+            ? {
+                provider: activeProviderCfg.provider,
+                name: activeProviderCfg.name,
+                model: activeProviderCfg.model,
+                isActive: true,
+                status: activeProviderCfg.connected ? 'CONNECTED' : 'READY',
+                endpoint:
+                  activeProviderCfg.provider === 'ollama'
+                    ? getOllamaBaseUrl()
+                    : activeProviderCfg.provider === 'nemotron'
+                    ? `${getNvidiaBaseUrl()}/chat/completions`
+                    : undefined,
+              }
+            : null,
+        })}\n\n`
+      );
     }
   } catch (err) {
     console.warn('[AI Workflow Global SSE Snapshot Warning]:', err);
@@ -90,16 +125,79 @@ router.get('/stream', requireAdminAuth, async (req: Request, res: Response) => {
  * Live Gemini Queue/Model Telemetry + Google Drive OAuth Preflight Health for the Admin Dashboard.
  */
 router.get('/health', requireAdminAuth, async (_req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Expires', '0');
   try {
-    const [driveHealth] = await Promise.all([checkGoogleDrivePreflightHealth()]);
+    const ollamaAllowed = isLocalOllamaEnvironmentAllowed();
+    const [driveHealth, ollamaStatus, nemotronStatus, activeProviderCfg] = await Promise.all([
+      checkGoogleDrivePreflightHealth(),
+      ollamaAllowed ? OllamaService.getStatus().catch(() => null) : Promise.resolve(null),
+      NemotronService.getStatus().catch(() => null),
+      AIProviderConfigService.getActiveProvider().catch(() => null),
+    ]);
     const geminiTelemetry = geminiQueueService.getTelemetry();
     return res.status(200).json({
       status: 'success',
+      activeProvider: activeProviderCfg
+        ? {
+            provider: activeProviderCfg.provider,
+            name: activeProviderCfg.name,
+            model: activeProviderCfg.model,
+            isActive: true,
+            status: activeProviderCfg.connected ? 'CONNECTED' : 'READY',
+            endpoint:
+              activeProviderCfg.provider === 'ollama'
+                ? (ollamaStatus?.endpoint || getOllamaBaseUrl())
+                : activeProviderCfg.provider === 'nemotron'
+                ? `${nemotronStatus?.baseUrl || getNvidiaBaseUrl()}/chat/completions`
+                : undefined,
+          }
+        : null,
       gemini: {
         configured: getGeminiApiKey().length > 5,
         primaryModel: getGeminiModel(),
         ...geminiTelemetry,
       },
+      nemotron: {
+        configured: Boolean(nemotronStatus?.configured || getNvidiaApiKey().length >= 16),
+        connected: Boolean(nemotronStatus?.connected),
+        status: nemotronStatus?.status || (getNvidiaApiKey().length >= 16 ? 'READY' : 'OFFLINE'),
+        model: nemotronStatus?.model || getNvidiaModel(),
+        baseUrl: nemotronStatus?.baseUrl || getNvidiaBaseUrl(),
+        endpoint: `${nemotronStatus?.baseUrl || getNvidiaBaseUrl()}/chat/completions`,
+        lastExecution: nemotronStatus?.lastExecution || null,
+        message: nemotronStatus?.connected
+          ? `Connected to NVIDIA Nemotron (${nemotronStatus.model || getNvidiaModel()})`
+          : nemotronStatus?.configured || getNvidiaApiKey().length >= 16
+          ? `NVIDIA Nemotron configured (${nemotronStatus?.model || getNvidiaModel()})`
+          : 'NVIDIA_API_KEY is not configured in backend environment.',
+      },
+      ollama: ollamaAllowed
+        ? {
+            available: true,
+            localhostOnly: true,
+            configured: Boolean(ollamaStatus?.configured),
+            connected: Boolean(ollamaStatus?.connected),
+            status: ollamaStatus?.status || 'OFFLINE',
+            endpoint: ollamaStatus?.endpoint || getOllamaBaseUrl(),
+            model: ollamaStatus?.model || getOllamaModel(),
+            installedModels: ollamaStatus?.installedModels || [],
+            message: ollamaStatus?.connected
+              ? `Connected to ${ollamaStatus.endpoint || getOllamaBaseUrl()} (${ollamaStatus.model || getOllamaModel()})`
+              : `Ollama offline or model "${ollamaStatus?.model || getOllamaModel()}" unavailable on localhost.`,
+          }
+        : {
+            available: false,
+            localhostOnly: true,
+            configured: false,
+            connected: false,
+            status: 'DISABLED',
+            endpoint: null,
+            model: null,
+            installedModels: [],
+            message: 'Ollama Local AI is restricted to localhost environments.',
+          },
       googleDrive: driveHealth,
       checkedAt: new Date().toISOString(),
     });
@@ -117,12 +215,31 @@ router.get('/health', requireAdminAuth, async (_req: Request, res: Response) => 
  * Recovers the latest workflow run state from PostgreSQL (for page refresh recovery).
  */
 router.get('/active', requireAdminAuth, async (_req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
   try {
-    const latest = await aiWorkflowOrchestratorService.getLatestWorkflow();
-    const recent = await aiWorkflowOrchestratorService.listRecentWorkflows(10);
+    const [latest, recent, activeProviderCfg] = await Promise.all([
+      aiWorkflowOrchestratorService.getLatestWorkflow(),
+      aiWorkflowOrchestratorService.listRecentWorkflows(10),
+      AIProviderConfigService.getActiveProvider().catch(() => null),
+    ]);
     return res.status(200).json({
       status: 'success',
       activeWorkflow: latest,
+      activeProvider: activeProviderCfg
+        ? {
+            provider: activeProviderCfg.provider,
+            name: activeProviderCfg.name,
+            model: activeProviderCfg.model,
+            isActive: true,
+            status: activeProviderCfg.connected ? 'CONNECTED' : 'READY',
+            endpoint:
+              activeProviderCfg.provider === 'ollama'
+                ? getOllamaBaseUrl()
+                : activeProviderCfg.provider === 'nemotron'
+                ? `${getNvidiaBaseUrl()}/chat/completions`
+                : undefined,
+          }
+        : null,
       recentWorkflows: recent.map((w) => ({
         workflowId: w.workflowId,
         status: w.status,
@@ -152,10 +269,10 @@ router.post('/start', requireAdminAuth, async (req: AuthenticatedRequest, res: R
   try {
     const body = req.body || {};
     const rawCount = body.questionCount === undefined ? 50 : Number(body.questionCount);
-    if (!Number.isFinite(rawCount) || !Number.isInteger(rawCount) || rawCount < 1 || rawCount > 200) {
+    if (!Number.isFinite(rawCount) || !Number.isInteger(rawCount) || rawCount < 1 || rawCount > 100) {
       return res.status(400).json({
         status: 'error',
-        message: 'questionCount must be an integer between 1 and 200. Maximum allowed is 200 MCQs per task.',
+        message: 'questionCount must be an integer between 1 and 100. Maximum allowed is 100 MCQs per generation request.',
       });
     }
 
@@ -182,7 +299,14 @@ router.post('/start', requireAdminAuth, async (req: AuthenticatedRequest, res: R
       language: body.language === 'tamil' ? 'tamil' : 'english',
       questionCount: rawCount,
       difficulty: body.difficulty || 'Mixed',
-      provider: body.provider || 'gemini',
+      provider:
+        body.provider === 'ollama' ||
+        body.provider === 'claude' ||
+        body.provider === 'openai' ||
+        body.provider === 'gemini' ||
+        body.provider === 'nemotron'
+          ? body.provider
+          : undefined,
       textbookId: body.textbookId ? Number(body.textbookId) : undefined,
       customText: body.customText ? String(body.customText) : undefined,
       targetSystem: body.targetSystem === 'main_practice' ? 'main_practice' : 'study_materials',
@@ -260,9 +384,9 @@ router.get('/full-syllabus/preview', requireAdminAuth, async (req: Request, res:
 
     const rawQ = req.query.questionsPerLesson;
     const questionsPerLesson =
-      rawQ !== undefined && ALLOWED_QUESTIONS_PER_LESSON.includes(Number(rawQ) as 50 | 100 | 200)
+      rawQ !== undefined && ALLOWED_QUESTIONS_PER_LESSON.includes(Number(rawQ) as AllowedQuestionsPerLesson)
         ? Number(rawQ)
-        : 50;
+        : 100;
 
     const lessons = await fullSyllabusAutomationService.resolveSyllabusLessonsFromDb(
       tnpscGroup,
@@ -301,7 +425,7 @@ router.get('/full-syllabus/preview', requireAdminAuth, async (req: Request, res:
  * 1. TNPSC Examination Group (`tnpscGroup`)
  * 2. Subject Selection (`subjectSlug`)
  * 3. Standard Selection (`standardNumber`: 6..12)
- * 4. Questions Count Per Lesson (`questionsPerLesson`: 50 | 100 | 200)
+ * 4. Questions Count Per Lesson (`questionsPerLesson`: 20 | 30 | 50 | 80 | 100)
  */
 router.post('/full-syllabus/start', requireAdminAuth, async (req: AuthenticatedRequest, res: Response) => {
   try {
@@ -334,10 +458,10 @@ router.post('/full-syllabus/start', requireAdminAuth, async (req: AuthenticatedR
     let questionsPerLesson: number | undefined;
     if (rawQ !== undefined && rawQ !== null && String(rawQ).trim() !== '') {
       const parsedQ = Number(rawQ);
-      if (!ALLOWED_QUESTIONS_PER_LESSON.includes(parsedQ as 50 | 100 | 200)) {
+      if (!ALLOWED_QUESTIONS_PER_LESSON.includes(parsedQ as AllowedQuestionsPerLesson)) {
         return res.status(400).json({
           status: 'error',
-          message: 'Questions Count Per Lesson must be 50, 100, or 200.',
+          message: 'Questions Count Per Lesson must be 20, 30, 50, 80, or 100.',
         });
       }
       questionsPerLesson = parsedQ;
@@ -354,7 +478,14 @@ router.post('/full-syllabus/start', requireAdminAuth, async (req: AuthenticatedR
         strictStandardMode: standardNumber != null,
         language: body.language === 'tamil' ? 'tamil' : body.language === 'english' ? 'english' : undefined,
         difficulty: body.difficulty || undefined,
-        provider: body.provider || undefined,
+        provider:
+          body.provider === 'ollama' ||
+          body.provider === 'claude' ||
+          body.provider === 'openai' ||
+          body.provider === 'gemini' ||
+          body.provider === 'nemotron'
+            ? body.provider
+            : undefined,
       },
       adminName
     );

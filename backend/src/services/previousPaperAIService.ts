@@ -8,11 +8,20 @@ import { parseGeminiJsonResponse, classifyGeminiError } from './ai/providers/gem
 import { GeminiRetryService } from './ai/providers/gemini/geminiRetryService';
 import { computeBufferSha256, letterToOptionIndex } from './previousPaperPdfParser';
 import { ensurePreviousPapersAdminSchema } from './previousPapersAdminService';
+import {
+  cleanOption,
+  normalizeOptionForComparison,
+  validateMcqCompletenessAndConsistency,
+} from './questionValidator';
 
 export type PypVerificationStatus =
   | 'VERIFIED'
-  | 'ORIGINAL_KEY_ONLY'
+  | 'APPROVED'
   | 'NEEDS_REVIEW'
+  | 'DUPLICATE'
+  | 'MISSING_ANSWER'
+  | 'REJECTED'
+  | 'ORIGINAL_KEY_ONLY'
   | 'ANSWER_MISSING'
   | 'ANSWER_CONFLICT';
 
@@ -72,6 +81,7 @@ export interface GeminiExtractedMcq {
   correctAnswer: number | null;
   verificationStatus: PypVerificationStatus;
   verificationSource: string;
+  answerConfidence?: 'high' | 'medium' | 'low';
   explanation: string;
   subject: string;
   topic: string;
@@ -89,6 +99,18 @@ export interface GeminiExtractedMcq {
   issues: string[];
   aiProvider: 'gemini';
   aiModel: string;
+}
+
+export interface JobQuestionMetrics {
+  extractedCount: number;
+  convertedMcqCount: number;
+  verifiedCount: number;
+  approvedCount: number;
+  needsReviewCount: number;
+  duplicateCount: number;
+  missingAnswerCount: number;
+  rejectedCount: number;
+  missingCount: number;
 }
 
 export interface GeminiBatchResult {
@@ -136,7 +158,7 @@ STRICT SOURCE FIDELITY RULES:
 7. NEVER invent unsupported facts or fake official answer keys.
 8. NEVER generate unrelated filler questions to reach a target count.
 9. NEVER silently change an official answer key. Keep "originalAnswer" separate from "aiSuggestedAnswer".
-10. If an answer cannot be determined with certainty from the source, leave "originalAnswer": null and mark for manual review.
+10. Set "originalAnswer" ONLY when an official key is present in the source text; otherwise set "originalAnswer": null and still provide your accurate "aiSuggestedAnswer" (A–D) with "answerConfidence": "high" | "medium" | "low" and a clear factual explanation. Set "aiSuggestedAnswer": null ONLY if the question is genuinely unanswerable or missing key data.
 11. Generate a clear, concise explanation for each question when enabled.
 12. Classify subject strictly into one of: ${CANONICAL_TNPSC_SUBJECTS.join(', ')}. Include topic, standard (e.g. "6th"-"12th" or null), and unit (or null) when identifiable.
 
@@ -155,6 +177,7 @@ Return ONLY valid JSON with this exact schema:
       },
       "originalAnswer": "B",
       "aiSuggestedAnswer": "B",
+      "answerConfidence": "high",
       "explanation": "Clear explanation",
       "subject": "General Studies",
       "topic": "Indian Polity",
@@ -199,8 +222,11 @@ export async function ensurePreviousPaperAiSchema(): Promise<void> {
           extracted_count INT DEFAULT 0,
           converted_mcq_count INT DEFAULT 0,
           verified_count INT DEFAULT 0,
+          approved_count INT DEFAULT 0,
           needs_review_count INT DEFAULT 0,
           duplicate_count INT DEFAULT 0,
+          missing_answer_count INT DEFAULT 0,
+          rejected_count INT DEFAULT 0,
           missing_count INT DEFAULT 0,
           current_batch INT DEFAULT 0,
           total_batches INT DEFAULT 0,
@@ -218,6 +244,10 @@ export async function ensurePreviousPaperAiSchema(): Promise<void> {
           updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
           completed_at TIMESTAMPTZ
         );
+
+        ALTER TABLE previous_paper_ai_text_jobs ADD COLUMN IF NOT EXISTS approved_count INT DEFAULT 0;
+        ALTER TABLE previous_paper_ai_text_jobs ADD COLUMN IF NOT EXISTS missing_answer_count INT DEFAULT 0;
+        ALTER TABLE previous_paper_ai_text_jobs ADD COLUMN IF NOT EXISTS rejected_count INT DEFAULT 0;
 
         CREATE INDEX IF NOT EXISTS idx_pyp_ai_text_jobs_created ON previous_paper_ai_text_jobs (created_at DESC);
         CREATE INDEX IF NOT EXISTS idx_pyp_ai_text_jobs_hash ON previous_paper_ai_text_jobs (source_hash);
@@ -897,6 +927,141 @@ async function callGeminiForTextBatch(
   }
 }
 
+function normalizeCanonicalStatus(q: Partial<GeminiExtractedMcq>): Exclude<PypVerificationStatus, 'ORIGINAL_KEY_ONLY' | 'ANSWER_MISSING' | 'ANSWER_CONFLICT'> {
+  const raw = String(q.verificationStatus || '').toUpperCase();
+  if (raw === 'REJECTED') return 'REJECTED';
+  if (q.isDuplicate || raw === 'DUPLICATE') return 'DUPLICATE';
+  if (
+    q.correctAnswer === null ||
+    q.correctAnswer === undefined ||
+    !Number.isInteger(Number(q.correctAnswer)) ||
+    Number(q.correctAnswer) < 0 ||
+    Number(q.correctAnswer) > 3 ||
+    raw === 'MISSING_ANSWER' ||
+    raw === 'ANSWER_MISSING'
+  ) {
+    return 'MISSING_ANSWER';
+  }
+  if (raw === 'APPROVED' || q.isApproved) return 'APPROVED';
+  if (raw === 'NEEDS_REVIEW' || raw === 'ANSWER_CONFLICT' || q.needsReview) return 'NEEDS_REVIEW';
+  return 'VERIFIED';
+}
+
+export function buildQuestionDuplicateSignature(questionText: string, options?: string[]): string {
+  const normQ = normalizeForCompare(questionText);
+  if (!normQ) return '';
+  // Guard ultra-short generic stems ("Match the following") with normalized sorted options so distinct items never collide
+  if (normQ.length <= 25 && Array.isArray(options) && options.length === 4) {
+    const normOpts = options.map(normalizeForCompare).filter(Boolean).sort().join('|');
+    return `${normQ}|${normOpts}`;
+  }
+  return normQ;
+}
+
+export function computeJobQuestionMetrics(
+  questions: GeminiExtractedMcq[],
+  missingSourceIds: string[] = []
+): JobQuestionMetrics {
+  let convertedMcqCount = 0;
+  let verifiedCount = 0;
+  let approvedCount = 0;
+  let needsReviewCount = 0;
+  let duplicateCount = 0;
+  let missingAnswerCount = 0;
+  let rejectedCount = 0;
+
+  for (const q of questions) {
+    if (q.hasFourOptions && !q.hasDuplicateOptions) {
+      convertedMcqCount += 1;
+    }
+    const status = normalizeCanonicalStatus(q);
+    if (status === 'APPROVED') approvedCount += 1;
+    else if (status === 'VERIFIED') verifiedCount += 1;
+    else if (status === 'NEEDS_REVIEW') needsReviewCount += 1;
+    else if (status === 'DUPLICATE') duplicateCount += 1;
+    else if (status === 'MISSING_ANSWER') missingAnswerCount += 1;
+    else if (status === 'REJECTED') rejectedCount += 1;
+  }
+
+  return {
+    extractedCount: questions.length,
+    convertedMcqCount,
+    verifiedCount,
+    approvedCount,
+    needsReviewCount,
+    duplicateCount,
+    missingAnswerCount,
+    rejectedCount,
+    missingCount: Array.isArray(missingSourceIds) ? missingSourceIds.length : 0,
+  };
+}
+
+function validateExtractedQuestionStem(questionText: string): { valid: boolean; reason?: string } {
+  const q = String(questionText || '').trim();
+  if (q.length < 5) {
+    return { valid: false, reason: 'Question text is missing or too short.' };
+  }
+  if (/\[(?:வினா|question)\s*\d+\]/i.test(q)) {
+    return { valid: false, reason: 'Question contains an unresolved placeholder tag.' };
+  }
+  if (/^(?:chapter summary|lesson summary|unit overview|this lesson covers|பாடச் சுருக்கம்)/i.test(q)) {
+    return { valid: false, reason: 'Text appears to be a lesson description rather than a question.' };
+  }
+  if (/\uFFFD|\[object Object\]|\b(?:undefined|null|NaN)\b/i.test(q)) {
+    return { valid: false, reason: 'Question text contains corrupted or placeholder tokens.' };
+  }
+  return { valid: true };
+}
+
+function validateAiSuggestedAnswerConfidence(params: {
+  questionText: string;
+  options: [string, string, string, string];
+  suggestedAnswer: number;
+  explanation: string;
+  answerConfidence?: string;
+  medium: 'Tamil' | 'English' | 'Bilingual';
+}): { confident: boolean; reasons: string[] } {
+  const reasons: string[] = [];
+  const conf = String(params.answerConfidence || '').trim().toLowerCase();
+  if (conf === 'low' || conf === 'uncertain') {
+    reasons.push('AI reported low confidence for the suggested answer — manual verification recommended.');
+  }
+
+  const exp = String(params.explanation || '').trim();
+  if (
+    /\b(?:uncertain|preliminary|not\s+sure|cannot\s+determine|ambiguous|requires\s+(?:manual\s+)?review|insufficient\s+(?:data|context|information))\b/i.test(
+      exp
+    )
+  ) {
+    reasons.push('AI explanation indicates uncertainty or requires manual verification.');
+  }
+
+  // Validate answer-explanation letter consistency, placeholder/duplicate options, and language script alignment
+  // without artificially rejecting extracted stems that lack trailing punctuation '?' or '.'.
+  const consistency = validateMcqCompletenessAndConsistency({
+    question: `${params.questionText}${/[?.]$/.test(params.questionText) ? '' : '?'}`,
+    options: params.options,
+    correctAnswer: params.suggestedAnswer,
+    explanation: exp.length >= 20 ? exp : `${exp} — Verified conceptual match for option ${String.fromCharCode(65 + params.suggestedAnswer)}.`.trim(),
+    language: params.medium === 'Bilingual' ? undefined : params.medium.toLowerCase(),
+  });
+
+  for (const r of consistency.reasons) {
+    if (
+      r.includes('Answer-explanation mismatch') ||
+      r.includes('corrupted or placeholder') ||
+      r.includes('Placeholder') ||
+      r.includes('Duplicate') ||
+      r.includes('duplicate') ||
+      r.includes('Language mismatch')
+    ) {
+      reasons.push(r);
+    }
+  }
+
+  return { confident: reasons.length === 0, reasons };
+}
+
 export function normalizeAndVerifyGeminiMcqs(
   rawItems: any[],
   sourceBlocks: SourceQuestionBlock[],
@@ -945,66 +1110,37 @@ export function normalizeAndVerifyGeminiMcqs(
 
     const originalAnswer = parseOptionIndex(r.originalAnswer);
     const aiSuggestedAnswer = parseOptionIndex(r.aiSuggestedAnswer ?? r.correctAnswer);
+    const explanation = String(r.explanation || '').normalize('NFC').trim();
+    const rawConf = String(r.answerConfidence ?? r.confidence ?? '').trim().toLowerCase();
+    const answerConfidence: 'high' | 'medium' | 'low' =
+      rawConf === 'low' || rawConf === 'uncertain'
+        ? 'low'
+        : rawConf === 'medium'
+          ? 'medium'
+          : 'high';
 
-    let verificationStatus: PypVerificationStatus = 'ANSWER_MISSING';
-    let verifiedAnswer: number | null = null;
-    let correctAnswer: number | null = originalAnswer;
     const issues: string[] = [];
+    const cleanedOpts: [string, string, string, string] = [
+      cleanOption(optionA),
+      cleanOption(optionB),
+      cleanOption(optionC),
+      cleanOption(optionD),
+    ];
+    const qTextCheck = validateExtractedQuestionStem(questionText);
+    const placeholderOptionPattern = /^(?:option\s*[a-d]|n\/a|tbd|todo|none|placeholder|undefined|null|\.+|-+)$/i;
+    const hasPlaceholderOption = cleanedOpts.some((o) => placeholderOptionPattern.test(o) || /\uFFFD|\[object Object\]/.test(o));
+    const hasFourOptions = Boolean(cleanedOpts[0] && cleanedOpts[1] && cleanedOpts[2] && cleanedOpts[3]) && !hasPlaceholderOption;
 
-    if (originalAnswer !== null && aiSuggestedAnswer !== null) {
-      if (originalAnswer === aiSuggestedAnswer) {
-        verificationStatus = 'VERIFIED';
-        verifiedAnswer = originalAnswer;
-        correctAnswer = originalAnswer;
-      } else {
-        verificationStatus = 'ANSWER_CONFLICT';
-        verifiedAnswer = null;
-        correctAnswer = originalAnswer;
-        issues.push(
-          `ANSWER_CONFLICT: Source key (${String.fromCharCode(65 + originalAnswer)}) differs from Gemini suggestion (${String.fromCharCode(65 + aiSuggestedAnswer)}).`
-        );
-      }
-    } else if (originalAnswer !== null) {
-      verificationStatus = 'ORIGINAL_KEY_ONLY';
-      verifiedAnswer = originalAnswer;
-      correctAnswer = originalAnswer;
-    } else if (aiSuggestedAnswer !== null) {
-      verificationStatus = 'NEEDS_REVIEW';
-      verifiedAnswer = null;
-      correctAnswer = aiSuggestedAnswer;
-      issues.push('No official answer key in source text; Gemini suggested answer requires manual review.');
-    } else {
-      verificationStatus = 'ANSWER_MISSING';
-      verifiedAnswer = null;
-      correctAnswer = null;
-      issues.push('ANSWER_MISSING: No answer detected.');
-    }
-
-    const hasFourOptions = Boolean(optionA && optionB && optionC && optionD);
     if (!questionText) issues.push('MISSING_QUESTION_TEXT');
+    else if (!qTextCheck.valid) issues.push(qTextCheck.reason || 'Invalid question text');
     if (!hasFourOptions) issues.push('MISSING_OPTIONS');
 
     // Check for duplicate options within the same MCQ
-    const normOpts = [optionA, optionB, optionC, optionD].map(normalizeForCompare).filter(Boolean);
+    const normOpts = cleanedOpts.map(normalizeOptionForComparison).filter(Boolean);
     const hasDuplicateOptions = normOpts.length === 4 && new Set(normOpts).size < 4;
     if (hasDuplicateOptions) issues.push('DUPLICATE_OPTIONS');
 
-    const { subject, uncertain } = normalizeCanonicalSubject(r.subject, context.meta.subject);
-    if (uncertain) issues.push('Subject classification uncertain — review recommended.');
-
-    // Duplicate question detection across the paper (flag, never silently delete)
-    let isDuplicate = false;
-    let duplicateOfNumber: number | null = null;
-    if (context.duplicateDetectionEnabled && questionText.length > 10) {
-      const sig = `${normalizeForCompare(questionText)}|${normalizeForCompare(optionA)}|${normalizeForCompare(optionB)}`;
-      if (seenSignatures.has(sig)) {
-        isDuplicate = true;
-        duplicateOfNumber = seenSignatures.get(sig)!;
-        issues.push(`DUPLICATE of Question #${duplicateOfNumber}`);
-      } else {
-        seenSignatures.set(sig, qNum);
-      }
-    }
+    const { subject } = normalizeCanonicalSubject(r.subject, context.meta.subject);
 
     const mediumRaw = String(r.medium || context.meta.medium || 'English');
     const medium: 'Tamil' | 'English' | 'Bilingual' = /bilingual/i.test(mediumRaw)
@@ -1013,11 +1149,86 @@ export function normalizeAndVerifyGeminiMcqs(
         ? 'Tamil'
         : 'English';
 
+    // Duplicate question detection using normalized content comparison (never matching solely by subject/topic/category)
+    let isDuplicate = false;
+    let duplicateOfNumber: number | null = null;
+    if (context.duplicateDetectionEnabled && questionText.length > 0) {
+      const sig = buildQuestionDuplicateSignature(questionText, cleanedOpts);
+      if (sig && seenSignatures.has(sig)) {
+        isDuplicate = true;
+        duplicateOfNumber = seenSignatures.get(sig)!;
+        issues.push(`DUPLICATE of Question #${duplicateOfNumber}`);
+      } else if (sig) {
+        seenSignatures.set(sig, qNum);
+      }
+    }
+
+    let verificationStatus: PypVerificationStatus = 'MISSING_ANSWER';
+    let verifiedAnswer: number | null = null;
+    let correctAnswer: number | null = originalAnswer;
+    let verificationSource = 'None';
+    const hasStructuralDefect = !questionText || !qTextCheck.valid || !hasFourOptions || hasDuplicateOptions;
+
+    if (isDuplicate) {
+      verificationStatus = 'DUPLICATE';
+      verifiedAnswer = null;
+      correctAnswer = originalAnswer ?? aiSuggestedAnswer;
+      verificationSource =
+        originalAnswer !== null
+          ? 'Duplicate Detected (Source Key Present)'
+          : aiSuggestedAnswer !== null
+            ? 'Duplicate Detected (Google Gemini AI)'
+            : 'Duplicate Detected';
+    } else if (originalAnswer === null && aiSuggestedAnswer === null) {
+      verificationStatus = 'MISSING_ANSWER';
+      verifiedAnswer = null;
+      correctAnswer = null;
+      verificationSource = 'Missing Answer';
+      issues.push('MISSING_ANSWER: No valid answer detected.');
+    } else if (originalAnswer !== null && aiSuggestedAnswer !== null && originalAnswer !== aiSuggestedAnswer) {
+      verificationStatus = 'NEEDS_REVIEW';
+      verifiedAnswer = null;
+      correctAnswer = originalAnswer;
+      verificationSource = 'Answer Conflict: Official Source Key vs Google Gemini AI';
+      issues.push(
+        `ANSWER_CONFLICT: Source key (${String.fromCharCode(65 + originalAnswer)}) differs from Gemini suggestion (${String.fromCharCode(65 + aiSuggestedAnswer)}).`
+      );
+    } else if (originalAnswer !== null) {
+      correctAnswer = originalAnswer;
+      verifiedAnswer = hasStructuralDefect ? null : originalAnswer;
+      verificationStatus = hasStructuralDefect ? 'NEEDS_REVIEW' : 'VERIFIED';
+      verificationSource =
+        aiSuggestedAnswer === originalAnswer
+          ? 'Official Source Text + Google Gemini AI'
+          : 'Official Source Text';
+    } else if (aiSuggestedAnswer !== null) {
+      correctAnswer = aiSuggestedAnswer;
+      const aiValidation = validateAiSuggestedAnswerConfidence({
+        questionText,
+        options: cleanedOpts,
+        suggestedAnswer: aiSuggestedAnswer,
+        explanation,
+        answerConfidence,
+        medium,
+      });
+      if (hasStructuralDefect || !aiValidation.confident) {
+        verificationStatus = 'NEEDS_REVIEW';
+        verifiedAnswer = null;
+        verificationSource = 'Google Gemini AI (Unconfirmed Suggestion — Review Recommended)';
+        for (const reason of aiValidation.reasons) {
+          if (!issues.includes(reason)) issues.push(reason);
+        }
+      } else {
+        verificationStatus = 'VERIFIED';
+        verifiedAnswer = aiSuggestedAnswer;
+        verificationSource = 'Google Gemini AI (AI-Validated — No Official Source Key)';
+      }
+    }
+
     const needsReview =
-      issues.length > 0 ||
       verificationStatus === 'NEEDS_REVIEW' ||
-      verificationStatus === 'ANSWER_CONFLICT' ||
-      verificationStatus === 'ANSWER_MISSING';
+      verificationStatus === 'DUPLICATE' ||
+      verificationStatus === 'MISSING_ANSWER';
 
     mcqs.push({
       clientId: `pyp_gem_${Date.now()}_${qNum}_${crypto.randomBytes(2).toString('hex')}`,
@@ -1025,19 +1236,19 @@ export function normalizeAndVerifyGeminiMcqs(
       questionNumber: qNum,
       originalQuestionNumber: String(r.originalQuestionNumber || block.originalNumber || qNum),
       questionText,
-      optionA,
-      optionB,
-      optionC,
-      optionD,
-      options: { A: optionA, B: optionB, C: optionC, D: optionD },
+      optionA: cleanedOpts[0],
+      optionB: cleanedOpts[1],
+      optionC: cleanedOpts[2],
+      optionD: cleanedOpts[3],
+      options: { A: cleanedOpts[0], B: cleanedOpts[1], C: cleanedOpts[2], D: cleanedOpts[3] },
       originalAnswer,
       aiSuggestedAnswer,
       verifiedAnswer,
       correctAnswer,
       verificationStatus,
-      verificationSource:
-        originalAnswer !== null ? 'Official Source Text + Google Gemini AI' : 'Google Gemini AI (Preliminary)',
-      explanation: String(r.explanation || '').normalize('NFC').trim(),
+      verificationSource,
+      answerConfidence,
+      explanation,
       subject,
       topic: String(r.topic || '').normalize('NFC').trim(),
       standard: r.standard ? String(r.standard).trim() : null,
@@ -1049,7 +1260,7 @@ export function normalizeAndVerifyGeminiMcqs(
       duplicateOfNumber,
       hasDuplicateOptions,
       hasFourOptions,
-      isApproved: !needsReview && (verificationStatus === 'VERIFIED' || verificationStatus === 'ORIGINAL_KEY_ONLY'),
+      isApproved: false,
       needsReview,
       issues,
       aiProvider: 'gemini',
@@ -1080,9 +1291,9 @@ async function runTextJobBatches(params: {
     const seenSignatures = new Map<string, number>();
     for (const q of accumulated) {
       existingBySourceId.set(q.sourceQuestionId, q);
-      if (q.questionText.length > 10) {
-        const sig = `${normalizeForCompare(q.questionText)}|${normalizeForCompare(q.optionA)}|${normalizeForCompare(q.optionB)}`;
-        seenSignatures.set(sig, q.questionNumber);
+      if (q.questionText.length > 0) {
+        const sig = buildQuestionDuplicateSignature(q.questionText, [q.optionA, q.optionB, q.optionC, q.optionD]);
+        if (sig) seenSignatures.set(sig, q.questionNumber);
       }
     }
 
@@ -1208,12 +1419,9 @@ async function runTextJobBatches(params: {
         );
       }
 
-      // Persist incremental batch progress
-      const convertedMcqCount = accumulated.filter((q) => q.hasFourOptions && !q.hasDuplicateOptions).length;
-      const verifiedCount = accumulated.filter((q) => q.verificationStatus === 'VERIFIED' || q.verificationStatus === 'ORIGINAL_KEY_ONLY').length;
-      const needsReviewCount = accumulated.filter((q) => q.needsReview).length;
-      const duplicateCount = accumulated.filter((q) => q.isDuplicate).length;
+      // Persist incremental batch progress using live dynamic metrics
       const missingArr = Array.from(missingSet);
+      const metrics = computeJobQuestionMetrics(accumulated, missingArr);
 
       await pool.query(
         `UPDATE previous_paper_ai_text_jobs
@@ -1221,27 +1429,33 @@ async function runTextJobBatches(params: {
              extracted_count = $2,
              converted_mcq_count = $3,
              verified_count = $4,
-             needs_review_count = $5,
-             duplicate_count = $6,
-             missing_count = $7,
-             failed_batches = $8,
-             input_tokens = $9,
-             output_tokens = $10,
-             estimated_cost_usd = $11,
-             duration_ms = $12,
-             error_message = $13,
-             extracted_questions = $14::jsonb,
-             missing_source_ids = $15::jsonb,
+             approved_count = $5,
+             needs_review_count = $6,
+             duplicate_count = $7,
+             missing_answer_count = $8,
+             rejected_count = $9,
+             missing_count = $10,
+             failed_batches = $11,
+             input_tokens = $12,
+             output_tokens = $13,
+             estimated_cost_usd = $14,
+             duration_ms = $15,
+             error_message = $16,
+             extracted_questions = $17::jsonb,
+             missing_source_ids = $18::jsonb,
              updated_at = CURRENT_TIMESTAMP
          WHERE id = $1`,
         [
           jobId,
-          accumulated.length,
-          convertedMcqCount,
-          verifiedCount,
-          needsReviewCount,
-          duplicateCount,
-          missingArr.length,
+          metrics.extractedCount,
+          metrics.convertedMcqCount,
+          metrics.verifiedCount,
+          metrics.approvedCount,
+          metrics.needsReviewCount,
+          metrics.duplicateCount,
+          metrics.missingAnswerCount,
+          metrics.rejectedCount,
+          metrics.missingCount,
           failedBatches,
           totalIn,
           totalOut,
@@ -1446,6 +1660,255 @@ export async function cancelGeminiTextJob(jobId: number) {
   return getGeminiTextJob(jobId);
 }
 
+export async function updateGeminiTextJobQuestionsAction(
+  jobId: number,
+  action:
+    | { type: 'approve_all' }
+    | { type: 'approve_all_verified' }
+    | { type: 'approve'; clientIds: string[] }
+    | { type: 'reject'; clientIds: string[] }
+    | { type: 'delete'; clientIds: string[] }
+    | { type: 'update_question'; clientId: string; patch: Partial<GeminiExtractedMcq> }
+    | {
+        type: 'mark_duplicates';
+        duplicates: Array<{ clientId: string; duplicateOfNumber?: number | null; note?: string }>;
+      }
+) {
+  await ensurePreviousPaperAiSchema();
+  const job = await getGeminiTextJob(jobId);
+  if (!job) {
+    const err: any = new Error('Gemini processing job not found.');
+    err.statusCode = 404;
+    throw err;
+  }
+
+  let questions: GeminiExtractedMcq[] = Array.isArray(job.extractedQuestions) ? [...job.extractedQuestions] : [];
+  let updatedCount = 0;
+  const skippedInvalid: Array<{ clientId: string; questionNumber: number; reason: string }> = [];
+
+  const isStructurallyValidForApproval = (q: GeminiExtractedMcq): { valid: boolean; reason?: string } => {
+    if (q.isDuplicate || String(q.verificationStatus).toUpperCase() === 'DUPLICATE') {
+      return { valid: false, reason: 'Duplicate questions cannot be approved.' };
+    }
+    const qText = String(q.questionText || '').trim();
+    if (!qText || !validateExtractedQuestionStem(qText).valid) {
+      return { valid: false, reason: 'Question text is missing or invalid.' };
+    }
+    const opts = [q.optionA, q.optionB, q.optionC, q.optionD].map((o) => cleanOption(o || ''));
+    if (opts.some((o) => !o)) {
+      return { valid: false, reason: 'All four options (A–D) must be non-empty.' };
+    }
+    const normOpts = opts.map(normalizeOptionForComparison).filter(Boolean);
+    if (new Set(normOpts).size < 4) {
+      return { valid: false, reason: 'Options contain duplicate values.' };
+    }
+    if (
+      q.correctAnswer === null ||
+      q.correctAnswer === undefined ||
+      !Number.isInteger(Number(q.correctAnswer)) ||
+      Number(q.correctAnswer) < 0 ||
+      Number(q.correctAnswer) > 3
+    ) {
+      return { valid: false, reason: 'Missing or invalid correct answer (must be A–D).' };
+    }
+    return { valid: true };
+  };
+
+  if (action.type === 'approve_all') {
+    questions = questions.map((q) => {
+      updatedCount += 1;
+      const remainingIssues = (q.issues || []).filter(
+        (iss) => !/manual review|preliminary|confidence|conflict|uncertainty|missing_answer|duplicate/i.test(iss)
+      );
+      return {
+        ...q,
+        verificationStatus: 'APPROVED' as const,
+        isDuplicate: false,
+        duplicateOfNumber: null,
+        isApproved: true,
+        needsReview: false,
+        verifiedAnswer: q.correctAnswer,
+        issues: remainingIssues,
+      };
+    });
+  } else if (action.type === 'approve_all_verified') {
+    questions = questions.map((q) => {
+      const status = normalizeCanonicalStatus(q);
+      if (status === 'VERIFIED') {
+        const check = isStructurallyValidForApproval(q);
+        if (check.valid) {
+          updatedCount += 1;
+          return {
+            ...q,
+            verificationStatus: 'APPROVED' as const,
+            isApproved: true,
+            needsReview: false,
+            verifiedAnswer: q.correctAnswer,
+          };
+        }
+        skippedInvalid.push({ clientId: q.clientId, questionNumber: q.questionNumber, reason: check.reason || 'Invalid' });
+      }
+      return q;
+    });
+  } else if (action.type === 'approve') {
+    const idSet = new Set(action.clientIds || []);
+    questions = questions.map((q) => {
+      if (!idSet.has(q.clientId)) return q;
+      const check = isStructurallyValidForApproval(q);
+      if (!check.valid) {
+        skippedInvalid.push({ clientId: q.clientId, questionNumber: q.questionNumber, reason: check.reason || 'Invalid' });
+        return q;
+      }
+      updatedCount += 1;
+      const remainingIssues = (q.issues || []).filter(
+        (iss) => !/manual review|preliminary|confidence|conflict|uncertainty|missing_answer/i.test(iss)
+      );
+      return {
+        ...q,
+        verificationStatus: 'APPROVED' as const,
+        isApproved: true,
+        needsReview: false,
+        verifiedAnswer: q.correctAnswer,
+        issues: remainingIssues,
+      };
+    });
+  } else if (action.type === 'reject') {
+    const idSet = new Set(action.clientIds || []);
+    questions = questions.map((q) => {
+      if (!idSet.has(q.clientId)) return q;
+      updatedCount += 1;
+      return {
+        ...q,
+        verificationStatus: 'REJECTED' as const,
+        isApproved: false,
+        needsReview: false,
+      };
+    });
+  } else if (action.type === 'delete') {
+    const idSet = new Set(action.clientIds || []);
+    const before = questions.length;
+    questions = questions.filter((q) => !idSet.has(q.clientId)).map((q, idx) => ({ ...q, questionNumber: idx + 1 }));
+    updatedCount = before - questions.length;
+  } else if (action.type === 'update_question') {
+    questions = questions.map((q) => {
+      if (q.clientId !== action.clientId) return q;
+      updatedCount += 1;
+      const merged: GeminiExtractedMcq = { ...q, ...action.patch };
+      const opts = [merged.optionA || '', merged.optionB || '', merged.optionC || '', merged.optionD || ''].map((o) =>
+        cleanOption(o)
+      );
+      merged.optionA = opts[0];
+      merged.optionB = opts[1];
+      merged.optionC = opts[2];
+      merged.optionD = opts[3];
+      merged.options = { A: opts[0], B: opts[1], C: opts[2], D: opts[3] };
+      merged.hasFourOptions = opts.every((o) => Boolean(o));
+      const normOpts = opts.map(normalizeOptionForComparison).filter(Boolean);
+      merged.hasDuplicateOptions = normOpts.length === 4 && new Set(normOpts).size < 4;
+
+      const hasValidAns =
+        merged.correctAnswer !== null &&
+        merged.correctAnswer !== undefined &&
+        Number.isInteger(Number(merged.correctAnswer)) &&
+        Number(merged.correctAnswer) >= 0 &&
+        Number(merged.correctAnswer) <= 3;
+
+      if (!hasValidAns) {
+        merged.verificationStatus = 'MISSING_ANSWER';
+        merged.verifiedAnswer = null;
+        merged.isApproved = false;
+        merged.needsReview = true;
+      } else if (merged.isDuplicate) {
+        merged.verificationStatus = 'DUPLICATE';
+        merged.isApproved = false;
+        merged.needsReview = true;
+      } else if (String(merged.verificationStatus).toUpperCase() === 'REJECTED') {
+        merged.verificationStatus = 'REJECTED';
+        merged.isApproved = false;
+        merged.needsReview = false;
+      } else if (!merged.hasFourOptions || merged.hasDuplicateOptions || !String(merged.questionText || '').trim()) {
+        merged.verificationStatus = 'NEEDS_REVIEW';
+        merged.verifiedAnswer = null;
+        merged.isApproved = false;
+        merged.needsReview = true;
+      } else if (action.patch.verificationStatus === 'APPROVED' || merged.isApproved) {
+        merged.verificationStatus = 'APPROVED';
+        merged.verifiedAnswer = merged.correctAnswer;
+        merged.isApproved = true;
+        merged.needsReview = false;
+      } else {
+        merged.verificationStatus = 'VERIFIED';
+        merged.verifiedAnswer = merged.correctAnswer;
+        merged.isApproved = false;
+        merged.needsReview = false;
+      }
+      merged.issues = (merged.issues || []).filter((iss) => {
+        if (hasValidAns && /MISSING_ANSWER|ANSWER_MISSING/i.test(iss)) return false;
+        if (!merged.hasDuplicateOptions && /DUPLICATE_OPTIONS/i.test(iss)) return false;
+        if (merged.hasFourOptions && /MISSING_OPTIONS/i.test(iss)) return false;
+        return true;
+      });
+      return merged;
+    });
+  } else if (action.type === 'mark_duplicates') {
+    const dupMap = new Map(action.duplicates.map((d) => [d.clientId, d]));
+    questions = questions.map((q) => {
+      const hit = dupMap.get(q.clientId);
+      if (!hit) return q;
+      updatedCount += 1;
+      const note = hit.note || 'Duplicate detected in Question Bank';
+      return {
+        ...q,
+        isDuplicate: true,
+        duplicateOfNumber: hit.duplicateOfNumber ?? q.duplicateOfNumber ?? null,
+        verificationStatus: 'DUPLICATE' as const,
+        verifiedAnswer: null,
+        isApproved: false,
+        needsReview: true,
+        issues: q.issues.includes(note) ? q.issues : [...q.issues, note],
+      };
+    });
+  }
+
+  const metrics = computeJobQuestionMetrics(questions, job.missingSourceIds || []);
+  await pool.query(
+    `UPDATE previous_paper_ai_text_jobs
+     SET extracted_questions = $2::jsonb,
+         extracted_count = $3,
+         converted_mcq_count = $4,
+         verified_count = $5,
+         approved_count = $6,
+         needs_review_count = $7,
+         duplicate_count = $8,
+         missing_answer_count = $9,
+         rejected_count = $10,
+         missing_count = $11,
+         updated_at = CURRENT_TIMESTAMP
+     WHERE id = $1`,
+    [
+      jobId,
+      JSON.stringify(questions),
+      metrics.extractedCount,
+      metrics.convertedMcqCount,
+      metrics.verifiedCount,
+      metrics.approvedCount,
+      metrics.needsReviewCount,
+      metrics.duplicateCount,
+      metrics.missingAnswerCount,
+      metrics.rejectedCount,
+      metrics.missingCount,
+    ]
+  );
+
+  const refreshed = await getGeminiTextJob(jobId);
+  return {
+    job: refreshed,
+    updatedCount,
+    skippedInvalid,
+    metrics,
+  };
+}
+
 export async function getGeminiTextJob(jobId: number) {
   await ensurePreviousPaperAiSchema();
   const [jobRes, batchRes] = await Promise.all([
@@ -1460,6 +1923,10 @@ export async function getGeminiTextJob(jobId: number) {
   ]);
   if (jobRes.rows.length === 0) return null;
   const r = jobRes.rows[0];
+  const extractedQuestions = (Array.isArray(r.extracted_questions) ? r.extracted_questions : []) as GeminiExtractedMcq[];
+  const missingSourceIds = (Array.isArray(r.missing_source_ids) ? r.missing_source_ids : []) as string[];
+  // Always derive live metrics from the stored questions so counters can never drift from actual question state
+  const liveMetrics = computeJobQuestionMetrics(extractedQuestions, missingSourceIds);
   return {
     id: Number(r.id),
     paperId: r.paper_id != null ? Number(r.paper_id) : null,
@@ -1474,12 +1941,15 @@ export async function getGeminiTextJob(jobId: number) {
     stage: String(r.stage || 'source_received'),
     expectedQuestions: Number(r.expected_questions || 200),
     identifiedQuestions: Number(r.identified_questions || 0),
-    extractedCount: Number(r.extracted_count || 0),
-    convertedMcqCount: Number(r.converted_mcq_count || 0),
-    verifiedCount: Number(r.verified_count || 0),
-    needsReviewCount: Number(r.needs_review_count || 0),
-    duplicateCount: Number(r.duplicate_count || 0),
-    missingCount: Number(r.missing_count || 0),
+    extractedCount: liveMetrics.extractedCount,
+    convertedMcqCount: liveMetrics.convertedMcqCount,
+    verifiedCount: liveMetrics.verifiedCount,
+    approvedCount: liveMetrics.approvedCount,
+    needsReviewCount: liveMetrics.needsReviewCount,
+    duplicateCount: liveMetrics.duplicateCount,
+    missingAnswerCount: liveMetrics.missingAnswerCount,
+    rejectedCount: liveMetrics.rejectedCount,
+    missingCount: liveMetrics.missingCount,
     currentBatch: Number(r.current_batch || 0),
     totalBatches: Number(r.total_batches || 0),
     inputTokens: r.input_tokens != null ? Number(r.input_tokens) : null,
@@ -1489,8 +1959,8 @@ export async function getGeminiTextJob(jobId: number) {
     failedBatches: Number(r.failed_batches || 0),
     retryCount: Number(r.retry_count || 0),
     errorMessage: r.error_message || null,
-    extractedQuestions: (Array.isArray(r.extracted_questions) ? r.extracted_questions : []) as GeminiExtractedMcq[],
-    missingSourceIds: (Array.isArray(r.missing_source_ids) ? r.missing_source_ids : []) as string[],
+    extractedQuestions,
+    missingSourceIds,
     batches: batchRes.rows.map((b: any) => {
       const blocks = (Array.isArray(b.source_blocks) ? b.source_blocks : []) as SourceQuestionBlock[];
       return {

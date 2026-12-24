@@ -6,7 +6,7 @@ import { getRegisteredTopicsForLesson } from '../services/topicAlignmentService'
 import { translateStudyMaterialBatch, type StudyMaterialLang } from '../services/studyMaterialsTranslationService';
 import { mcqPracticeLimiter } from '../middleware/rateLimiter';
 
-const MAX_STUDY_TRANSLATION_ITEMS = 60;
+const MAX_STUDY_TRANSLATION_ITEMS = 120;
 const MAX_STUDY_TRANSLATION_ITEM_CHARS = 2000;
 
 const router = Router();

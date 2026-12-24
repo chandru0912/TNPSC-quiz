@@ -12,6 +12,8 @@ import { IAIProvider, AIProviderName, AIProviderConfigInfo } from './ai-provider
 import { ClaudeService } from './providers/claude/claude.service';
 import { GeminiService } from './providers/gemini/gemini.service';
 import { OpenAIService } from './providers/openai/openai.service';
+import { OllamaService } from './providers/ollama/ollama.service';
+import { NemotronService } from './providers/nemotron/nemotron.service';
 import pool from '../../db';
 
 export class AIProviderFactory {
@@ -30,7 +32,19 @@ export class AIProviderFactory {
     if (cleanName === 'openai' || cleanName === 'oai' || cleanName === 'open_ai') {
       return OpenAIService;
     }
-    throw new Error(`Unsupported AI Provider "${name}". Supported providers are 'claude', 'gemini', and 'openai'.`);
+    if (cleanName === 'ollama' || cleanName === 'ollama_local' || cleanName === 'local_ollama') {
+      return OllamaService;
+    }
+    if (
+      cleanName === 'nemotron' ||
+      cleanName === 'nvidia' ||
+      cleanName === 'nvidia-nemotron' ||
+      cleanName === 'nvidia_nemotron' ||
+      cleanName === 'nemotron-3-ultra'
+    ) {
+      return NemotronService;
+    }
+    throw new Error(`Unsupported AI Provider "${name}". Supported providers are 'claude', 'gemini', 'openai', 'ollama', and 'nemotron'.`);
   }
 
   /**
@@ -63,7 +77,16 @@ export class AIProviderFactory {
    * Switches the active provider in the database.
    */
   static async setActiveProvider(providerName: AIProviderName): Promise<void> {
-    const cleanName = providerName === 'gemini' ? 'gemini' : providerName === 'openai' ? 'openai' : 'claude';
+    const cleanName =
+      providerName === 'gemini'
+        ? 'gemini'
+        : providerName === 'openai'
+        ? 'openai'
+        : providerName === 'ollama'
+        ? 'ollama'
+        : providerName === 'nemotron'
+        ? 'nemotron'
+        : 'claude';
     await pool.query('BEGIN');
     try {
       await pool.query('UPDATE ai_provider_configs SET is_active = false');
@@ -77,6 +100,10 @@ export class AIProviderFactory {
             ? 'gemini-3.5-flash'
             : cleanName === 'openai'
             ? 'gpt-4o-mini'
+            : cleanName === 'ollama'
+            ? 'qwen3:8b'
+            : cleanName === 'nemotron'
+            ? 'nvidia/nemotron-3-ultra-550b-a55b'
             : 'claude-3-5-sonnet-20241022',
         ]
       );
@@ -91,12 +118,14 @@ export class AIProviderFactory {
    * Returns status for all supported providers.
    */
   static async getAllStatuses(): Promise<AIProviderConfigInfo[]> {
-    const [claudeStatus, geminiStatus, openaiStatus] = await Promise.all([
+    const [claudeStatus, geminiStatus, openaiStatus, ollamaStatus, nemotronStatus] = await Promise.all([
       ClaudeService.getStatus(),
       GeminiService.getStatus(),
       OpenAIService.getStatus(),
+      OllamaService.getStatus(),
+      NemotronService.getStatus(),
     ]);
 
-    return [claudeStatus, geminiStatus, openaiStatus];
+    return [claudeStatus, geminiStatus, openaiStatus, ollamaStatus, nemotronStatus];
   }
 }
