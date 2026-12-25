@@ -5845,10 +5845,6 @@ const Admin = () => {
                 <Plus size={16} />
                 <span>Add Question</span>
               </button>
-              <button className="admin-btn admin-btn-secondary" onClick={() => setIsBulkModalOpen(true)}>
-                <Upload size={16} />
-                <span>Bulk Upload</span>
-              </button>
               <button
                 className="admin-btn admin-btn-secondary"
                 onClick={() => {
