@@ -125,6 +125,17 @@ app.use((req: Request, res: Response, next: NextFunction) => {
     return next();
   }
 
+  // Google OAuth callbacks arrive as top-level redirects from accounts.google.com,
+  // so their Referer is Google's origin, not the frontend's. The callback handler
+  // validates the signed state + authorization code itself; exempting these exact
+  // GET paths from the Referer check is required for Drive connect to complete.
+  if (
+    req.method === 'GET' &&
+    (req.path === '/api/drive/oauth/callback' || req.path === '/api/drive/callback')
+  ) {
+    return next();
+  }
+
   const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
 
   // In production, require explicit Origin header for cross-origin requests
