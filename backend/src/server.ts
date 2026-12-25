@@ -129,9 +129,19 @@ app.use((req: Request, res: Response, next: NextFunction) => {
   // so their Referer is Google's origin, not the frontend's. The callback handler
   // validates the signed state + authorization code itself; exempting these exact
   // GET paths from the Referer check is required for Drive connect to complete.
+  // Note: on Vercel the request first arrives as /dist/server.js?__vpath=/api/...
+  // (path normalisation runs later), so resolve the effective path from __vpath too.
+  const effectivePath = (() => {
+    try {
+      const u = new URL(req.url, 'http://localhost');
+      return u.searchParams.get('__vpath') || req.path;
+    } catch {
+      return req.path;
+    }
+  })();
   if (
     req.method === 'GET' &&
-    (req.path === '/api/drive/oauth/callback' || req.path === '/api/drive/callback')
+    (effectivePath === '/api/drive/oauth/callback' || effectivePath === '/api/drive/callback')
   ) {
     return next();
   }
