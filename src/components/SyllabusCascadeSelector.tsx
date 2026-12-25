@@ -222,7 +222,10 @@ export function useSyllabusCascade(options: UseSyllabusCascadeOptions = {}): Syl
         subjectId: effectiveSubjectIdForCascade,
         standardNumber: stdNum,
         unitNumber: uNum,
-        unitId: typeof unitId === 'number' ? unitId : undefined,
+        // unitId here is the unit NUMBER (1-6), not the syllabus_units DB
+        // primary key. Sending it as unitId made the API also match the
+        // unrelated unit row whose PK equals that number (e.g. General
+        // Studies Unit I), mixing its lessons into other subjects.
       })
       .then((lessons) => {
         if (!mounted || seq !== lessonReqSeq.current) return

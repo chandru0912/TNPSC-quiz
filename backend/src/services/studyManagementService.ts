@@ -1396,12 +1396,13 @@ export class StudyManagementService {
             WHERE id = $1
               AND unit_number = $2
               AND ($3::text[] IS NULL OR exam_id = ANY($3::text[]))
+              AND ($5::text[] IS NULL OR subject_id = ANY($5::text[]))
               AND ($4::int IS NULL OR (
                 (standard_number IS NULL OR standard_number = $4)
                 AND NOT ($4 = ANY(COALESCE(excluded_standards, '{}'::int[])))
               ))
               AND is_active = true`,
-          [params.unitId, params.unitNumber, examFamily, params.standardNumber || null]
+          [params.unitId, params.unitNumber, examFamily, params.standardNumber || null, subjectCandidates]
         );
         if (idCheck.rows.length > 0) {
           unitNumById.set(Number(params.unitId), Number(idCheck.rows[0].unit_number));
@@ -1481,14 +1482,9 @@ export class StudyManagementService {
       `WITH filtered_lessons AS (
          SELECT l.*
          FROM syllabus_lessons l
-         WHERE (
-           ($1::int[] IS NOT NULL AND l.unit_id = ANY($1::int[]))
-           OR (
-             $1::int[] IS NULL
-             AND ($2::text[] IS NULL OR l.exam_id = ANY($2::text[]))
-             AND ($3::text[] IS NULL OR l.subject_id = ANY($3::text[]))
-           )
-         )
+         WHERE ($1::int[] IS NULL OR l.unit_id = ANY($1::int[]))
+           AND ($2::text[] IS NULL OR l.exam_id = ANY($2::text[]))
+           AND ($3::text[] IS NULL OR l.subject_id = ANY($3::text[]))
            AND ($4::int IS NULL OR l.standard_number = $4)
            AND l.is_active = true
            AND COALESCE(l.status, 'Available') NOT IN ('Inactive', 'Draft')
