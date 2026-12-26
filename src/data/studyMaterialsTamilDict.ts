@@ -171,6 +171,61 @@ export const STUDY_MATERIALS_TA_DICT: Record<string, string> = {
   'Learning Mode': 'கற்றல் முறை',
   'Loading Practice Questions...': 'பயிற்சி வினாக்கள் ஏற்றப்படுகின்றன...',
   'Loading Study Questions...': 'பாட வினாக்கள் ஏற்றப்படுகின்றன...',
+  // Current Affairs instant UI + 7-pillar labels
+  'TNPSC Daily Current Affairs': 'TNPSC தினசரி நடப்பு நிகழ்வுகள்',
+  'Current Affairs': 'நடப்பு நிகழ்வுகள்',
+  'All Topics': 'அனைத்து தலைப்புகள்',
+  'Notes': 'குறிப்புகள்',
+  'Quiz': 'வினாடி வினா',
+  'Open today': 'இன்றையதைத் திற',
+  'Date archive': 'தேதி காப்பகம்',
+  'Free + Premium': 'இலவசம் + பிரீமியம்',
+  'TNPSC topics covered': 'TNPSC தலைப்புகள்',
+  'Every published date stays stored here.': 'வெளியிடப்பட்ட ஒவ்வொரு தேதியும் இங்கே சேமிக்கப்படும்.',
+  'Free: today + last 7 days.': 'இலவசம்: இன்று + கடந்த 7 நாட்கள்.',
+  'Check my plan': 'என் திட்டத்தைப் பார்',
+  'Source': 'ஆதாரம்',
+  'Source:': 'ஆதாரம்:',
+  'Easy': 'எளிது',
+  'Medium': 'நடுத்தரம்',
+  'Hard': 'கடினம்',
+  'Administrative Profile': 'நிர்வாக விவரம்',
+  'Administrative Profile:': 'நிர்வாக விவரம்:',
+  'Event/Administrative Profile': 'நிகழ்வு/நிர்வாக விவரம்',
+  'Event/Administrative Profile:': 'நிகழ்வு/நிர்வாக விவரம்:',
+  'Core Objectives': 'முக்கிய நோக்கங்கள்',
+  'Core Objectives:': 'முக்கிய நோக்கங்கள்:',
+  'Core Facts & Objective': 'முக்கிய உண்மைகள் & நோக்கம்',
+  'Core Facts & Objective:': 'முக்கிய உண்மைகள் & நோக்கம்:',
+  'Eligibility & Provisions': 'தகுதி & வழங்கல்கள்',
+  'Eligibility & Provisions:': 'தகுதி & வழங்கல்கள்:',
+  'Coverage & Key Provisions': 'பரப்பு & முக்கிய வழங்கல்கள்',
+  'Coverage & Key Provisions:': 'பரப்பு & முக்கிய வழங்கல்கள்:',
+  'Financial & Technical Specs': 'நிதி & தொழில்நுட்ப விவரங்கள்',
+  'Financial & Technical Specs:': 'நிதி & தொழில்நுட்ப விவரங்கள்:',
+  'Financial, Technical & Statistical Specs': 'நிதி, தொழில்நுட்ப & புள்ளிவிவர விவரங்கள்',
+  'Financial, Technical & Statistical Specs:': 'நிதி, தொழில்நுட்ப & புள்ளிவிவர விவரங்கள்:',
+  'Cultural & Syllabus Link': 'பண்பாடு & பாடத்திட்ட இணைப்பு',
+  'Cultural & Syllabus Link:': 'பண்பாடு & பாடத்திட்ட இணைப்பு:',
+  'Historical & Constitutional Roots': 'வரலாற்று & அரசியலமைப்பு வேர்கள்',
+  'Historical & Constitutional Roots:': 'வரலாற்று & அரசியலமைப்பு வேர்கள்:',
+  'Historical, Constitutional & Policy Roots': 'வரலாற்று, அரசியலமைப்பு & கொள்கை வேர்கள்',
+  'Historical, Constitutional & Policy Roots:': 'வரலாற்று, அரசியலமைப்பு & கொள்கை வேர்கள்:',
+  'Mains Angle': 'முதன்மைத் தேர்வு கோணம்',
+  'Mains Angle:': 'முதன்மைத் தேர்வு கோணம்:',
+  'Prelims Strategy Tip': 'முதல்நிலைத் தேர்வு உத்தி குறிப்பு',
+  'Prelims Strategy Tip:': 'முதல்நிலைத் தேர்வு உத்தி குறிப்பு:',
+  'Tamil Nadu Government & Schemes': 'தமிழ்நாடு அரசு & திட்டங்கள்',
+  'Tamil Nadu Culture, Districts & Heritage': 'தமிழ்நாடு பண்பாடு, மாவட்டங்கள் & பாரம்பரியம்',
+  'Indian Polity & Governance': 'இந்திய அரசியலமைப்பு & ஆளுகை',
+  'Indian Economy, Budget & Banking': 'இந்தியப் பொருளாதாரம், பட்ஜெட் & வங்கி',
+  'Science, Technology & Space': 'அறிவியல், தொழில்நுட்பம் & விண்வெளி',
+  'Environment, Geography & Climate': 'சுற்றுச்சூழல், புவியியல் & காலநிலை',
+  'History, Culture & Awards': 'வரலாறு, பண்பாடு & விருதுகள்',
+  'Sports, Persons & Appointments': 'விளையாட்டு, நபர்கள் & நியமனங்கள்',
+  'Reports, Indices & International Affairs': 'அறிக்கைகள், குறியீடுகள் & சர்வதேச விவகாரங்கள்',
+  'TNPSC & Tamil Nadu Exam Updates': 'TNPSC & தமிழ்நாடு தேர்வு புதுப்பிப்புகள்',
+
 };
 
 /**
@@ -220,6 +275,16 @@ export function translateCommonStudyPattern(rawText: string): string | null {
   const stdMatch = trimmed.match(/^(?:Class\s+)?(\d+)(?:st|nd|rd|th)?\s+Standard$/i);
   if (stdMatch) {
     return `${stdMatch[1]}-ஆம் வகுப்பு`;
+  }
+
+  const topicCountMatch = trimmed.match(/^(\d+)\s*\/\s*(\d+)\s+topics$/i);
+  if (topicCountMatch) {
+    return `${topicCountMatch[1]} / ${topicCountMatch[2]} தலைப்புகள்`;
+  }
+
+  const oneQuestionMatch = trimmed.match(/^(\d+)\s+question$/i);
+  if (oneQuestionMatch) {
+    return `${oneQuestionMatch[1]} கேள்வி`;
   }
 
   // "175 Questions" / "20 MCQs"

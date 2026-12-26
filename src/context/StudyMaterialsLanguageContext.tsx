@@ -19,7 +19,11 @@ interface StudyMaterialsLanguageContextValue {
   retryNonce: number
   translateTextsBatch: (
     texts: string[],
-    type?: 'ui' | 'heading' | 'syllabus' | 'lesson' | 'note_markdown'
+    type?: 'ui' | 'heading' | 'syllabus' | 'lesson' | 'note_markdown',
+    options?: {
+      silent?: boolean
+      onPartial?: (translations: Record<string, string>) => void
+    }
   ) => Promise<Record<string, string>>
   getCachedTranslation: (text: string) => string | null
 }
@@ -28,8 +32,8 @@ const LOCAL_LANG_KEY = 'tnpsc_site_lang'
 const SESSION_LANG_KEY = 'tnpsc_study_materials_lang'
 const LOCAL_CACHE_KEY = 'tnpsc_sm_tr_cache_v1'
 const MAX_LOCAL_CACHE_ENTRIES = 6000
-const CLIENT_BATCH_SIZE = 25
-const CLIENT_CONCURRENCY = 2
+const CLIENT_BATCH_SIZE = 50
+const CLIENT_CONCURRENCY = 4
 const MAX_CLIENT_RETRIES = 3
 
 const StudyMaterialsLanguageContext = createContext<StudyMaterialsLanguageContextValue | null>(null)
@@ -153,7 +157,11 @@ export const StudyMaterialsLanguageProvider: React.FC<{ children: React.ReactNod
   const translateTextsBatch = useCallback(
     async (
       rawTexts: string[],
-      type: 'ui' | 'heading' | 'syllabus' | 'lesson' | 'note_markdown' = 'syllabus'
+      type: 'ui' | 'heading' | 'syllabus' | 'lesson' | 'note_markdown' = 'syllabus',
+      options?: {
+        silent?: boolean
+        onPartial?: (translations: Record<string, string>) => void
+      }
     ): Promise<Record<string, string>> => {
       const results: Record<string, string> = {}
       const missingSet = new Set<string>()
@@ -187,12 +195,14 @@ export const StudyMaterialsLanguageProvider: React.FC<{ children: React.ReactNod
         }
 
         activeJobsRef.current += 1
-        setIsTranslating(true)
-        setError(null)
-        setProgress((prev) => ({
-          completed: prev.completed,
-          total: prev.total + missing.length,
-        }))
+        if (!options?.silent) {
+          setIsTranslating(true)
+          setError(null)
+          setProgress((prev) => ({
+            completed: prev.completed,
+            total: prev.total + missing.length,
+          }))
+        }
 
         const batches: string[][] = []
         for (let i = 0; i < missing.length; i += CLIENT_BATCH_SIZE) {
@@ -279,15 +289,18 @@ export const StudyMaterialsLanguageProvider: React.FC<{ children: React.ReactNod
               }
               if (batchTranslated > 0) {
                 scheduleCachePersist()
+                options?.onPartial?.(batchMap)
               }
-              setProgress((prev) => ({
-                completed: Math.min(prev.total, prev.completed + batch.length),
-                total: prev.total,
-              }))
+              if (!options?.silent) {
+                setProgress((prev) => ({
+                  completed: Math.min(prev.total, prev.completed + batch.length),
+                  total: prev.total,
+                }))
+              }
             }
           }
 
-          if (failedCount > 0) {
+          if (failedCount > 0 && !options?.silent) {
             setError('Some content could not be translated. Click Retry to finish.')
           }
         } finally {
@@ -298,7 +311,7 @@ export const StudyMaterialsLanguageProvider: React.FC<{ children: React.ReactNod
             }
           }
           activeJobsRef.current = Math.max(0, activeJobsRef.current - 1)
-          if (activeJobsRef.current === 0) {
+          if (activeJobsRef.current === 0 && !options?.silent) {
             setIsTranslating(false)
             setProgress({ completed: 0, total: 0 })
           }
