@@ -24,6 +24,8 @@ interface DateCalendarPopoverProps {
   onSelect?: (date: string) => void
   /** Optional prefix shown before the selected date on the trigger. */
   triggerPrefix?: string
+  /** Use a normal opaque calendar background instead of the glass effect. */
+  solidBackground?: boolean
 }
 
 const parseDateValue = (value?: string) => {
@@ -50,6 +52,7 @@ const DateCalendarPopover = ({
   maxDate,
   onSelect,
   triggerPrefix,
+  solidBackground = false,
 }: DateCalendarPopoverProps = {}) => {
   const [today] = useState(() => new Date())
   const triggerRef = useRef<HTMLButtonElement>(null)
@@ -210,7 +213,7 @@ const DateCalendarPopover = ({
           {open && (
             <motion.div
               ref={popoverRef}
-              className="date-pop"
+              className={`date-pop${solidBackground ? ' date-pop--solid' : ''}`}
               style={{ top: position.top, left: position.left, width: position.width }}
               initial={{ opacity: 0, y: -8, scale: 0.97 }}
               animate={{ opacity: 1, y: 0, scale: 1 }}

@@ -104,8 +104,8 @@ const CurrentAffairs = () => {
   const [answers, setAnswers] = useState<Record<number, number>>({});
   const [submitted, setSubmitted] = useState(false);
   const [monthMode, setMonthMode] = useState(false);
-  const [monthItems, setMonthItems] = useState<CurrentAffairsItem[]>([]);
-  const [lockedDayCount, setLockedDayCount] = useState(0);
+  const [monthItems] = useState<CurrentAffairsItem[]>([]);
+  const [lockedDayCount] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [attemptSaved, setAttemptSaved] = useState(false);
@@ -158,25 +158,6 @@ const CurrentAffairs = () => {
     void loadDate(date, date === today);
   };
 
-  const loadMonthCompilation = async () => {
-    setLoading(true);
-    setError(null);
-    setSubmitted(false);
-    setAnswers({});
-    try {
-      const data = await readJson(await apiFetch(`/api/current-affairs/month/${month}`));
-      setArchiveDays(data.days || []);
-      setTopics(data.topics || FALLBACK_CURRENT_AFFAIRS_TOPICS);
-      setMonthItems(data.items || []);
-      setLockedDayCount(Number(data.lockedDayCount || 0));
-      setMonthMode(true);
-      setMode('quiz');
-    } catch (loadError: any) {
-      setError(loadError.message || 'Unable to load monthly compilation.');
-    } finally {
-      setLoading(false);
-    }
-  };
 
   const visibleItems = useMemo(() => {
     const source = monthMode ? monthItems : payload?.items || [];
@@ -257,6 +238,7 @@ const CurrentAffairs = () => {
             value={selectedDate}
             maxDate={today}
             onSelect={selectDate}
+            solidBackground
           />
           <button
             type="button"
@@ -277,23 +259,14 @@ const CurrentAffairs = () => {
           </button>
         </div>
 
-        <div className="ca-month-controls">
-          <input
-            type="month"
-            max={today.slice(0, 7)}
-            value={month}
-            onChange={(event) => {
-              setMonth(event.target.value);
-              void loadArchive(event.target.value).catch((loadError) => setError(loadError.message));
-            }}
-          />
-          <button type="button" onClick={() => void loadMonthCompilation()}>
-            <CalendarDays size={16} /> Month compilation
-          </button>
-          <button type="button" onClick={() => void loadDate(selectedDate, selectedDate === today)} aria-label="Refresh">
-            <RefreshCw size={16} className={loading ? 'ca-spin' : ''} />
-          </button>
-        </div>
+        <button
+          type="button"
+          className="ca-refresh-button"
+          onClick={() => void loadDate(selectedDate, selectedDate === today)}
+          aria-label="Refresh"
+        >
+          <RefreshCw size={16} className={loading ? 'ca-spin' : ''} />
+        </button>
       </section>
 
       {error && <div className="ca-student-error">{error}</div>}
