@@ -13,7 +13,6 @@ const SKIP_TAGS = new Set([
   'INPUT',
   'TEXTAREA',
   'SELECT',
-  'OPTION',
 ])
 const TRANSLATABLE_ATTRS = ['placeholder', 'title', 'aria-label'] as const
 const TAMIL_CHAR_REGEX = /[\u0B80-\u0BFF]/
