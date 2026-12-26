@@ -50,7 +50,8 @@ Scheme/Programme, Launched/Announced by, Date/Period, Objective,
 Beneficiaries/Eligibility, Benefit/Allocation, Implementation and TNPSC
 angle; other topics use Topic/Event, Authority/Organisation, Date/Place, Key
 facts, Significance and TNPSC angle. Omit fields the verified source does not
-support instead of inventing them.
+support instead of inventing them. Store and display every note as separate
+bullet points, one labelled point per line — never as one paragraph.
 
 ## Question quality rules
 
