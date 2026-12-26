@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import {
   Award,
@@ -109,6 +109,8 @@ const CurrentAffairs = () => {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [attemptSaved, setAttemptSaved] = useState(false);
+  const [activeSlide, setActiveSlide] = useState(0);
+  const touchStartX = useRef<number | null>(null);
 
   const loadArchive = useCallback(async (monthToLoad: string) => {
     const data = await readJson(
@@ -127,6 +129,7 @@ const CurrentAffairs = () => {
       setAnswers({});
       setAttemptSaved(false);
       setMonthMode(false);
+      setActiveSlide(0);
       try {
         const data = await readJson(
           await apiFetch(useTodayEndpoint ? '/api/current-affairs/today' : `/api/current-affairs/days/${date}`)
@@ -163,6 +166,26 @@ const CurrentAffairs = () => {
     const source = monthMode ? monthItems : payload?.items || [];
     return topicFilter === 'all' ? source : source.filter((item) => item.topicKey === topicFilter);
   }, [monthItems, monthMode, payload?.items, topicFilter]);
+
+  useEffect(() => {
+    setActiveSlide((current) => Math.min(current, Math.max(visibleItems.length - 1, 0)));
+  }, [visibleItems.length]);
+
+  const goToSlide = (index: number) => {
+    setActiveSlide(Math.max(0, Math.min(index, Math.max(visibleItems.length - 1, 0))));
+  };
+
+  const handleSlideTouchStart = (event: React.TouchEvent) => {
+    touchStartX.current = event.touches[0]?.clientX ?? null;
+  };
+
+  const handleSlideTouchEnd = (event: React.TouchEvent) => {
+    if (touchStartX.current === null) return;
+    const endX = event.changedTouches[0]?.clientX ?? touchStartX.current;
+    const delta = endX - touchStartX.current;
+    if (Math.abs(delta) > 48) goToSlide(activeSlide + (delta < 0 ? 1 : -1));
+    touchStartX.current = null;
+  };
 
   const topicCounts = useMemo(() => {
     const counts = new Map<string, number>();
@@ -251,10 +274,10 @@ const CurrentAffairs = () => {
         </div>
 
         <div className="ca-mode-toggle" role="tablist" aria-label="Current Affairs view">
-          <button type="button" className={mode === 'notes' ? 'active' : ''} onClick={() => setMode('notes')}>
+          <button type="button" className={mode === 'notes' ? 'active' : ''} onClick={() => { setMode('notes'); setActiveSlide(0); }}>
             <BookOpen size={16} /> Notes
           </button>
-          <button type="button" className={mode === 'quiz' ? 'active' : ''} onClick={() => setMode('quiz')}>
+          <button type="button" className={mode === 'quiz' ? 'active' : ''} onClick={() => { setMode('quiz'); setActiveSlide(0); }}>
             <ListChecks size={16} /> Quiz
           </button>
         </div>
@@ -277,7 +300,7 @@ const CurrentAffairs = () => {
             <button
               type="button"
               className={`ca-topic-profile ${topicFilter === 'all' ? 'active' : ''}`}
-              onClick={() => setTopicFilter('all')}
+              onClick={() => { setTopicFilter('all'); setActiveSlide(0); }}
               aria-pressed={topicFilter === 'all'}
             >
               <span className="ca-topic-avatar">
@@ -296,7 +319,7 @@ const CurrentAffairs = () => {
                     type="button"
                     key={topic.key}
                     className={`ca-topic-profile ${topicFilter === topic.key ? 'active' : ''}`}
-                    onClick={() => setTopicFilter(topic.key)}
+                    onClick={() => { setTopicFilter(topic.key); setActiveSlide(0); }}
                     aria-pressed={topicFilter === topic.key}
                   >
                     <span className="ca-topic-avatar">
@@ -347,12 +370,59 @@ const CurrentAffairs = () => {
                 </div>
               )}
 
-              <div className="ca-student-items">
-                {visibleItems.map((item, index) => {
+              {mode === 'notes' && (
+                <div className="ca-slide-controls" aria-label="Topic slides">
+                  <button
+                    type="button"
+                    onClick={() => goToSlide(activeSlide - 1)}
+                    disabled={activeSlide === 0}
+                    aria-label="Previous topic slide"
+                  >
+                    <ChevronLeft size={18} /> Previous
+                  </button>
+                  <div className="ca-slide-dots">
+                    {visibleItems.map((slideItem, slideIndex) => (
+                      <button
+                        type="button"
+                        key={`slide-dot-${slideItem.id}`}
+                        className={slideIndex === activeSlide ? 'active' : ''}
+                        onClick={() => goToSlide(slideIndex)}
+                        aria-label={`Open topic slide ${slideIndex + 1}`}
+                        aria-current={slideIndex === activeSlide ? 'true' : undefined}
+                      >
+                        {slideIndex + 1}
+                      </button>
+                    ))}
+                  </div>
+                  <strong>{activeSlide + 1} / {visibleItems.length}</strong>
+                  <button
+                    type="button"
+                    onClick={() => goToSlide(activeSlide + 1)}
+                    disabled={activeSlide >= visibleItems.length - 1}
+                    aria-label="Next topic slide"
+                  >
+                    Next <ChevronRight size={18} />
+                  </button>
+                </div>
+              )}
+
+              <div
+                className={`ca-student-items${mode === 'notes' ? ' ca-slide-stage' : ''}`}
+                onTouchStart={mode === 'notes' ? handleSlideTouchStart : undefined}
+                onTouchEnd={mode === 'notes' ? handleSlideTouchEnd : undefined}
+              >
+                {(mode === 'notes'
+                  ? visibleItems.slice(activeSlide, activeSlide + 1)
+                  : visibleItems
+                ).map((item, renderedIndex) => {
+                  const index = mode === 'notes' ? activeSlide : renderedIndex;
                   const selected = answers[item.id];
                   const isCorrect = selected === item.correctAnswer;
                   return (
-                    <article key={`${item.date || selectedDate}-${item.id}`} className="ca-student-item">
+                    <article
+                      key={`${item.date || selectedDate}-${item.id}-${mode === 'notes' ? activeSlide : 'quiz'}`}
+                      className={`ca-student-item${mode === 'notes' ? ' ca-topic-slide' : ''}`}
+                    >
                       {mode === 'notes' ? (
                         <>
                           <div className="ca-student-item-meta">
@@ -366,15 +436,19 @@ const CurrentAffairs = () => {
                           <ul className="ca-student-note-points">
                             {notePoints(item.note).map((point, pointIndex) => {
                               const separator = point.indexOf(':');
-                              const hasLabel = separator > 0 && separator < 48;
+                              const hasLabel = separator > 0 && separator < 72;
+                              const isTip = point.startsWith('Prelims Strategy Tip:');
                               return (
-                                <li key={`${item.id}-point-${pointIndex}`}>
+                                <li
+                                  key={`${item.id}-point-${pointIndex}`}
+                                  className={isTip ? 'ca-prelims-tip' : ''}
+                                >
                                   {hasLabel ? (
                                     <>
                                       <strong>{point.slice(0, separator + 1)}</strong>
-                                      {' '}{point.slice(separator + 1).trim()}
+                                      <span>{point.slice(separator + 1).trim()}</span>
                                     </>
-                                  ) : point}
+                                  ) : <span>{point}</span>}
                                 </li>
                               );
                             })}
