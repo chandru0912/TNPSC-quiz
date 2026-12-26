@@ -3,8 +3,8 @@
   display: grid;
   gap: 1rem;
   margin: 0 auto;
-  max-width: 1280px;
-  padding: 1.25rem;
+  max-width: 1540px;
+  padding: 1.5rem 2rem 3.5rem;
   width: 100%;
 }
 
@@ -273,7 +273,7 @@
   align-items: start;
   display: grid;
   gap: 1rem;
-  grid-template-columns: minmax(0, 1fr) 330px;
+  grid-template-columns: minmax(0, 1fr);
 }
 
 .ca-student-main,
@@ -673,9 +673,21 @@
   to { transform: rotate(360deg); }
 }
 
+.ca-student-main,
+.ca-student-items,
+.ca-topic-slide {
+  min-width: 0;
+  width: 100%;
+}
+
+.ca-student-side {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
 @media (max-width: 1050px) {
   .ca-student-layout,
-  .ca-student-hero {
+  .ca-student-hero,
+  .ca-student-side {
     grid-template-columns: 1fr;
   }
 }
