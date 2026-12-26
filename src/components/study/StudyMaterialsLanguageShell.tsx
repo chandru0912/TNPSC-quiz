@@ -78,6 +78,44 @@ export const WebsiteLanguageScope: React.FC<{ enabled: boolean; children: React.
 
   const isWritingDomRef = useRef(false)
 
+  // Global background prewarm: on every page, silently cache Tamil for the
+  // visible English text before the user taps தமிழ், so the toggle is a
+  // local-cache hit everywhere (not only Current Affairs).
+  useEffect(() => {
+    if (!enabled || language !== 'en') return
+    let cancelled = false
+    const timer = window.setTimeout(() => {
+      const root = scopeRef.current
+      if (!root || cancelled) return
+      const priority = new Set<string>()
+      const rest = new Set<string>()
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
+      let current: Node | null = walker.nextNode()
+      while (current) {
+        const textNode = current as Text
+        current = walker.nextNode()
+        if (shouldSkipElement(textNode.parentElement)) continue
+        const trimmed = (textNode.nodeValue ?? '').trim()
+        if (!isTranslatableText(trimmed)) continue
+        if (getCachedTranslation(trimmed)) continue
+        const parent = textNode.parentElement
+        const isPriority = Boolean(
+          parent?.closest('h1,h2,h3,button,a,nav,[role="tab"],label')
+        )
+        ;(isPriority ? priority : rest).add(trimmed)
+        if (priority.size + rest.size >= 220) break
+      }
+      const texts = [...priority, ...rest].slice(0, 180)
+      if (texts.length && !cancelled) {
+        void translateTextsBatch(texts, 'ui', { silent: true })
+      }
+    }, 900)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
+  }, [enabled, language, location.pathname, location.search, getCachedTranslation, translateTextsBatch])
+
   useEffect(() => {
     let cancelled = false
     if (typeof document !== 'undefined') {
