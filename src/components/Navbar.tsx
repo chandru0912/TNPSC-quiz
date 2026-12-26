@@ -28,8 +28,8 @@ const Navbar = () => {
     { path: '/dashboard', label: 'Dashboard', icon: BarChart3 },
     { path: '/materials', label: 'Study Materials', icon: BookOpen },
     { path: '/practice', label: 'MCQ Practice', icon: FileText },
-    { path: '/current-affairs', label: 'Current Affairs', icon: Newspaper },
     { path: '/mock-tests', label: 'Mock Tests', icon: GraduationCap },
+    { path: '/current-affairs', label: 'Current Affairs', icon: Newspaper },
     { path: '/previous-papers', label: 'Previous Papers', icon: FileText },
   ]
 

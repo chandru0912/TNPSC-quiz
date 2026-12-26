@@ -8,6 +8,7 @@ import {
   ChevronRight,
   Crown,
   ExternalLink,
+  Layers,
   ListChecks,
   Lock,
   Newspaper,
@@ -158,6 +159,8 @@ const CurrentAffairs = () => {
     return counts;
   }, [monthItems, monthMode, payload?.items]);
 
+  const totalItemCount = monthMode ? monthItems.length : payload?.items.length || 0;
+
   const score = visibleItems.reduce(
     (total, item) => total + (answers[item.id] === item.correctAnswer ? 1 : 0),
     0
@@ -266,23 +269,36 @@ const CurrentAffairs = () => {
 
       <section className="ca-student-layout">
         <div className="ca-student-main">
-          <div className="ca-topic-chips">
-            <button type="button" className={topicFilter === 'all' ? 'active' : ''} onClick={() => setTopicFilter('all')}>
-              All topics
+          <section className="ca-topic-profile" aria-label="Current Affairs topics">
+            <button
+              type="button"
+              className={`ca-topic-profile-head ${topicFilter === 'all' ? 'active' : ''}`}
+              onClick={() => setTopicFilter('all')}
+            >
+              <span className="ca-topic-avatar"><Layers size={22} /></span>
+              <span className="ca-topic-profile-copy">
+                <strong>All Topics</strong>
+                <small>TNPSC Daily Current Affairs</small>
+              </span>
+              <span className="ca-topic-total">{totalItemCount}</span>
             </button>
-            {topics
-              .filter((topic) => (topicCounts.get(topic.key) || 0) > 0)
-              .map((topic) => (
-                <button
-                  type="button"
-                  key={topic.key}
-                  className={topicFilter === topic.key ? 'active' : ''}
-                  onClick={() => setTopicFilter(topic.key)}
-                >
-                  {topic.label} · {topicCounts.get(topic.key)}
-                </button>
-              ))}
-          </div>
+
+            <div className="ca-topic-list">
+              {topics
+                .filter((topic) => (topicCounts.get(topic.key) || 0) > 0)
+                .map((topic) => (
+                  <button
+                    type="button"
+                    key={topic.key}
+                    className={topicFilter === topic.key ? 'active' : ''}
+                    onClick={() => setTopicFilter(topic.key)}
+                  >
+                    <span>{topic.label}</span>
+                    <strong>{topicCounts.get(topic.key)}</strong>
+                  </button>
+                ))}
+            </div>
+          </section>
 
           {loading ? (
             <div className="ca-student-empty">Loading Current Affairs…</div>
@@ -321,15 +337,24 @@ const CurrentAffairs = () => {
                   const isCorrect = selected === item.correctAnswer;
                   return (
                     <article key={`${item.date || selectedDate}-${item.id}`} className="ca-student-item">
-                      <div className="ca-student-item-meta">
-                        <span>{index + 1}. {item.topicLabel}</span>
-                        <small>
-                          {item.date ? `${formatCurrentAffairsDate(item.date)} · ` : ''}
-                          {item.unitNumber ? `Unit ${item.unitNumber} · ` : ''}{item.difficulty}
-                        </small>
-                      </div>
-                      <h2>{item.headline}</h2>
-                      <p className="ca-student-note">{item.note}</p>
+                      {mode === 'notes' ? (
+                        <>
+                          <div className="ca-student-item-meta">
+                            <span>{index + 1}. {item.topicLabel}</span>
+                            <small>
+                              {item.date ? `${formatCurrentAffairsDate(item.date)} · ` : ''}
+                              {item.unitNumber ? `Unit ${item.unitNumber} · ` : ''}{item.difficulty}
+                            </small>
+                          </div>
+                          <h2>{item.headline}</h2>
+                          <p className="ca-student-note">{item.note}</p>
+                        </>
+                      ) : (
+                        <div className="ca-student-item-meta ca-quiz-meta">
+                          <span>Question {index + 1}</span>
+                          <small>{item.difficulty}</small>
+                        </div>
+                      )}
 
                       {mode === 'quiz' && (
                         <div className="ca-student-quiz">
@@ -364,9 +389,11 @@ const CurrentAffairs = () => {
                         </div>
                       )}
 
-                      <a className="ca-student-source" href={item.sourceUrl} target="_blank" rel="noreferrer">
-                        Source: {item.sourceName} <ExternalLink size={14} />
-                      </a>
+                      {(mode === 'notes' || submitted) && (
+                        <a className="ca-student-source" href={item.sourceUrl} target="_blank" rel="noreferrer">
+                          Source: {item.sourceName} <ExternalLink size={14} />
+                        </a>
+                      )}
                     </article>
                   );
                 })}

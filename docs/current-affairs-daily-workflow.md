@@ -1,5 +1,10 @@
 # TNPSC Daily Current Affairs workflow
 
+Always use the saved master prompt in
+`docs/current-affairs-master-prompt.md` (also saved for Muse at
+`~/workspace/tnpsc/current-affairs-master-prompt.md`) for every daily
+Current Affairs generation.
+
 ## Product behaviour
 
 - Student route: `/current-affairs`
@@ -12,6 +17,9 @@
   `mcq_practice` entitlement, which is included in MCQ Practice and Test Batch.
 - If today’s set is not published yet, students see the latest published date
   with a notice instead of a blank page.
+- Notes mode shows the headline, short note and source. Quiz mode is
+  question-only: it shows the standalone question and options without the
+  headline, note paragraph or source until after submission.
 
 ## TNPSC topics and daily target
 
@@ -37,6 +45,25 @@ Union ministries, RBI, ISRO, Election Commission, Supreme Court/High Court,
 Gazette notifications, and the organisation that issued a report or award.
 Every item must carry `sourceName` and a direct `sourceUrl`. Do not copy news
 article text; write an original short note, MCQ and explanation from the fact.
+Notes must be crisp and structured under the master prompt: schemes use
+Scheme/Programme, Launched/Announced by, Date/Period, Objective,
+Beneficiaries/Eligibility, Benefit/Allocation, Implementation and TNPSC
+angle; other topics use Topic/Event, Authority/Organisation, Date/Place, Key
+facts, Significance and TNPSC angle. Omit fields the verified source does not
+support instead of inventing them.
+
+## Question quality rules
+
+- Generate standard, TNPSC-pattern questions of good quality. Each question
+  must stand alone and be answerable without reading the note paragraph.
+- Do not create paragraph-based, passage-based or “according to the above
+  note” questions for the daily quiz.
+- Ask one clear, exam-relevant fact per question. Avoid trivial wording,
+  ambiguous options, negative traps and options that are obviously unrelated.
+- Keep all four options plausible and in the same category/unit where
+  applicable. Balance correct-answer positions across A/B/C/D.
+- The explanation should briefly confirm the fact after submission; it should
+  not be needed to understand the question.
 
 ## Daily publishing steps
 
