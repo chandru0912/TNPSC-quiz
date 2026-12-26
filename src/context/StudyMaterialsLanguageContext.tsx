@@ -34,7 +34,7 @@ const LOCAL_CACHE_KEY = 'tnpsc_sm_tr_cache_v1'
 const MAX_LOCAL_CACHE_ENTRIES = 6000
 const CLIENT_BATCH_SIZE = 50
 const CLIENT_CONCURRENCY = 4
-const MAX_CLIENT_RETRIES = 3
+const MAX_CLIENT_RETRIES = 1
 
 const StudyMaterialsLanguageContext = createContext<StudyMaterialsLanguageContextValue | null>(null)
 
@@ -105,6 +105,7 @@ export const StudyMaterialsLanguageProvider: React.FC<{ children: React.ReactNod
   const cacheRef = useRef<Map<string, string>>(loadLocalCache())
   const inFlightTextRef = useRef<Map<string, Promise<string | null>>>(new Map())
   const activeJobsRef = useRef(0)
+  const visibleJobsRef = useRef(0)
   const saveTimerRef = useRef<number | null>(null)
 
   const scheduleCachePersist = useCallback(() => {
@@ -195,6 +196,7 @@ export const StudyMaterialsLanguageProvider: React.FC<{ children: React.ReactNod
         }
 
         activeJobsRef.current += 1
+        if (!options?.silent) visibleJobsRef.current += 1
         if (!options?.silent) {
           setIsTranslating(true)
           setError(null)
@@ -231,7 +233,7 @@ export const StudyMaterialsLanguageProvider: React.FC<{ children: React.ReactNod
               const res = await apiFetch('/api/study-materials/translate', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                timeoutMs: 65000,
+                timeoutMs: 25000,
                 body: JSON.stringify({
                   items,
                   targetLang: 'ta',
@@ -311,9 +313,12 @@ export const StudyMaterialsLanguageProvider: React.FC<{ children: React.ReactNod
             }
           }
           activeJobsRef.current = Math.max(0, activeJobsRef.current - 1)
-          if (activeJobsRef.current === 0 && !options?.silent) {
-            setIsTranslating(false)
-            setProgress({ completed: 0, total: 0 })
+          if (!options?.silent) {
+            visibleJobsRef.current = Math.max(0, visibleJobsRef.current - 1)
+            if (visibleJobsRef.current === 0) {
+              setIsTranslating(false)
+              setProgress({ completed: 0, total: 0 })
+            }
           }
         }
       }
