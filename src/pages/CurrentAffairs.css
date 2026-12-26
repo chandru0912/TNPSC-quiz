@@ -1,11 +1,17 @@
 .ca-student {
+  background:
+    radial-gradient(900px 520px at 12% -8%, rgba(20, 184, 166, 0.2), transparent 62%),
+    radial-gradient(820px 520px at 92% 0%, rgba(124, 58, 237, 0.24), transparent 60%),
+    linear-gradient(160deg, #071a2e 0%, #0b2239 48%, #101b3d 100%);
+  border: 1px solid rgba(45, 212, 191, 0.2);
+  border-radius: 24px;
   color: #e2e8f0;
   display: grid;
   gap: 1rem;
-  margin: 0 auto;
+  margin: 0.75rem auto 1.25rem;
   max-width: 1280px;
   padding: 1.25rem;
-  width: 100%;
+  width: calc(100% - 1.5rem);
 }
 
 .ca-student-hero,
@@ -14,7 +20,7 @@
 .ca-student-item,
 .ca-student-empty,
 .ca-student-locked {
-  background: linear-gradient(145deg, rgba(15, 23, 42, 0.94), rgba(30, 27, 75, 0.68));
+  background: linear-gradient(145deg, rgba(8, 47, 73, 0.96), rgba(23, 37, 84, 0.92));
   border: 1px solid rgba(255, 215, 0, 0.18);
   border-radius: 20px;
   box-shadow: 0 18px 45px rgba(0, 0, 0, 0.2);
@@ -213,8 +219,7 @@
 }
 
 .ca-date-nav,
-.ca-mode-toggle,
-.ca-month-controls {
+.ca-mode-toggle {
   align-items: center;
   display: flex;
   flex-wrap: wrap;
@@ -236,32 +241,9 @@
   padding: 0.68rem 1.35rem;
 }
 
-/* Homepage “Start Practice” royal amethyst/violet/blue glass reference. */
-.ca-month-controls button:first-of-type {
-  background:
-    radial-gradient(130% 120% at 50% -10%, rgba(255, 255, 255, 0.38) 0%, rgba(216, 180, 254, 0.2) 36%, transparent 70%),
-    linear-gradient(135deg, rgba(147, 51, 234, 0.55) 0%, rgba(109, 40, 217, 0.46) 42%, rgba(59, 130, 246, 0.48) 100%);
-  border-color: rgba(196, 181, 253, 0.55);
-  box-shadow:
-    0 12px 32px -4px rgba(124, 58, 237, 0.5),
-    0 4px 16px rgba(59, 130, 246, 0.28),
-    inset 0 1px 1px rgba(255, 255, 255, 0.75),
-    inset 0 -2px 4px rgba(76, 29, 149, 0.35);
-  color: #fff;
-  padding: 0.72rem 1.45rem;
-  text-shadow: 0 1px 3px rgba(15, 23, 42, 0.45);
-}
-
-.ca-month-controls button:first-of-type:hover:not(:disabled) {
-  background:
-    radial-gradient(130% 120% at 50% -10%, rgba(255, 255, 255, 0.48) 0%, rgba(216, 180, 254, 0.28) 36%, transparent 70%),
-    linear-gradient(135deg, rgba(168, 85, 247, 0.65) 0%, rgba(124, 58, 237, 0.56) 42%, rgba(59, 130, 246, 0.58) 100%);
-  border-color: rgba(233, 213, 255, 0.85);
-  box-shadow:
-    0 18px 42px -4px rgba(139, 92, 246, 0.65),
-    0 0 28px rgba(167, 139, 250, 0.45),
-    inset 0 1px 1px rgba(255, 255, 255, 0.9),
-    inset 0 -2px 4px rgba(76, 29, 149, 0.4);
+.ca-refresh-button {
+  padding-inline: 0;
+  width: 46px;
 }
 
 .ca-date-nav > button {
@@ -711,8 +693,7 @@
 
   .ca-student-controls,
   .ca-date-nav,
-  .ca-mode-toggle,
-  .ca-month-controls {
+  .ca-mode-toggle {
     align-items: stretch;
     width: 100%;
   }
@@ -726,13 +707,7 @@
     width: 100%;
   }
 
-  .ca-month-controls input {
-    flex: 1;
-    min-width: 0;
-  }
-
-  .ca-mode-toggle button,
-  .ca-month-controls button {
+  .ca-mode-toggle button {
     flex: 1;
   }
 
@@ -746,6 +721,91 @@
   }
 
   .ca-student-options {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* Slide-by-slide topic revision cards, following the PDF revision-sheet pattern. */
+.ca-slide-controls {
+  align-items: center;
+  display: flex;
+  gap: 0.65rem;
+  justify-content: space-between;
+}
+
+.ca-slide-controls > strong {
+  color: #99f6e4;
+  font-size: 0.85rem;
+  white-space: nowrap;
+}
+
+.ca-slide-dots {
+  display: flex;
+  flex: 1;
+  gap: 0.35rem;
+  justify-content: center;
+  overflow-x: auto;
+  padding: 0.2rem;
+  scrollbar-width: thin;
+}
+
+.ca-student .ca-slide-dots button {
+  flex: 0 0 34px;
+  height: 34px;
+  min-height: 34px;
+  padding: 0;
+  width: 34px;
+}
+
+.ca-slide-stage {
+  min-height: 420px;
+}
+
+.ca-topic-slide {
+  animation: ca-slide-in 0.32s cubic-bezier(0.16, 1, 0.3, 1);
+  background: linear-gradient(160deg, #082f49 0%, #172554 100%);
+  border-color: rgba(45, 212, 191, 0.34);
+  box-shadow: 0 22px 48px rgba(0, 0, 0, 0.34);
+}
+
+@keyframes ca-slide-in {
+  from { opacity: 0; transform: translateX(28px); }
+  to { opacity: 1; transform: translateX(0); }
+}
+
+.ca-student-note-points li {
+  align-items: start;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.16);
+  display: grid;
+  gap: 0.8rem;
+  grid-template-columns: minmax(180px, 240px) minmax(0, 1fr);
+  padding: 0.62rem 0 0.62rem 1.35rem;
+}
+
+.ca-student-note-points li::before {
+  top: 1.18rem;
+}
+
+.ca-student-note-points li.ca-prelims-tip {
+  background: rgba(255, 215, 0, 0.1);
+  border: 1px solid rgba(255, 215, 0, 0.34);
+  border-radius: 14px;
+  margin-top: 0.35rem;
+  padding-right: 0.85rem;
+}
+
+@media (max-width: 700px) {
+  .ca-slide-controls {
+    flex-wrap: wrap;
+  }
+
+  .ca-slide-dots {
+    order: 3;
+    width: 100%;
+  }
+
+  .ca-student-note-points li {
+    gap: 0.25rem;
     grid-template-columns: 1fr;
   }
 }

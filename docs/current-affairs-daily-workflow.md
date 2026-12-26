@@ -45,13 +45,16 @@ Union ministries, RBI, ISRO, Election Commission, Supreme Court/High Court,
 Gazette notifications, and the organisation that issued a report or award.
 Every item must carry `sourceName` and a direct `sourceUrl`. Do not copy news
 article text; write an original short note, MCQ and explanation from the fact.
-Notes must be crisp and structured under the master prompt: schemes use
-Scheme/Programme, Launched/Announced by, Date/Period, Objective,
-Beneficiaries/Eligibility, Benefit/Allocation, Implementation and TNPSC
-angle; other topics use Topic/Event, Authority/Organisation, Date/Place, Key
-facts, Significance and TNPSC angle. Omit fields the verified source does not
-support instead of inventing them. Store and display every note as separate
-bullet points, one labelled point per line — never as one paragraph.
+Notes must follow Moonzoro's PDF reference pattern in the master prompt: a
+7-pillar TNPSC analysis for every topic, followed by a Prelims Strategy Tip.
+Schemes use Administrative Profile, Core Objectives, Eligibility &
+Provisions, Financial & Technical Specs, Cultural & Syllabus Link, Historical
+& Constitutional Roots and Mains Angle. Other topics use the adapted
+Event/Administrative Profile, Core Facts & Objective, Coverage & Key
+Provisions, Financial/Technical/Statistical Specs, Cultural & Syllabus Link,
+Historical/Constitutional/Policy Roots and Mains Angle. Omit unsupported
+details instead of inventing them. Store and display every note as separate
+bullet points, one labelled pillar per line — never as one paragraph.
 
 ## Question quality rules
 

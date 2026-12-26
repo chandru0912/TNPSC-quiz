@@ -30,35 +30,55 @@ Quiz mode must show only the question and options. Do not generate
 paragraph-based, passage-based or “according to the above note” questions.
 Each question must be answerable without reading the note.
 
-## Scheme structure
+## PDF reference pattern — 7-Pillar TNPSC analysis
+
+Moonzoro's reference PDF is saved at
+`~/workspace/tnpsc/current-affairs-reference-pattern.pdf`. Generate every
+Current Affairs topic in that revision-sheet pattern: a structured 7-pillar
+breakdown, followed by a Prelims Strategy Tip. Keep it as separate labelled
+bullet points, one pillar per line, never as one paragraph.
 
 For every government scheme, programme, mission, policy or welfare measure,
-align the crisp note in this order whenever the verified source provides the
-detail:
+use these pillars in order:
 
-- **Scheme/Programme:** official name
-- **Launched/Announced by:** government, department or authority
-- **Date/Period:** launch, announcement or implementation date
-- **Objective:** why it was introduced
-- **Beneficiaries/Eligibility:** who is covered
-- **Benefit/Allocation:** amount, assistance, coverage or key target
-- **Implementation:** department, agency, model or important mechanism
-- **TNPSC angle:** the fact most likely to be asked in Group 1
+- **1. Administrative Profile:** announced/launched by, nodal department or
+  authority, announcement/effective date and implementation agency.
+- **2. Core Objectives:** why it was introduced and the outcome it seeks.
+- **3. Eligibility & Provisions:** beneficiaries, eligibility, coverage and
+  what each group receives.
+- **4. Financial & Technical Specs:** allocation, unit cost, targets,
+  technology, model or other exact figures.
+- **5. Cultural & Syllabus Link:** Tamil Nadu culture/heritage link and the
+  relevant TNPSC unit/syllabus connection, including a quick-reference pairing
+  when the verified source supports one.
+- **6. Historical & Constitutional Roots:** verified historical timeline,
+  constitutional article/amendment, Act or policy foundation.
+- **7. Mains Angle:** strengths, challenges and way forward, based only on the
+  verified facts.
+- **Prelims Strategy Tip:** exact beneficiary brackets, figures, dates, places
+  or pairings most likely to be asked in statement-based Group 1 questions.
 
-Do not invent a missing field. Omit it or state only what the verified source
-supports.
+For non-scheme topics (polity, economy, science, environment, culture,
+awards, sports, reports, international affairs and TNPSC updates), keep the
+same 7-pillar revision pattern with these adapted labels:
 
-## Non-scheme topic structure
+- **1. Event/Administrative Profile:** topic/event, authority/organisation,
+  date and place.
+- **2. Core Facts & Objective:** what happened and why it matters.
+- **3. Coverage & Key Provisions:** who/what is covered and the main
+  components, categories or findings.
+- **4. Financial, Technical & Statistical Specs:** exact amounts,
+  percentages, ranks, technology, records or other testable figures.
+- **5. Cultural & Syllabus Link:** relevant TNPSC unit, Tamil Nadu link or
+  quick-reference pairing where supported.
+- **6. Historical, Constitutional & Policy Roots:** verified background,
+  article/Act, previous record or policy foundation.
+- **7. Mains Angle:** significance, strengths, challenges and way forward.
+- **Prelims Strategy Tip:** the exact fact most likely to be asked.
 
-For polity, economy, science, environment, culture, awards, sports, reports,
-international affairs and TNPSC updates, use the same disciplined structure:
-
-- **Topic/Event:** what happened
-- **Authority/Organisation:** who announced, conducted or issued it
-- **Date/Place:** when and where, if relevant
-- **Key facts:** only verified names, numbers, ranks, dates and outcomes
-- **Significance:** why it matters for TNPSC Group 1
-- **TNPSC angle:** the most testable fact
+Do not invent a missing pillar detail. If a pillar has no verified detail,
+state the supported syllabus/significance link briefly or omit that unsupported
+detail rather than adding an unverified fact.
 
 ## Source and verification rules
 
