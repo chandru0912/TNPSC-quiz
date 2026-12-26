@@ -244,12 +244,6 @@ const CurrentAffairs = () => {
             </div>
           )}
         </div>
-        <div className="ca-student-date-card">
-          <span>India date</span>
-          <strong>{formatCurrentAffairsDate(today)}</strong>
-          <small>New date starts automatically at midnight IST. Old dates remain in the archive.</small>
-          <button type="button" onClick={() => selectDate(today)}>Open today</button>
-        </div>
       </section>
 
       <section className="ca-student-controls">
@@ -282,14 +276,19 @@ const CurrentAffairs = () => {
           </button>
         </div>
 
-        <button
-          type="button"
-          className="ca-refresh-button"
-          onClick={() => void loadDate(selectedDate, selectedDate === today)}
-          aria-label="Refresh"
-        >
-          <RefreshCw size={16} className={loading ? 'ca-spin' : ''} />
-        </button>
+        <div className="ca-control-actions">
+          <button type="button" className="ca-open-today-button" onClick={() => selectDate(today)}>
+            Open today
+          </button>
+          <button
+            type="button"
+            className="ca-refresh-button"
+            onClick={() => void loadDate(selectedDate, selectedDate === today)}
+            aria-label="Refresh"
+          >
+            <RefreshCw size={16} className={loading ? 'ca-spin' : ''} />
+          </button>
+        </div>
       </section>
 
       {error && <div className="ca-student-error">{error}</div>}
