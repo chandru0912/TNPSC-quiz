@@ -15,20 +15,60 @@ const isSameDay = (a: Date, b: Date) =>
 
 type Position = { top: number; left: number; width: number }
 
+interface DateCalendarPopoverProps {
+  /** Controlled selected date in YYYY-MM-DD format. */
+  value?: string
+  /** Latest selectable date in YYYY-MM-DD format. */
+  maxDate?: string
+  /** Called with YYYY-MM-DD when a date is selected. */
+  onSelect?: (date: string) => void
+  /** Optional prefix shown before the selected date on the trigger. */
+  triggerPrefix?: string
+}
+
+const parseDateValue = (value?: string) => {
+  if (!value) return null
+  const [year, month, day] = value.split('-').map(Number)
+  if (!year || !month || !day) return null
+  return new Date(year, month - 1, day)
+}
+
+const formatDateValue = (date: Date) => {
+  const year = date.getFullYear()
+  const month = String(date.getMonth() + 1).padStart(2, '0')
+  const day = String(date.getDate()).padStart(2, '0')
+  return `${year}-${month}-${day}`
+}
+
 /**
- * The existing top-right date chip, now a button that opens a calendar popover.
- * The chip markup/label is unchanged — only behaviour was added.
+ * Dashboard calendar popover. Without props it keeps the original dashboard
+ * behaviour; Current Affairs passes a controlled value and selection callback
+ * so the exact same calendar interface selects the archive date.
  */
-const DateCalendarPopover = () => {
+const DateCalendarPopover = ({
+  value,
+  maxDate,
+  onSelect,
+  triggerPrefix,
+}: DateCalendarPopoverProps = {}) => {
   const [today] = useState(() => new Date())
   const triggerRef = useRef<HTMLButtonElement>(null)
   const popoverRef = useRef<HTMLDivElement>(null)
+  const controlledDate = parseDateValue(value)
+  const maximumDate = parseDateValue(maxDate)
 
   const [open, setOpen] = useState(false)
-  const [selectedDate, setSelectedDate] = useState<Date>(today)
-  const [viewDate, setViewDate] = useState(
-    () => new Date(today.getFullYear(), today.getMonth(), 1),
-  )
+  const [selectedDate, setSelectedDate] = useState<Date>(controlledDate || today)
+  const [viewDate, setViewDate] = useState(() => {
+    const initial = controlledDate || today
+    return new Date(initial.getFullYear(), initial.getMonth(), 1)
+  })
+
+  useEffect(() => {
+    if (controlledDate) setSelectedDate(controlledDate)
+    // controlledDate is derived from the value string on each render.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [value])
   const [position, setPosition] = useState<Position>({
     top: 0,
     left: 0,
@@ -129,10 +169,21 @@ const DateCalendarPopover = () => {
   }
 
   const selectDay = (day: number) => {
-    setSelectedDate(new Date(year, month, day))
+    const nextDate = new Date(year, month, day)
+    if (maximumDate && nextDate > maximumDate) return
+    setSelectedDate(nextDate)
+    if (onSelect) {
+      onSelect(formatDateValue(nextDate))
+      setOpen(false)
+    }
   }
 
-  const chipLabel = today.toLocaleDateString('en-IN', {
+  const canGoNextMonth = !maximumDate ||
+    year < maximumDate.getFullYear() ||
+    (year === maximumDate.getFullYear() && month < maximumDate.getMonth())
+
+  const chipDate = value ? selectedDate : today
+  const chipLabel = chipDate.toLocaleDateString('en-IN', {
     weekday: 'short',
     day: 'numeric',
     month: 'short',
@@ -148,10 +199,10 @@ const DateCalendarPopover = () => {
         onClick={toggleOpen}
         aria-haspopup="dialog"
         aria-expanded={open}
-        aria-label={`Current date ${chipLabel}. Open calendar`}
+        aria-label={`Selected date ${chipLabel}. Open calendar`}
       >
         <Calendar size={16} />
-        <span>{chipLabel}</span>
+        <span>{triggerPrefix ? `${triggerPrefix} ${chipLabel}` : chipLabel}</span>
       </button>
 
       {createPortal(
@@ -185,6 +236,7 @@ const DateCalendarPopover = () => {
                   type="button"
                   className="date-pop-nav"
                   onClick={() => changeMonth(1)}
+                  disabled={!canGoNextMonth}
                   aria-label="Next month"
                 >
                   <ChevronRight size={18} />
@@ -214,6 +266,7 @@ const DateCalendarPopover = () => {
                   const date = new Date(year, month, day)
                   const isSelected = isSameDay(date, selectedDate)
                   const isToday = isSameDay(date, today)
+                  const isDisabled = Boolean(maximumDate && date > maximumDate)
 
                   return (
                     <button
@@ -227,6 +280,7 @@ const DateCalendarPopover = () => {
                         .filter(Boolean)
                         .join(' ')}
                       onClick={() => selectDay(day)}
+                      disabled={isDisabled}
                       aria-pressed={isSelected}
                       aria-label={date.toLocaleDateString('en-IN', {
                         weekday: 'long',

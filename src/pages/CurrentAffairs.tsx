@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import {
+  Award,
   BookOpen,
   CalendarDays,
   CheckCircle2,
@@ -8,14 +9,25 @@ import {
   ChevronRight,
   Crown,
   ExternalLink,
+  Globe2,
+  GraduationCap,
+  IndianRupee,
+  Landmark,
   Layers,
+  Leaf,
   ListChecks,
   Lock,
   Newspaper,
+  Palette,
   RefreshCw,
+  Rocket,
+  Scale,
   Sparkles,
+  Trophy,
   XCircle,
+  type LucideIcon,
 } from 'lucide-react';
+import DateCalendarPopover from '../components/DateCalendarPopover';
 import { apiFetch } from '../utils/api';
 import { useStudentAuth } from '../context/StudentAuthContext';
 import {
@@ -55,6 +67,26 @@ async function readJson(response: Response) {
     throw new Error(json?.message || `Request failed (${response.status})`);
   }
   return json.data;
+}
+
+const TOPIC_ICONS: Record<string, LucideIcon> = {
+  'tamil-nadu-government-schemes': Landmark,
+  'tamil-nadu-culture-heritage': Palette,
+  'indian-polity-governance': Scale,
+  'indian-economy-budget': IndianRupee,
+  'science-technology-space': Rocket,
+  'environment-geography-climate': Leaf,
+  'history-culture-awards': Award,
+  'sports-persons-appointments': Trophy,
+  'reports-indices-international': Globe2,
+  'tnpsc-exam-updates': GraduationCap,
+};
+
+function notePoints(note: string) {
+  return note
+    .split(/\r?\n|(?<=[.!?])\s+(?=[A-Z][A-Za-z /&-]{2,40}:)/)
+    .map((point) => point.replace(/^\s*(?:[-•*]|\d+[.)])\s*/, '').trim())
+    .filter(Boolean);
 }
 
 const CurrentAffairs = () => {
@@ -221,11 +253,10 @@ const CurrentAffairs = () => {
           <button type="button" onClick={() => selectDate(shiftDate(selectedDate, -1))} aria-label="Previous date">
             <ChevronLeft size={19} />
           </button>
-          <input
-            type="date"
-            max={today}
+          <DateCalendarPopover
             value={selectedDate}
-            onChange={(event) => selectDate(event.target.value)}
+            maxDate={today}
+            onSelect={selectDate}
           />
           <button
             type="button"
@@ -269,35 +300,43 @@ const CurrentAffairs = () => {
 
       <section className="ca-student-layout">
         <div className="ca-student-main">
-          <section className="ca-topic-profile" aria-label="Current Affairs topics">
+          <section className="ca-topic-profiles" aria-label="Current Affairs topics">
             <button
               type="button"
-              className={`ca-topic-profile-head ${topicFilter === 'all' ? 'active' : ''}`}
+              className={`ca-topic-profile ${topicFilter === 'all' ? 'active' : ''}`}
               onClick={() => setTopicFilter('all')}
+              aria-pressed={topicFilter === 'all'}
             >
-              <span className="ca-topic-avatar"><Layers size={22} /></span>
-              <span className="ca-topic-profile-copy">
-                <strong>All Topics</strong>
-                <small>TNPSC Daily Current Affairs</small>
+              <span className="ca-topic-avatar">
+                <span className="ca-topic-avatar-inner"><Layers size={25} /></span>
               </span>
-              <span className="ca-topic-total">{totalItemCount}</span>
+              <span className="ca-topic-name" title={`All Topics · ${totalItemCount}`}>All Topics</span>
             </button>
 
-            <div className="ca-topic-list">
-              {topics
-                .filter((topic) => (topicCounts.get(topic.key) || 0) > 0)
-                .map((topic) => (
+            {topics
+              .filter((topic) => (topicCounts.get(topic.key) || 0) > 0)
+              .map((topic) => {
+                const TopicIcon = TOPIC_ICONS[topic.key] || Newspaper;
+                return (
                   <button
                     type="button"
                     key={topic.key}
-                    className={topicFilter === topic.key ? 'active' : ''}
+                    className={`ca-topic-profile ${topicFilter === topic.key ? 'active' : ''}`}
                     onClick={() => setTopicFilter(topic.key)}
+                    aria-pressed={topicFilter === topic.key}
                   >
-                    <span>{topic.label}</span>
-                    <strong>{topicCounts.get(topic.key)}</strong>
+                    <span className="ca-topic-avatar">
+                      <span className="ca-topic-avatar-inner"><TopicIcon size={25} /></span>
+                    </span>
+                    <span
+                      className="ca-topic-name"
+                      title={`${topic.label} · ${topicCounts.get(topic.key)}`}
+                    >
+                      {topic.label}
+                    </span>
                   </button>
-                ))}
-            </div>
+                );
+              })}
           </section>
 
           {loading ? (
@@ -347,7 +386,22 @@ const CurrentAffairs = () => {
                             </small>
                           </div>
                           <h2>{item.headline}</h2>
-                          <p className="ca-student-note">{item.note}</p>
+                          <ul className="ca-student-note-points">
+                            {notePoints(item.note).map((point, pointIndex) => {
+                              const separator = point.indexOf(':');
+                              const hasLabel = separator > 0 && separator < 48;
+                              return (
+                                <li key={`${item.id}-point-${pointIndex}`}>
+                                  {hasLabel ? (
+                                    <>
+                                      <strong>{point.slice(0, separator + 1)}</strong>
+                                      {' '}{point.slice(separator + 1).trim()}
+                                    </>
+                                  ) : point}
+                                </li>
+                              );
+                            })}
+                          </ul>
                         </>
                       ) : (
                         <div className="ca-student-item-meta ca-quiz-meta">

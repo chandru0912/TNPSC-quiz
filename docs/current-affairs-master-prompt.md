@@ -20,7 +20,8 @@ For every item, prepare:
 
 1. **Headline** — short, factual and exam-relevant.
 2. **Crisp structured note** — original English wording, stored for the
-   website translator to present in Tamil.
+   website translator to present in Tamil. Write it as separate bullet
+   points, one labelled point per line. Never write the note as one paragraph.
 3. **Standalone MCQ** — one standard-quality TNPSC-pattern question with four
    plausible options, correct answer and a brief explanation.
 4. **Source** — direct source name and URL.
