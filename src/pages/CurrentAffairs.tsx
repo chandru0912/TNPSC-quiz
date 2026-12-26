@@ -380,21 +380,6 @@ const CurrentAffairs = () => {
                   >
                     <ChevronLeft size={18} /> Previous
                   </button>
-                  <div className="ca-slide-dots">
-                    {visibleItems.map((slideItem, slideIndex) => (
-                      <button
-                        type="button"
-                        key={`slide-dot-${slideItem.id}`}
-                        className={slideIndex === activeSlide ? 'active' : ''}
-                        onClick={() => goToSlide(slideIndex)}
-                        aria-label={`Open topic slide ${slideIndex + 1}`}
-                        aria-current={slideIndex === activeSlide ? 'true' : undefined}
-                      >
-                        {slideIndex + 1}
-                      </button>
-                    ))}
-                  </div>
-                  <strong>{activeSlide + 1} / {visibleItems.length}</strong>
                   <button
                     type="button"
                     onClick={() => goToSlide(activeSlide + 1)}
