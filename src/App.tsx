@@ -9,7 +9,7 @@ import StudentDashboardLayout from './layouts/StudentDashboardLayout'
 import StudentPreviewBanner from './components/StudentPreviewBanner'
 import { StudentAuthProvider } from './context/StudentAuthContext'
 import { StudyMaterialsLanguageProvider } from './context/StudyMaterialsLanguageContext'
-import { StudyMaterialsLanguageShell } from './components/study/StudyMaterialsLanguageShell'
+import { StudyMaterialsLanguageShell, WebsiteLanguageScope } from './components/study/StudyMaterialsLanguageShell'
 import { CookieConsentProvider } from './context/CookieConsentContext'
 import { ErrorBoundary } from './components/ErrorBoundary'
 import { AppUpdateBanner } from './components/AppUpdateBanner'
@@ -229,7 +229,11 @@ function AppShell() {
       <AiOfficeBackdrop />
 
       {!isPrivateOwnerRoute && <StudentPreviewBanner />}
-      {shouldShowGlobalNavbar && <Navbar />}
+      {shouldShowGlobalNavbar && (
+        <WebsiteLanguageScope enabled={!isAdmin && !isPrivateOwnerRoute}>
+          <Navbar />
+        </WebsiteLanguageScope>
+      )}
 
       <main className={`main-content ${!shouldShowGlobalNavbar ? 'no-global-header' : ''} ${isAdmin ? 'admin-main-mode' : ''} ${isDashboardRoute ? 'student-dashboard-main-mode' : ''}`}>
         <ErrorBoundary
@@ -239,6 +243,8 @@ function AppShell() {
         >
           <Suspense fallback={<RouteLoadingFallback />}>
             <Routes>
+          {/* Global fast English <-> Tamil translator on every non-admin page */}
+          <Route element={<StudyMaterialsLanguageShell />}>
           <Route path="/" element={<Home />} />
           <Route path="/about-us" element={<AboutUsPage />} />
           <Route path="/user-policy" element={<UserPolicyPage />} />
@@ -256,8 +262,7 @@ function AppShell() {
             <Route path="/dashboard/privacy-policy" element={<PrivacyPolicyPage />} />
             <Route path="/privacy-policy" element={<PrivacyPolicyPage />} />
 
-            {/* Study Materials Section — Scoped Global English <-> Tamil Translator */}
-            <Route element={<StudyMaterialsLanguageShell />}>
+            {/* Study Materials Section */}
               <Route path="/materials" element={<StudyMaterials />} />
               <Route path="/school-materials" element={<SchoolMaterials />} />
 
@@ -294,9 +299,8 @@ function AppShell() {
                 <Route path="/study-materials/practice" element={<StudyMaterialsPractice />} />
               </Route>
               <Route path="/current-affairs" element={<CurrentAffairs />} />
-            </Route>
 
-            {/* Protected Previous Papers & Mark List Routes (outside Study Materials translator scope) */}
+            {/* Protected Previous Papers & Mark List Routes */}
             <Route element={<RequireStudentAuthRoute />}>
               <Route path="/previous-papers/test/:paperId" element={<PreviousPaperTest />} />
               <Route path="/mark-list" element={<MarkList />} />
@@ -311,6 +315,7 @@ function AppShell() {
 
           <Route path="/login" element={<Login />} />
           <Route path="/register" element={<Register />} />
+          </Route>
           <Route path="/owner-login" element={<OwnerLogin />} />
           <Route element={<RequireAdminAuthRoute />}>
             <Route path="/admin" element={<Admin />} />
@@ -321,7 +326,11 @@ function AppShell() {
         </ErrorBoundary>
       </main>
 
-      {!isPrivateOwnerRoute && !isDashboardRoute && <SiteFooter />}
+      {!isPrivateOwnerRoute && !isDashboardRoute && (
+        <WebsiteLanguageScope enabled={!isAdmin}>
+          <SiteFooter />
+        </WebsiteLanguageScope>
+      )}
       <AppUpdateBanner />
     </div>
   )
