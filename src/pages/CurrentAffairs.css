@@ -8,7 +8,6 @@
   width: 100%;
 }
 
-.ca-student-hero,
 .ca-student-controls,
 .ca-student-panel,
 .ca-student-item,
@@ -273,7 +272,7 @@
   align-items: start;
   display: grid;
   gap: 1rem;
-  grid-template-columns: minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr) 330px;
 }
 
 .ca-student-main,
@@ -681,7 +680,7 @@
 }
 
 .ca-student-side {
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: minmax(0, 1fr);
 }
 
 @media (max-width: 1050px) {
@@ -786,4 +785,27 @@
     gap: 0.25rem;
     grid-template-columns: 1fr;
   }
+}
+
+.ca-slide-count {
+  color: #fde68a;
+  font-size: 0.9rem;
+  text-align: center;
+  white-space: nowrap;
+}
+
+
+.ca-control-actions {
+  align-items: center;
+  display: flex;
+  gap: 0.5rem;
+  margin-left: auto;
+}
+
+.ca-student .ca-open-today-button {
+  background: linear-gradient(135deg, #ffd700, #f59e0b);
+  border-color: rgba(255, 255, 255, 0.55);
+  color: #060913;
+  font-weight: 800;
+  padding: 0.72rem 1.2rem;
 }
