@@ -1,0 +1,449 @@
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Link, useSearchParams } from 'react-router-dom';
+import {
+  BookOpen,
+  CalendarDays,
+  CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
+  Crown,
+  ExternalLink,
+  ListChecks,
+  Lock,
+  Newspaper,
+  RefreshCw,
+  Sparkles,
+  XCircle,
+} from 'lucide-react';
+import { apiFetch } from '../utils/api';
+import { useStudentAuth } from '../context/StudentAuthContext';
+import {
+  FALLBACK_CURRENT_AFFAIRS_TOPICS,
+  formatCurrentAffairsDate,
+  getTodayInIndia,
+  shiftDate,
+  type CurrentAffairsDay,
+  type CurrentAffairsItem,
+  type CurrentAffairsTopic,
+} from '../data/currentAffairs';
+import './CurrentAffairs.css';
+
+interface DayPayload {
+  today: string;
+  date: string;
+  requestedDate?: string;
+  isToday?: boolean;
+  pendingToday?: boolean;
+  latestAvailableDate?: string | null;
+  available: boolean;
+  pending?: boolean;
+  access: {
+    isFuture: boolean;
+    isFree: boolean;
+    isPremium: boolean;
+    locked: boolean;
+    freeFrom: string;
+  };
+  day: CurrentAffairsDay | null;
+  items: CurrentAffairsItem[];
+}
+
+async function readJson(response: Response) {
+  const json = await response.json().catch(() => null);
+  if (!response.ok || json?.status !== 'success') {
+    throw new Error(json?.message || `Request failed (${response.status})`);
+  }
+  return json.data;
+}
+
+const CurrentAffairs = () => {
+  const { isAuthenticated } = useStudentAuth();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const today = useMemo(() => getTodayInIndia(), []);
+  const initialDate = searchParams.get('date') || today;
+  const [selectedDate, setSelectedDate] = useState(initialDate > today ? today : initialDate);
+  const [month, setMonth] = useState(selectedDate.slice(0, 7));
+  const [payload, setPayload] = useState<DayPayload | null>(null);
+  const [archiveDays, setArchiveDays] = useState<CurrentAffairsDay[]>([]);
+  const [topics, setTopics] = useState<CurrentAffairsTopic[]>(FALLBACK_CURRENT_AFFAIRS_TOPICS);
+  const [topicFilter, setTopicFilter] = useState('all');
+  const [mode, setMode] = useState<'notes' | 'quiz'>('notes');
+  const [answers, setAnswers] = useState<Record<number, number>>({});
+  const [submitted, setSubmitted] = useState(false);
+  const [monthMode, setMonthMode] = useState(false);
+  const [monthItems, setMonthItems] = useState<CurrentAffairsItem[]>([]);
+  const [lockedDayCount, setLockedDayCount] = useState(0);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [attemptSaved, setAttemptSaved] = useState(false);
+
+  const loadArchive = useCallback(async (monthToLoad: string) => {
+    const data = await readJson(
+      await apiFetch(`/api/current-affairs/archive?month=${encodeURIComponent(monthToLoad)}`)
+    );
+    setArchiveDays(data.days || []);
+    setTopics(data.topics || FALLBACK_CURRENT_AFFAIRS_TOPICS);
+    return data;
+  }, []);
+
+  const loadDate = useCallback(
+    async (date: string, useTodayEndpoint = false) => {
+      setLoading(true);
+      setError(null);
+      setSubmitted(false);
+      setAnswers({});
+      setAttemptSaved(false);
+      setMonthMode(false);
+      try {
+        const data = await readJson(
+          await apiFetch(useTodayEndpoint ? '/api/current-affairs/today' : `/api/current-affairs/days/${date}`)
+        );
+        setPayload(data);
+        const actualDate = data.date || date;
+        setSelectedDate(actualDate);
+        setMonth(actualDate.slice(0, 7));
+        await loadArchive(actualDate.slice(0, 7));
+      } catch (loadError: any) {
+        setError(loadError.message || 'Unable to load Current Affairs.');
+      } finally {
+        setLoading(false);
+      }
+    },
+    [loadArchive]
+  );
+
+  useEffect(() => {
+    const requestedDate = searchParams.get('date');
+    void loadDate(requestedDate || today, !requestedDate);
+    // Load once on entry. Later date changes are explicit user actions.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const selectDate = (date: string) => {
+    if (!date || date > today) return;
+    setSearchParams({ date });
+    void loadDate(date, date === today);
+  };
+
+  const loadMonthCompilation = async () => {
+    setLoading(true);
+    setError(null);
+    setSubmitted(false);
+    setAnswers({});
+    try {
+      const data = await readJson(await apiFetch(`/api/current-affairs/month/${month}`));
+      setArchiveDays(data.days || []);
+      setTopics(data.topics || FALLBACK_CURRENT_AFFAIRS_TOPICS);
+      setMonthItems(data.items || []);
+      setLockedDayCount(Number(data.lockedDayCount || 0));
+      setMonthMode(true);
+      setMode('quiz');
+    } catch (loadError: any) {
+      setError(loadError.message || 'Unable to load monthly compilation.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const visibleItems = useMemo(() => {
+    const source = monthMode ? monthItems : payload?.items || [];
+    return topicFilter === 'all' ? source : source.filter((item) => item.topicKey === topicFilter);
+  }, [monthItems, monthMode, payload?.items, topicFilter]);
+
+  const topicCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    (monthMode ? monthItems : payload?.items || []).forEach((item) => {
+      counts.set(item.topicKey, (counts.get(item.topicKey) || 0) + 1);
+    });
+    return counts;
+  }, [monthItems, monthMode, payload?.items]);
+
+  const score = visibleItems.reduce(
+    (total, item) => total + (answers[item.id] === item.correctAnswer ? 1 : 0),
+    0
+  );
+
+  const submitQuiz = async () => {
+    setSubmitted(true);
+    if (!isAuthenticated || monthMode || !payload?.day) return;
+    try {
+      await readJson(
+        await apiFetch(`/api/current-affairs/days/${payload.date}/attempt`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ answers }),
+        })
+      );
+      setAttemptSaved(true);
+    } catch {
+      setAttemptSaved(false);
+    }
+  };
+
+  const isLocked = Boolean(payload?.access?.locked && !monthMode);
+  const displayTitle = monthMode
+    ? `${new Intl.DateTimeFormat('en-IN', { month: 'long', year: 'numeric', timeZone: 'UTC' }).format(
+        new Date(`${month}-01T00:00:00.000Z`)
+      )} Compilation`
+    : payload?.day?.title || `${formatCurrentAffairsDate(selectedDate)} Current Affairs`;
+
+  return (
+    <main className="ca-student">
+      <section className="ca-student-hero">
+        <div>
+          <span className="ca-student-kicker"><Newspaper size={16} /> TNPSC Daily Current Affairs</span>
+          <h1>{displayTitle}</h1>
+          <p>
+            Date-wise TNPSC facts and MCQs across Tamil Nadu schemes, polity, economy,
+            science, environment, awards, sports and exam updates.
+          </p>
+          {payload?.pendingToday && (
+            <div className="ca-student-notice">
+              <Sparkles size={16} />
+              Today’s set is being prepared. Showing the latest published date:
+              {' '}{payload.latestAvailableDate ? formatCurrentAffairsDate(payload.latestAvailableDate) : '—'}.
+            </div>
+          )}
+        </div>
+        <div className="ca-student-date-card">
+          <span>India date</span>
+          <strong>{formatCurrentAffairsDate(today)}</strong>
+          <small>New date starts automatically at midnight IST. Old dates remain in the archive.</small>
+          <button type="button" onClick={() => selectDate(today)}>Open today</button>
+        </div>
+      </section>
+
+      <section className="ca-student-controls">
+        <div className="ca-date-nav">
+          <button type="button" onClick={() => selectDate(shiftDate(selectedDate, -1))} aria-label="Previous date">
+            <ChevronLeft size={19} />
+          </button>
+          <input
+            type="date"
+            max={today}
+            value={selectedDate}
+            onChange={(event) => selectDate(event.target.value)}
+          />
+          <button
+            type="button"
+            disabled={selectedDate >= today}
+            onClick={() => selectDate(shiftDate(selectedDate, 1))}
+            aria-label="Next date"
+          >
+            <ChevronRight size={19} />
+          </button>
+        </div>
+
+        <div className="ca-mode-toggle" role="tablist" aria-label="Current Affairs view">
+          <button type="button" className={mode === 'notes' ? 'active' : ''} onClick={() => setMode('notes')}>
+            <BookOpen size={16} /> Notes
+          </button>
+          <button type="button" className={mode === 'quiz' ? 'active' : ''} onClick={() => setMode('quiz')}>
+            <ListChecks size={16} /> Quiz
+          </button>
+        </div>
+
+        <div className="ca-month-controls">
+          <input
+            type="month"
+            max={today.slice(0, 7)}
+            value={month}
+            onChange={(event) => {
+              setMonth(event.target.value);
+              void loadArchive(event.target.value).catch((loadError) => setError(loadError.message));
+            }}
+          />
+          <button type="button" onClick={() => void loadMonthCompilation()}>
+            <CalendarDays size={16} /> Month compilation
+          </button>
+          <button type="button" onClick={() => void loadDate(selectedDate, selectedDate === today)} aria-label="Refresh">
+            <RefreshCw size={16} className={loading ? 'ca-spin' : ''} />
+          </button>
+        </div>
+      </section>
+
+      {error && <div className="ca-student-error">{error}</div>}
+
+      <section className="ca-student-layout">
+        <div className="ca-student-main">
+          <div className="ca-topic-chips">
+            <button type="button" className={topicFilter === 'all' ? 'active' : ''} onClick={() => setTopicFilter('all')}>
+              All topics
+            </button>
+            {topics
+              .filter((topic) => (topicCounts.get(topic.key) || 0) > 0)
+              .map((topic) => (
+                <button
+                  type="button"
+                  key={topic.key}
+                  className={topicFilter === topic.key ? 'active' : ''}
+                  onClick={() => setTopicFilter(topic.key)}
+                >
+                  {topic.label} · {topicCounts.get(topic.key)}
+                </button>
+              ))}
+          </div>
+
+          {loading ? (
+            <div className="ca-student-empty">Loading Current Affairs…</div>
+          ) : isLocked ? (
+            <div className="ca-student-locked">
+              <Lock size={34} />
+              <h2>This archive date is Premium</h2>
+              <p>
+                Today and the last 7 days are free. Full date archive and monthly compilations
+                are included with MCQ Practice and Test Batch.
+              </p>
+              <Link to="/dashboard/subscription"><Crown size={17} /> View subscription plans</Link>
+            </div>
+          ) : visibleItems.length === 0 ? (
+            <div className="ca-student-empty">
+              <Newspaper size={34} />
+              <h2>No published Current Affairs for this selection yet</h2>
+              <p>
+                {selectedDate === today
+                  ? 'Today’s verified set will appear here after publishing.'
+                  : 'Choose another archive date or open today’s set.'}
+              </p>
+              <button type="button" onClick={() => selectDate(today)}>Open today</button>
+            </div>
+          ) : (
+            <>
+              {monthMode && lockedDayCount > 0 && (
+                <div className="ca-student-notice">
+                  <Lock size={16} /> {lockedDayCount} older day(s) in this month are Premium and are not included below.
+                </div>
+              )}
+
+              <div className="ca-student-items">
+                {visibleItems.map((item, index) => {
+                  const selected = answers[item.id];
+                  const isCorrect = selected === item.correctAnswer;
+                  return (
+                    <article key={`${item.date || selectedDate}-${item.id}`} className="ca-student-item">
+                      <div className="ca-student-item-meta">
+                        <span>{index + 1}. {item.topicLabel}</span>
+                        <small>
+                          {item.date ? `${formatCurrentAffairsDate(item.date)} · ` : ''}
+                          {item.unitNumber ? `Unit ${item.unitNumber} · ` : ''}{item.difficulty}
+                        </small>
+                      </div>
+                      <h2>{item.headline}</h2>
+                      <p className="ca-student-note">{item.note}</p>
+
+                      {mode === 'quiz' && (
+                        <div className="ca-student-quiz">
+                          <h3>{item.questionText}</h3>
+                          <div className="ca-student-options">
+                            {item.options.map((option, optionIndex) => {
+                              const isSelected = selected === optionIndex;
+                              const showCorrect = submitted && optionIndex === item.correctAnswer;
+                              const showWrong = submitted && isSelected && !isCorrect;
+                              return (
+                                <button
+                                  type="button"
+                                  key={optionIndex}
+                                  className={`${isSelected ? 'selected' : ''} ${showCorrect ? 'correct' : ''} ${showWrong ? 'wrong' : ''}`}
+                                  disabled={submitted}
+                                  onClick={() => setAnswers((current) => ({ ...current, [item.id]: optionIndex }))}
+                                >
+                                  <strong>{String.fromCharCode(65 + optionIndex)}</strong>
+                                  <span>{option}</span>
+                                  {showCorrect && <CheckCircle2 size={18} />}
+                                  {showWrong && <XCircle size={18} />}
+                                </button>
+                              );
+                            })}
+                          </div>
+                          {submitted && (
+                            <div className={`ca-student-explanation ${isCorrect ? 'correct' : 'wrong'}`}>
+                              <strong>{isCorrect ? 'Correct' : `Correct answer: ${String.fromCharCode(65 + item.correctAnswer)}`}</strong>
+                              <p>{item.explanation}</p>
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      <a className="ca-student-source" href={item.sourceUrl} target="_blank" rel="noreferrer">
+                        Source: {item.sourceName} <ExternalLink size={14} />
+                      </a>
+                    </article>
+                  );
+                })}
+              </div>
+
+              {mode === 'quiz' && (
+                <div className="ca-student-submit-bar">
+                  {submitted ? (
+                    <>
+                      <strong>Score: {score} / {visibleItems.length}</strong>
+                      <span>{attemptSaved ? 'Attempt saved to your account.' : 'Review the explanations above.'}</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAnswers({});
+                          setSubmitted(false);
+                          setAttemptSaved(false);
+                        }}
+                      >
+                        Retry
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <span>{Object.keys(answers).length} of {visibleItems.length} answered</span>
+                      <button type="button" onClick={() => void submitQuiz()}>Submit quiz</button>
+                    </>
+                  )}
+                </div>
+              )}
+            </>
+          )}
+        </div>
+
+        <aside className="ca-student-side">
+          <div className="ca-student-panel">
+            <h2><CalendarDays size={18} /> Date archive</h2>
+            <p>Every published date stays stored here.</p>
+            <div className="ca-student-archive">
+              {archiveDays.length === 0 && <span>No published dates in this month yet.</span>}
+              {archiveDays.map((archiveDay) => (
+                <button
+                  type="button"
+                  key={archiveDay.id}
+                  className={archiveDay.date === selectedDate && !monthMode ? 'active' : ''}
+                  onClick={() => selectDate(archiveDay.date)}
+                >
+                  <span>{formatCurrentAffairsDate(archiveDay.date)}</span>
+                  <small>
+                    {archiveDay.publishedItemCount} questions
+                    {archiveDay.access?.locked ? ' · Premium' : archiveDay.access?.isFree ? ' · Free' : ''}
+                  </small>
+                  {archiveDay.access?.locked && <Lock size={15} />}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="ca-student-panel">
+            <h2><Crown size={18} /> Free + Premium</h2>
+            <p><strong>Free:</strong> today + last 7 days.</p>
+            <p><strong>Premium:</strong> full archive and month compilations with MCQ Practice / Test Batch.</p>
+            <Link to="/dashboard/subscription">Check my plan</Link>
+          </div>
+
+          <div className="ca-student-panel">
+            <h2>TNPSC topics covered</h2>
+            <ul>
+              {topics.map((topic) => (
+                <li key={topic.key}>{topic.label}</li>
+              ))}
+            </ul>
+          </div>
+        </aside>
+      </section>
+    </main>
+  );
+};
+
+export default CurrentAffairs;

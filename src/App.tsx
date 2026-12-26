@@ -78,6 +78,7 @@ const Group4UnitDetail = lazyWithRetry(() => import('./pages/Group4UnitDetail'))
 const Group4Lessons = lazyWithRetry(() => import('./pages/Group4Lessons'))
 const Group4UnitClass = lazyWithRetry(() => import('./pages/Group4UnitClass'))
 const MCQPractice = lazyWithRetry(() => import('./pages/MCQPractice'))
+const CurrentAffairs = lazyWithRetry(() => import('./pages/CurrentAffairs'))
 const StudyMaterialsPractice = lazyWithRetry(() => import('./pages/StudyMaterialsPractice'))
 const StudyNotesPage = lazyWithRetry(() => import('./pages/StudyNotesPage'))
 const MockTests = lazyWithRetry(() => import('./pages/MockTests'))
@@ -166,6 +167,7 @@ function AppShell() {
       '/school-materials',
       '/study-materials',
       '/practice',
+      '/current-affairs',
       '/mock-tests',
       '/previous-papers',
       '/mark-list',
@@ -300,6 +302,7 @@ function AppShell() {
             </Route>
             <Route path="/practice" element={<MCQPractice />} />
             <Route path="/practice/*" element={<MCQPractice />} />
+            <Route path="/current-affairs" element={<CurrentAffairs />} />
             <Route path="/mock-tests" element={<MockTests />} />
             <Route path="/previous-papers" element={<PreviousPapers />} />
             <Route path="/progress-tracker" element={<ProgressTracker />} />

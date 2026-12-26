@@ -91,7 +91,7 @@ export async function ensureSubscriptionHistorySchema(): Promise<void> {
             false,
             1,
             'Focused topic-wise and subject-wise objective question practice with performance tracking.',
-            '["Topic-wise MCQ Practice", "Subject-wise question practice", "Available published MCQ questions", "Student performance tracking", "Practice history"]'::jsonb,
+            '["Topic-wise MCQ Practice", "Subject-wise question practice", "Available published MCQ questions", "Student performance tracking", "Practice history", "Full Daily Current Affairs archive"]'::jsonb,
             '["mcq_practice"]'::jsonb
           ),
           (
@@ -132,8 +132,8 @@ export async function ensureSubscriptionHistorySchema(): Promise<void> {
             true,
             true,
             4,
-            'All-in-one combined exam practice subscription unlocking all three practice modules.',
-            '["Combined MCQ Practice access", "Combined Mock Test access", "Combined Previous Papers access", "One combined subscription for all three exam practice modules"]'::jsonb,
+            'All-in-one combined exam practice subscription unlocking all practice modules and the full Current Affairs archive.',
+            '["Combined MCQ Practice access", "Combined Mock Test access", "Combined Previous Papers access", "Full Daily Current Affairs archive", "One combined subscription for all exam practice modules"]'::jsonb,
             '["mcq_practice", "mock_test", "previous_papers"]'::jsonb
           )
         ON CONFLICT (id) DO UPDATE SET
@@ -143,6 +143,16 @@ export async function ensureSubscriptionHistorySchema(): Promise<void> {
           entitlements = CASE WHEN subscription_plans.entitlements = '[]'::jsonb THEN EXCLUDED.entitlements ELSE subscription_plans.entitlements END,
           is_featured = EXCLUDED.is_featured,
           sort_order = EXCLUDED.sort_order
+      `);
+
+      // Current Affairs premium archive is bundled with MCQ Practice (and therefore
+      // Test Batch); append the feature to existing plan rows without changing price.
+      await pool.query(`
+        UPDATE subscription_plans
+           SET features = features || '["Full Daily Current Affairs archive"]'::jsonb,
+               updated_at = CURRENT_TIMESTAMP
+         WHERE id IN ('mcq_practice', 'test_batch')
+           AND NOT (features @> '["Full Daily Current Affairs archive"]'::jsonb)
       `);
     })().catch((err) => {
       schemaPromise = null;

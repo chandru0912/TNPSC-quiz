@@ -8,6 +8,7 @@ import {
   ListChecks,
   FileText,
   GraduationCap,
+  Newspaper,
   Archive,
   Award,
   TrendingUp,
@@ -218,12 +219,13 @@ export const StudentSidebar: React.FC<StudentSidebarProps> = ({
   };
   const userGroup = formatExamCategoryLabel(activeStudent?.targetGroup);
 
-  // 8 Required Learning Navigation Items
+  // Learning Navigation Items
   const navItems = [
     { label: 'Overview', to: '/dashboard', icon: LayoutDashboard },
     { label: 'Study Materials', to: '/materials', icon: BookOpen },
     { label: 'Textbook Library', to: '/school-materials', icon: ListChecks },
     { label: 'MCQ Practice', to: '/practice', icon: FileText },
+    { label: 'Current Affairs', to: '/current-affairs', icon: Newspaper },
     { label: 'Mock Tests', to: '/mock-tests', icon: GraduationCap },
     { label: 'Previous Year Questions', to: '/previous-papers', icon: Archive },
     { label: 'Performance Analytics', to: '/performance-analytics', icon: BarChart3 },
