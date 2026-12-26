@@ -380,6 +380,9 @@ const CurrentAffairs = () => {
                   >
                     <ChevronLeft size={18} /> Previous
                   </button>
+                  <strong className="ca-slide-count">
+                    {activeSlide + 1} / {visibleItems.length} topics
+                  </strong>
                   <button
                     type="button"
                     onClick={() => goToSlide(activeSlide + 1)}

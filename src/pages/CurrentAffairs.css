@@ -787,3 +787,10 @@
     grid-template-columns: 1fr;
   }
 }
+
+.ca-slide-count {
+  color: #fde68a;
+  font-size: 0.9rem;
+  text-align: center;
+  white-space: nowrap;
+}
