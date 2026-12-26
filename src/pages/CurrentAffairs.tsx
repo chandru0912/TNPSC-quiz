@@ -336,7 +336,7 @@ const CurrentAffairs = () => {
                       {topic.label}
                     </span>
                     <span className="ca-topic-count">
-                      {topicCounts.get(topic.key)} questions
+                      {topicCounts.get(topic.key)} {topicCounts.get(topic.key) === 1 ? 'question' : 'questions'}
                     </span>
                   </button>
                 );
@@ -501,7 +501,7 @@ const CurrentAffairs = () => {
                 >
                   <span>{formatCurrentAffairsDate(archiveDay.date)}</span>
                   <small>
-                    {archiveDay.publishedItemCount} questions
+                    {archiveDay.publishedItemCount} {archiveDay.publishedItemCount === 1 ? 'question' : 'questions'}
                     {archiveDay.access?.locked ? ' · Premium' : archiveDay.access?.isFree ? ' · Free' : ''}
                   </small>
                   {archiveDay.access?.locked && <Lock size={15} />}
