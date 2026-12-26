@@ -30,6 +30,7 @@ import {
 import DateCalendarPopover from '../components/DateCalendarPopover';
 import { apiFetch } from '../utils/api';
 import { useStudentAuth } from '../context/StudentAuthContext';
+import { useStudyMaterialsLanguage } from '../context/StudyMaterialsLanguageContext';
 import {
   FALLBACK_CURRENT_AFFAIRS_TOPICS,
   formatCurrentAffairsDate,
@@ -91,6 +92,7 @@ function notePoints(note: string) {
 
 const CurrentAffairs = () => {
   const { isAuthenticated } = useStudentAuth();
+  const { translateTextsBatch } = useStudyMaterialsLanguage();
   const [searchParams, setSearchParams] = useSearchParams();
   const today = useMemo(() => getTodayInIndia(), []);
   const initialDate = searchParams.get('date') || today;
@@ -170,6 +172,36 @@ const CurrentAffairs = () => {
   useEffect(() => {
     setActiveSlide((current) => Math.min(current, Math.max(visibleItems.length - 1, 0)));
   }, [visibleItems.length]);
+
+  // Prewarm Tamil translations in the background so the தமிழ் toggle is a
+  // local-cache hit (near-instant) instead of waiting on AI translation.
+  useEffect(() => {
+    const items = payload?.items || [];
+    if (!items.length) return;
+    const timer = window.setTimeout(() => {
+      const texts = new Set<string>();
+      for (const item of items) {
+        texts.add(item.headline);
+        texts.add(item.topicLabel);
+        texts.add(item.unitTitle);
+        texts.add(item.questionText);
+        texts.add(item.explanation);
+        texts.add(item.sourceName);
+        for (const option of item.options || []) texts.add(option);
+        for (const point of notePoints(item.note || '')) {
+          const colon = point.indexOf(':');
+          if (colon > 0 && colon < 60) {
+            texts.add(point.slice(0, colon + 1));
+            texts.add(point.slice(colon + 1).trim());
+          } else {
+            texts.add(point);
+          }
+        }
+      }
+      void translateTextsBatch(Array.from(texts).filter(Boolean), 'ui', { silent: true });
+    }, 800);
+    return () => window.clearTimeout(timer);
+  }, [payload?.items, translateTextsBatch]);
 
   const goToSlide = (index: number) => {
     setActiveSlide(Math.max(0, Math.min(index, Math.max(visibleItems.length - 1, 0))));

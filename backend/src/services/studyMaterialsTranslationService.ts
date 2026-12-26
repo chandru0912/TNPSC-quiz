@@ -36,9 +36,9 @@ export interface StudyMaterialTranslationResult {
 }
 
 const MAX_ITEMS_PER_REQUEST = 150;
-const SHORT_BATCH_SIZE = 10;
+const SHORT_BATCH_SIZE = 25;
 const SPLIT_BATCH_SIZE = 3;
-const MAX_CONCURRENCY = 2;
+const MAX_CONCURRENCY = 4;
 const TRANSIENT_MAX_RETRIES = 3;
 const LONG_MARKDOWN_THRESHOLD = 1600;
 const AI_TIMEOUT_MS = Number(process.env.TRANSLATION_TIMEOUT_MS) || 60000;

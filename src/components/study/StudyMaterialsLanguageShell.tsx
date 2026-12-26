@@ -225,9 +225,7 @@ export const WebsiteLanguageScope: React.FC<{ enabled: boolean; children: React.
 
       if (uncachedTexts.size === 0 || cancelled) return
 
-      const translatedMap = await translateTextsBatch(Array.from(uncachedTexts), 'ui')
-      if (cancelled) return
-
+      const applyTranslatedMap = (translatedMap: Record<string, string>) => {
       isWritingDomRef.current = true
       try {
         for (const [src, targets] of nodesBySource.entries()) {
@@ -259,13 +257,22 @@ export const WebsiteLanguageScope: React.FC<{ enabled: boolean; children: React.
       } finally {
         isWritingDomRef.current = false
       }
+      }
+
+      const translatedMap = await translateTextsBatch(Array.from(uncachedTexts), 'ui', {
+        onPartial: (partial) => {
+          if (!cancelled) applyTranslatedMap(partial)
+        },
+      })
+      if (cancelled) return
+      applyTranslatedMap(translatedMap)
     }
 
     // Immediate pass on language toggle or route navigation
     void applyTamilPass()
     const settleTimer = window.setTimeout(() => {
       if (!cancelled) void applyTamilPass()
-    }, 300)
+    }, 50)
 
     const root = scopeRef.current
     if (!root) {
@@ -284,7 +291,7 @@ export const WebsiteLanguageScope: React.FC<{ enabled: boolean; children: React.
         if (!cancelled) {
           void applyTamilPass()
         }
-      }, 120)
+      }, 30)
     })
 
     observer.observe(root, {
