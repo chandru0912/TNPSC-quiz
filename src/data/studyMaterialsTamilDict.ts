@@ -226,6 +226,26 @@ export const STUDY_MATERIALS_TA_DICT: Record<string, string> = {
   'Reports, Indices & International Affairs': 'அறிக்கைகள், குறியீடுகள் & சர்வதேச விவகாரங்கள்',
   'TNPSC & Tamil Nadu Exam Updates': 'TNPSC & தமிழ்நாடு தேர்வு புதுப்பிப்புகள்',
 
+  'All Groups': 'அனைத்து குரூப்புகள்',
+  'All Years': 'அனைத்து ஆண்டுகள்',
+  'All Subjects': 'அனைத்து பாடங்கள்',
+  'Start Exam': 'தேர்வைத் தொடங்கு',
+  'Available Papers': 'கிடைக்கும் வினாத்தாள்கள்',
+  'Year': 'ஆண்டு',
+  'Welcome to TNPSC Aspirant Orbit': 'TNPSC ஆஸ்பிரண்ட் ஆர்பிட்டிற்கு வரவேற்கிறோம்',
+  'Sign in with your verified Google Account to access your study dashboard': 'உங்கள் படிப்பு டாஷ்போர்டை அணுக சரிபார்க்கப்பட்ட Google கணக்கில் உள்நுழையவும்',
+  'Continue with Google': 'Google மூலம் தொடரவும்',
+  'Register with Google': 'Google மூலம் பதிவு செய்யவும்',
+  'Start Practice': 'பயிற்சியைத் தொடங்கு',
+  'Start Free': 'இலவசமாகத் தொடங்கு',
+  'View Mock Tests': 'மாதிரித் தேர்வுகளைக் காண்க',
+  'All Mock Tests': 'அனைத்து மாதிரித் தேர்வுகள்',
+  'Start Test': 'தேர்வைத் தொடங்கு',
+  'Search': 'தேடு',
+  'Filter': 'வடிகட்டு',
+  'Loading...': 'ஏற்றப்படுகிறது...',
+  'Please wait...': 'தயவுசெய்து காத்திருக்கவும்...',
+
 };
 
 /**
