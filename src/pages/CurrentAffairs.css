@@ -89,8 +89,9 @@
 
 .ca-student button {
   align-items: center;
-  background: rgba(255, 255, 255, 0.07);
-  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: linear-gradient(135deg, rgba(30, 27, 75, 0.92), rgba(15, 23, 42, 0.96));
+  border: 1px solid rgba(167, 139, 250, 0.34);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
   color: #f8fafc;
   cursor: pointer;
   display: inline-flex;
@@ -99,13 +100,21 @@
   justify-content: center;
   min-height: 42px;
   padding: 0.6rem 0.85rem;
+  transition: background 160ms ease, border-color 160ms ease, color 160ms ease, transform 160ms ease;
 }
 
-.ca-student button:hover:not(:disabled),
-.ca-student button.active {
-  background: rgba(255, 215, 0, 0.14);
-  border-color: rgba(255, 215, 0, 0.55);
+.ca-student button:hover:not(:disabled) {
+  background: linear-gradient(135deg, rgba(76, 29, 149, 0.88), rgba(30, 27, 75, 0.96));
+  border-color: rgba(255, 215, 0, 0.62);
   color: #fff7cc;
+  transform: translateY(-1px);
+}
+
+.ca-student button.active {
+  background: linear-gradient(135deg, #ffd700 0%, #ffaa00 100%);
+  border-color: rgba(255, 215, 0, 0.9);
+  box-shadow: 0 8px 22px rgba(245, 158, 11, 0.24);
+  color: #111827;
 }
 
 .ca-student button:disabled {
@@ -152,6 +161,36 @@
   gap: 0.5rem;
 }
 
+.ca-mode-toggle {
+  background: rgba(2, 6, 23, 0.58);
+  border: 1px solid rgba(167, 139, 250, 0.28);
+  border-radius: 14px;
+  padding: 0.28rem;
+}
+
+.ca-mode-toggle button {
+  border-color: transparent;
+  min-width: 112px;
+}
+
+.ca-month-controls button:first-of-type {
+  background: linear-gradient(135deg, #7c3aed, #4c1d95);
+  border-color: rgba(196, 181, 253, 0.55);
+  color: #fff;
+}
+
+.ca-month-controls button:first-of-type:hover:not(:disabled) {
+  background: linear-gradient(135deg, #8b5cf6, #5b21b6);
+  border-color: rgba(255, 215, 0, 0.7);
+}
+
+.ca-date-nav > button {
+  background: linear-gradient(135deg, rgba(255, 215, 0, 0.18), rgba(124, 58, 237, 0.28));
+  border-color: rgba(255, 215, 0, 0.42);
+  color: #fde68a;
+  width: 44px;
+}
+
 .ca-student input {
   background: rgba(2, 6, 23, 0.75);
   border: 1px solid rgba(148, 163, 184, 0.3);
@@ -182,16 +221,103 @@
   gap: 1rem;
 }
 
-.ca-topic-chips {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.5rem;
+.ca-topic-profile {
+  background: linear-gradient(145deg, rgba(15, 23, 42, 0.96), rgba(49, 20, 101, 0.72));
+  border: 1px solid rgba(255, 215, 0, 0.22);
+  border-radius: 20px;
+  box-shadow: 0 16px 38px rgba(0, 0, 0, 0.18);
+  display: grid;
+  gap: 0.85rem;
+  padding: 1rem;
 }
 
-.ca-topic-chips button {
+.ca-topic-profile-head {
+  justify-content: flex-start !important;
+  min-height: 68px !important;
+  padding: 0.75rem 0.9rem !important;
+  text-align: left;
+  width: 100%;
+}
+
+.ca-topic-avatar {
+  align-items: center;
+  background: linear-gradient(135deg, #ffd700, #ffaa00);
+  border: 2px solid rgba(255, 255, 255, 0.72);
+  border-radius: 50%;
+  box-shadow: 0 8px 20px rgba(245, 158, 11, 0.28);
+  color: #111827;
+  display: inline-flex;
+  flex: 0 0 48px;
+  height: 48px;
+  justify-content: center;
+  width: 48px;
+}
+
+.ca-topic-profile-copy {
+  display: grid;
+  flex: 1;
+  gap: 0.12rem;
+  min-width: 0;
+}
+
+.ca-topic-profile-copy strong {
+  font-size: 1.08rem;
+  line-height: 1.2;
+}
+
+.ca-topic-profile-copy small {
+  color: inherit;
+  font-size: 0.82rem;
+  font-weight: 650;
+  opacity: 0.76;
+}
+
+.ca-topic-total {
+  align-items: center;
+  background: rgba(17, 24, 39, 0.16);
+  border: 1px solid currentColor;
   border-radius: 999px;
-  font-size: 0.84rem;
-  min-height: 38px;
+  display: inline-flex;
+  font-size: 0.9rem;
+  font-weight: 900;
+  justify-content: center;
+  min-width: 42px;
+  padding: 0.32rem 0.65rem;
+}
+
+.ca-topic-list {
+  display: grid;
+  gap: 0.55rem;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.ca-topic-list button {
+  border-radius: 13px;
+  font-size: 0.86rem;
+  justify-content: space-between;
+  line-height: 1.35;
+  min-height: 46px;
+  text-align: left;
+}
+
+.ca-topic-list button strong {
+  align-items: center;
+  background: rgba(255, 215, 0, 0.14);
+  border: 1px solid rgba(255, 215, 0, 0.34);
+  border-radius: 999px;
+  color: #fde68a;
+  display: inline-flex;
+  flex: 0 0 auto;
+  font-size: 0.78rem;
+  justify-content: center;
+  min-width: 30px;
+  padding: 0.18rem 0.45rem;
+}
+
+.ca-topic-list button.active strong {
+  background: rgba(17, 24, 39, 0.14);
+  border-color: rgba(17, 24, 39, 0.28);
+  color: #111827;
 }
 
 .ca-student-item {
@@ -231,16 +357,22 @@
   margin: 0;
 }
 
+.ca-quiz-meta {
+  border-bottom: 1px solid rgba(167, 139, 250, 0.22);
+  margin-bottom: 1rem;
+  padding-bottom: 0.75rem;
+}
+
 .ca-student-quiz {
-  border-top: 1px solid rgba(255, 255, 255, 0.1);
-  margin-top: 1rem;
-  padding-top: 1rem;
+  margin-top: 0;
+  padding-top: 0;
 }
 
 .ca-student-quiz h3 {
-  color: #f8fafc;
-  line-height: 1.5;
-  margin: 0 0 0.85rem;
+  color: #fff;
+  font-size: 1.12rem;
+  line-height: 1.55;
+  margin: 0 0 0.95rem;
 }
 
 .ca-student-options {
@@ -258,8 +390,10 @@
 
 .ca-student-options button strong {
   align-items: center;
-  background: rgba(255, 255, 255, 0.09);
+  background: linear-gradient(135deg, rgba(255, 215, 0, 0.24), rgba(124, 58, 237, 0.34));
+  border: 1px solid rgba(255, 215, 0, 0.36);
   border-radius: 50%;
+  color: #fde68a;
   display: inline-flex;
   flex: 0 0 30px;
   height: 30px;
@@ -268,8 +402,10 @@
 }
 
 .ca-student-options button.selected {
-  background: rgba(59, 130, 246, 0.18);
-  border-color: rgba(96, 165, 250, 0.7);
+  background: linear-gradient(135deg, rgba(124, 58, 237, 0.42), rgba(245, 158, 11, 0.24));
+  border-color: rgba(255, 215, 0, 0.82);
+  box-shadow: 0 8px 22px rgba(124, 58, 237, 0.22);
+  color: #fff;
 }
 
 .ca-student-options button.correct {
@@ -306,7 +442,7 @@
 
 .ca-student-source {
   align-items: center;
-  color: #93c5fd;
+  color: #fbbf24;
   display: inline-flex;
   font-size: 0.88rem;
   font-weight: 700;
@@ -316,7 +452,7 @@
 }
 
 .ca-student-source:hover {
-  color: #bfdbfe;
+  color: #fde68a;
   text-decoration: underline;
 }
 
@@ -446,7 +582,8 @@
     flex: 1;
   }
 
-  .ca-student-options {
+  .ca-student-options,
+  .ca-topic-list {
     grid-template-columns: 1fr;
   }
 }
