@@ -26,6 +26,7 @@ import {
   X,
   Layers,
   ClipboardCheck,
+  Newspaper,
   Headphones,
   Orbit,
 } from 'lucide-react';
@@ -44,6 +45,7 @@ export type AdminSectionType =
   | 'mock-tests'
   | 'mock-test-generator'
   | 'previous-year-papers'
+  | 'current-affairs'
   | 'help-center'
   | 'gdrive'
   | 'claude'
@@ -446,6 +448,18 @@ export const AdminSidebar: React.FC<AdminSidebarProps> = ({
                   <FileText size={17} className="btn-lead-icon" />
                   <span className="btn-label-text">Previous Year Papers</span>
                   <span className="btn-tag cyan">PDF</span>
+                </button>
+              </li>
+              <li>
+                <button
+                  type="button"
+                  className={`nav-tree-btn ${isItemActive('/admin/current-affairs') ? 'active' : ''}`}
+                  onClick={() => handleNavClick('/admin/current-affairs')}
+                  title="Daily Current Affairs Management (Date-wise Entry, Archive & Publishing)"
+                >
+                  <Newspaper size={17} className="btn-lead-icon" />
+                  <span className="btn-label-text">Current Affairs</span>
+                  <span className="btn-tag green">Daily</span>
                 </button>
               </li>
             </ul>

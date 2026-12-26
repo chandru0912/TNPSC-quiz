@@ -1627,6 +1627,69 @@ export async function runMigration() {
 
       CREATE INDEX IF NOT EXISTS idx_support_tickets_student_created
       ON support_tickets (student_id, created_at DESC);
+
+      -- Date-wise TNPSC Daily Current Affairs. Each calendar date is stored
+      -- permanently; the student "today" view rolls forward automatically in
+      -- Asia/Kolkata while previous dates remain available in the archive.
+      CREATE TABLE IF NOT EXISTS current_affairs_days (
+        id SERIAL PRIMARY KEY,
+        affairs_date DATE NOT NULL UNIQUE,
+        title TEXT NOT NULL,
+        summary TEXT NOT NULL DEFAULT '',
+        status VARCHAR(20) NOT NULL DEFAULT 'staging'
+          CHECK (status IN ('staging', 'published', 'archived')),
+        publish_at TIMESTAMP WITH TIME ZONE,
+        published_at TIMESTAMP WITH TIME ZONE,
+        created_by VARCHAR(150),
+        created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+
+      CREATE TABLE IF NOT EXISTS current_affairs_items (
+        id SERIAL PRIMARY KEY,
+        day_id INT NOT NULL REFERENCES current_affairs_days(id) ON DELETE CASCADE,
+        topic_key VARCHAR(100) NOT NULL,
+        topic_label VARCHAR(180) NOT NULL,
+        unit_number INT,
+        unit_title VARCHAR(180) NOT NULL DEFAULT '',
+        headline TEXT NOT NULL,
+        note TEXT NOT NULL,
+        question_text TEXT NOT NULL,
+        options JSONB NOT NULL,
+        correct_answer INT NOT NULL CHECK (correct_answer >= 0 AND correct_answer <= 3),
+        explanation TEXT NOT NULL,
+        source_name VARCHAR(180) NOT NULL,
+        source_url TEXT NOT NULL,
+        event_date DATE,
+        difficulty VARCHAR(20) NOT NULL DEFAULT 'Medium'
+          CHECK (difficulty IN ('Easy', 'Medium', 'Hard')),
+        display_order INT NOT NULL DEFAULT 0,
+        status VARCHAR(20) NOT NULL DEFAULT 'staging'
+          CHECK (status IN ('staging', 'published', 'archived')),
+        content_hash VARCHAR(64) NOT NULL,
+        created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        CONSTRAINT uq_current_affairs_day_content UNIQUE (day_id, content_hash)
+      );
+
+      CREATE TABLE IF NOT EXISTS current_affairs_attempts (
+        id SERIAL PRIMARY KEY,
+        student_id INT NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+        day_id INT NOT NULL REFERENCES current_affairs_days(id) ON DELETE CASCADE,
+        score INT NOT NULL DEFAULT 0,
+        total_questions INT NOT NULL DEFAULT 0,
+        answers JSONB NOT NULL DEFAULT '{}'::jsonb,
+        completed_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_current_affairs_days_status_date
+        ON current_affairs_days (status, affairs_date DESC);
+      CREATE INDEX IF NOT EXISTS idx_current_affairs_items_day_order
+        ON current_affairs_items (day_id, status, display_order, id);
+      CREATE INDEX IF NOT EXISTS idx_current_affairs_items_topic
+        ON current_affairs_items (topic_key, status);
+      CREATE INDEX IF NOT EXISTS idx_current_affairs_attempts_student_day
+        ON current_affairs_attempts (student_id, day_id, completed_at DESC);
     `);
 
     await client.query('COMMIT');

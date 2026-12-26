@@ -65,6 +65,7 @@ import { MockTestMcqGenerator } from '../components/admin/MockTestMcqGenerator'
 import { AdminHelpCenterPanel } from '../components/admin/AdminHelpCenterPanel'
 import { AdminNotificationWidget } from '../components/admin/AdminNotificationWidget'
 import { PreviousYearPapersManager } from '../components/admin/PreviousYearPapersManager'
+import { CurrentAffairsManager } from '../components/admin/CurrentAffairsManager'
 import { PreviousPaperAiPdfGenerator } from '../components/admin/PreviousPaperAiPdfGenerator'
 import { GradeAndProgressSettings } from '../components/admin/GradeAndProgressSettings'
 import { NewStudentPage } from '../components/admin/pages/NewStudentPage'
@@ -231,6 +232,7 @@ const Admin = () => {
   const isMockTests = rawPath === '/admin/mock-tests'
   const isMockTestGenerator = rawPath === '/admin/mock-test-generator'
   const isPreviousYearPapers = rawPath === '/admin/previous-year-papers'
+  const isCurrentAffairs = rawPath === '/admin/current-affairs'
   const isHelpCenter = rawPath === '/admin/help-center'
   const isGdrive = rawPath === '/admin/google-drive'
   const isClaude = rawPath === '/admin/ai-private-hub'
@@ -250,6 +252,7 @@ const Admin = () => {
     isStudyMaterialsManagement ? 'study-materials-management' :
     isLessonMappings ? 'lesson-mappings' :
     isPreviousYearPapers ? 'previous-year-papers' :
+    isCurrentAffairs ? 'current-affairs' :
     isHelpCenter ? 'help-center' :
     isMockTestGenerator ? 'mock-test-generator' :
     isMockTests ? 'mock-tests' :
@@ -4841,7 +4844,7 @@ const Admin = () => {
         />
 
         <div className="admin-enterprise-body-content">
-          <div className={`admin-page ${(isQuestions || isTextbooks || isNotes || isStudyMaterialsManagement || isMockTests || isMockTestGenerator || isPreviousYearPapers || isHelpCenter || isGdrive || isClaude || isAiAgentWorkflow || isAiAspirantOrbit || isEliteMcqSkill) ? 'is-content-page' : ''}`}>
+          <div className={`admin-page ${(isQuestions || isTextbooks || isNotes || isStudyMaterialsManagement || isMockTests || isMockTestGenerator || isPreviousYearPapers || isCurrentAffairs || isHelpCenter || isGdrive || isClaude || isAiAgentWorkflow || isAiAspirantOrbit || isEliteMcqSkill) ? 'is-content-page' : ''}`}>
             <div className="admin-container">
         {/* Toast Notification */}
         {actionMessage && (
@@ -5040,13 +5043,13 @@ const Admin = () => {
         )}
 
         {/* 5. Header for Content Management & Integration Pages (Zero Horizontal Tabs) */}
-        {(isQuestions || isTextbooks || isNotes || isStudyMaterialsManagement || isMockTests || isMockTestGenerator || isPreviousYearPapers || isGdrive || isClaude || isAiAgentWorkflow || isEliteMcqSkill) && (
+        {(isQuestions || isTextbooks || isNotes || isStudyMaterialsManagement || isMockTests || isMockTestGenerator || isPreviousYearPapers || isCurrentAffairs || isGdrive || isClaude || isAiAgentWorkflow || isEliteMcqSkill) && (
           <div className="admin-header">
             <div className="admin-header-main">
               <div className="admin-badge-row">
                 <span className="admin-badge">
                   <Sparkles size={13} />
-                  {isQuestions ? 'Question Bank' : isTextbooks ? 'Textbook Management' : isNotes ? 'Study Notes' : isStudyMaterialsManagement ? 'Study Materials Management' : isPreviousYearPapers ? 'Previous Year Papers Management' : isMockTestGenerator ? 'Mock Test MCQ Generator' : isMockTests ? 'Mock Test Management' : isGdrive ? 'Google Drive' : isEliteMcqSkill ? 'TNPSC Elite MCQ Skill' : 'AI Provider Hub'}
+                  {isQuestions ? 'Question Bank' : isTextbooks ? 'Textbook Management' : isNotes ? 'Study Notes' : isStudyMaterialsManagement ? 'Study Materials Management' : isPreviousYearPapers ? 'Previous Year Papers Management' : isCurrentAffairs ? 'Daily Current Affairs' : isMockTestGenerator ? 'Mock Test MCQ Generator' : isMockTests ? 'Mock Test Management' : isGdrive ? 'Google Drive' : isEliteMcqSkill ? 'TNPSC Elite MCQ Skill' : 'AI Provider Hub'}
                 </span>
                 <span
                   className="admin-user-pill admin-db-pill"
@@ -5111,6 +5114,7 @@ const Admin = () => {
                 {isMockTests && 'Mock Test Management'}
                 {isMockTestGenerator && 'Mock Test MCQ Generator'}
                 {isPreviousYearPapers && 'Previous Year Papers Management'}
+                {isCurrentAffairs && 'Daily Current Affairs Management'}
                 {isGdrive && 'Google Drive PDF Materials'}
                 {isClaude && 'AI Provider Hub (Claude, Gemini, Ollama & NVIDIA Nemotron)'}
                 {isAiAgentWorkflow && 'AI Agent Automation — Live Workflow'}
@@ -5125,6 +5129,7 @@ const Admin = () => {
                 {isMockTests && 'Create, configure, schedule, and publish full-length TNPSC Mock Tests using real questions from the Question Bank.'}
                 {isMockTestGenerator && 'Generate Lesson-wise, Unit-wise, and Full-length (6th–12th Standard) Mock Tests from the existing Question Bank with staging review and publishing.'}
                 {isPreviousYearPapers && 'Upload official TNPSC previous-year question paper PDFs, extract and verify questions with answer keys, and publish online examinations.'}
+                {isCurrentAffairs && 'Add TNPSC Current Affairs date by date. Today rolls forward automatically in India time and every previous date remains in the archive.'}
                 {isGdrive && 'Connect your personal Google Drive account to store and stream official PDF textbooks and study materials with zero serverless size limits.'}
                 {isClaude && 'Configure Anthropic Claude AI, Google Gemini AI, Ollama Local AI, and NVIDIA Nemotron 3 Ultra with persistent registry diagnostics, prompts, and generation logs.'}
                 {isAiAgentWorkflow && 'Monitor real-time multi-agent MCQ generation, quality verification, duplicate detection, PostgreSQL staging, and mandatory Admin approval.'}
@@ -7083,6 +7088,15 @@ const Admin = () => {
           <div className="admin-mock-tests-mgmt-section" style={{ width: '100%' }}>
             <ErrorBoundary key="pypm" compact fallbackTitle="Previous Year Papers Management failed to render">
               <PreviousYearPapersManager token={token} />
+            </ErrorBoundary>
+          </div>
+        )}
+
+        {/* Daily Current Affairs Management Module */}
+        {isCurrentAffairs && (
+          <div className="admin-current-affairs-section" style={{ width: '100%' }}>
+            <ErrorBoundary key="current-affairs" compact fallbackTitle="Current Affairs Management failed to render">
+              <CurrentAffairsManager token={token} />
             </ErrorBoundary>
           </div>
         )}

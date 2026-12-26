@@ -43,6 +43,7 @@ import { fullSyllabusAutomationService } from './services/fullSyllabusAutomation
 import aiOrbitRouter from './routes/aiOrbitRoutes';
 import { adminMockTestsRouter, studentMockTestsRouter } from './routes/mockTestsRoutes';
 import subscriptionsRouter, { adminSubscriptionsRouter } from './routes/subscriptionsRoutes';
+import currentAffairsRouter, { adminCurrentAffairsRouter } from './routes/currentAffairsRoutes';
 import { studentSupportRouter, adminSupportRouter } from './routes/supportRoutes';
 import lessonMappingRouter from './routes/lessonMappingRoutes';
 import { AISyllabusJobService } from './services/aiSyllabusJobService';
@@ -545,6 +546,9 @@ app.use(['/api/mock-tests', '/mock-tests', '/api/api/mock-tests'], requireSchema
 
 app.use(['/api/admin/subscriptions', '/admin/subscriptions', '/api/api/admin/subscriptions'], requireSchemaMiddleware, adminSubscriptionsRouter);
 app.use(['/api/subscriptions', '/subscriptions', '/api/api/subscriptions'], requireSchemaMiddleware, generalStudentApiLimiter, subscriptionsRouter);
+
+app.use(['/api/admin/current-affairs', '/admin/current-affairs', '/api/api/admin/current-affairs'], requireSchemaMiddleware, adminCurrentAffairsRouter);
+app.use(['/api/current-affairs', '/current-affairs', '/api/api/current-affairs'], requireSchemaMiddleware, generalStudentApiLimiter, currentAffairsRouter);
 
 // Admin-only Circuit Breaker Monitoring Endpoint (never exposes secrets or credentials)
 app.get(

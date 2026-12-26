@@ -5,6 +5,7 @@ import {
   BookOpen, 
   FileText, 
   BarChart3, 
+  Newspaper,
   Trophy, 
   Clock, 
   Users, 
@@ -121,9 +122,9 @@ const Home = () => {
       description: 'Practice with topic-wise MCQs with detailed explanations'
     },
     {
-      icon: BarChart3,
-      title: 'Progress Tracker',
-      description: 'Track your performance and identify areas for improvement'
+      icon: Newspaper,
+      title: 'Daily Current Affairs',
+      description: 'Date-wise TNPSC facts, MCQs and a permanent monthly archive'
     },
     {
       icon: Trophy,
