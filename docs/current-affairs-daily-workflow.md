@@ -1,5 +1,10 @@
 # TNPSC Daily Current Affairs workflow
 
+Always use the saved master prompt in
+`docs/current-affairs-master-prompt.md` (also saved for Muse at
+`~/workspace/tnpsc/current-affairs-master-prompt.md`) for every daily
+Current Affairs generation.
+
 ## Product behaviour
 
 - Student route: `/current-affairs`
@@ -40,6 +45,12 @@ Union ministries, RBI, ISRO, Election Commission, Supreme Court/High Court,
 Gazette notifications, and the organisation that issued a report or award.
 Every item must carry `sourceName` and a direct `sourceUrl`. Do not copy news
 article text; write an original short note, MCQ and explanation from the fact.
+Notes must be crisp and structured under the master prompt: schemes use
+Scheme/Programme, Launched/Announced by, Date/Period, Objective,
+Beneficiaries/Eligibility, Benefit/Allocation, Implementation and TNPSC
+angle; other topics use Topic/Event, Authority/Organisation, Date/Place, Key
+facts, Significance and TNPSC angle. Omit fields the verified source does not
+support instead of inventing them.
 
 ## Question quality rules
 
