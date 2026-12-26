@@ -230,6 +230,7 @@ export const STUDY_MATERIALS_TA_DICT: Record<string, string> = {
   'All Years': 'அனைத்து ஆண்டுகள்',
   'All Subjects': 'அனைத்து பாடங்கள்',
   'All Mediums': 'அனைத்து மொழிகள்',
+  'All Mediums (Tamil & English)': 'அனைத்து மொழிகள் (தமிழ் & ஆங்கிலம்)',
   'All Papers': 'அனைத்து வினாத்தாள்களும்',
   'Start Exam': 'தேர்வைத் தொடங்கு',
   'Available Papers': 'கிடைக்கும் வினாத்தாள்கள்',
