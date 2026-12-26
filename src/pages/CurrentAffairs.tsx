@@ -311,6 +311,7 @@ const CurrentAffairs = () => {
                 <span className="ca-topic-avatar-inner"><Layers size={25} /></span>
               </span>
               <span className="ca-topic-name" title={`All Topics · ${totalItemCount}`}>All Topics</span>
+              <span className="ca-topic-count">{totalItemCount} questions</span>
             </button>
 
             {topics
@@ -333,6 +334,9 @@ const CurrentAffairs = () => {
                       title={`${topic.label} · ${topicCounts.get(topic.key)}`}
                     >
                       {topic.label}
+                    </span>
+                    <span className="ca-topic-count">
+                      {topicCounts.get(topic.key)} questions
                     </span>
                   </button>
                 );

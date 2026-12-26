@@ -41,9 +41,10 @@
 
 .ca-student-hero h1 {
   color: #fff;
-  font-size: clamp(1.8rem, 4vw, 3rem);
-  line-height: 1.12;
-  margin: 0.65rem 0;
+  /* Match Mock Tests / Previous Papers page-title size. */
+  font-size: clamp(1.85rem, 3vw, 2.3rem);
+  line-height: 1.15;
+  margin: 0.55rem 0;
 }
 
 .ca-student-hero p,
@@ -329,7 +330,7 @@
   flex: 0 0 104px;
   gap: 0.45rem;
   justify-items: center;
-  min-height: 104px;
+  min-height: 128px;
   overflow: visible;
   padding: 0.55rem 0.3rem;
   text-align: center;
@@ -410,6 +411,25 @@
 
 .ca-topic-profile.active .ca-topic-name {
   color: #fde68a;
+}
+
+.ca-topic-count {
+  background: rgba(255, 215, 0, 0.1);
+  border: 1px solid rgba(255, 215, 0, 0.28);
+  border-radius: 999px;
+  color: #fde68a;
+  display: inline-flex;
+  font-size: 0.68rem;
+  font-weight: 800;
+  line-height: 1;
+  padding: 0.28rem 0.5rem;
+  white-space: nowrap;
+}
+
+.ca-topic-profile.active .ca-topic-count {
+  background: linear-gradient(135deg, #ffd700, #f59e0b);
+  border-color: rgba(255, 255, 255, 0.55);
+  color: #060913;
 }
 
 .ca-student-item {
