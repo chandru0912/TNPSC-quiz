@@ -1734,3 +1734,42 @@
     width: 100%;
   }
 }
+
+/* =========================================================
+   Mobile / tablet hero-card white-overlay fix
+   The card is near-transparent (rgba dark 0.24 -> 0.18) and
+   relies on backdrop-filter: blur() over the animated hero
+   <video>. On many mobile/tablet GPUs (Android Chrome and
+   iOS Safari) backdrop-filter sampling a playing video is
+   composited as an opaque white/frosted sheet in front of
+   the card content. Give the card its own mostly-opaque
+   navy glass background and drop backdrop-filter at these
+   widths so no white layer can be produced, while keeping
+   the same border, radius and shadow language.
+   ========================================================= */
+@media (max-width: 1024px) {
+  .hero-card,
+  .hero-card.glass,
+  .hero-card.premium-crystal-glass {
+    background: linear-gradient(155deg, rgba(16, 24, 46, 0.88) 0%, rgba(8, 13, 27, 0.92) 100%);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    contain: none;
+    transform: none;
+  }
+
+  .hero-card:hover,
+  .hero-card.glass:hover {
+    background: linear-gradient(155deg, rgba(16, 24, 46, 0.88) 0%, rgba(8, 13, 27, 0.92) 100%);
+    transform: none;
+  }
+}
+
+/* Same fallback wherever backdrop-filter is unsupported */
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .hero-card,
+  .hero-card.glass,
+  .hero-card.premium-crystal-glass {
+    background: linear-gradient(155deg, rgba(16, 24, 46, 0.88) 0%, rgba(8, 13, 27, 0.92) 100%);
+  }
+}
