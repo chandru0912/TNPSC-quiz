@@ -293,6 +293,7 @@ function AppShell() {
                 <Route path="/study-materials/practice/:group/:subjectId/:classId/:unitId/:lessonId" element={<StudyMaterialsPractice />} />
                 <Route path="/study-materials/practice" element={<StudyMaterialsPractice />} />
               </Route>
+              <Route path="/current-affairs" element={<CurrentAffairs />} />
             </Route>
 
             {/* Protected Previous Papers & Mark List Routes (outside Study Materials translator scope) */}
@@ -302,7 +303,6 @@ function AppShell() {
             </Route>
             <Route path="/practice" element={<MCQPractice />} />
             <Route path="/practice/*" element={<MCQPractice />} />
-            <Route path="/current-affairs" element={<CurrentAffairs />} />
             <Route path="/mock-tests" element={<MockTests />} />
             <Route path="/previous-papers" element={<PreviousPapers />} />
             <Route path="/progress-tracker" element={<ProgressTracker />} />
