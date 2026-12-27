@@ -363,6 +363,7 @@ const Admin = () => {
   const [actionMessage, setActionMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null)
   const [selectedQuestionIds, setSelectedQuestionIds] = useState<Set<number>>(new Set())
   const [isBulkDeleting, setIsBulkDeleting] = useState(false)
+  const [deleteSelectedPreview, setDeleteSelectedPreview] = useState<{ ids: number[] } | null>(null)
   const [isBulkPublishModalOpen, setIsBulkPublishModalOpen] = useState(false)
   const [deleteFilteredPreview, setDeleteFilteredPreview] = useState<{
     mode: 'single_group' | 'all_groups'
@@ -3833,9 +3834,14 @@ const Admin = () => {
 
 
 
-  const handleDeleteSelected = async () => {
-    if (!token || selectedQuestionIds.size === 0) return
-    if (!window.confirm(`Delete ${selectedQuestionIds.size} selected question(s)? This action cannot be undone.`)) return
+  const handleDeleteSelected = () => {
+    if (!token || selectedQuestionIds.size === 0 || isBulkDeleting) return
+    setDeleteSelectedPreview({ ids: Array.from(selectedQuestionIds) })
+  }
+
+  const executeConfirmedDeleteSelected = async () => {
+    if (!token || !deleteSelectedPreview || deleteSelectedPreview.ids.length === 0) return
+    const idsToDelete = deleteSelectedPreview.ids
     setIsBulkDeleting(true)
     try {
       const endpoint = targetSystemFilter === 'study_materials'
@@ -3844,11 +3850,12 @@ const Admin = () => {
       const res = await apiFetch(endpoint, {
         method: 'DELETE',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-        body: JSON.stringify({ ids: Array.from(selectedQuestionIds) }),
+        body: JSON.stringify({ ids: idsToDelete }),
       })
       const data = await res.json()
       if (res.ok) {
-        showToast('success', data.message || `Deleted ${selectedQuestionIds.size} question(s)`)
+        showToast('success', data.message || `Deleted ${idsToDelete.length} question(s)`)
+        setDeleteSelectedPreview(null)
         setSelectedQuestionIds(new Set())
         fetchQuestions()
       } else {
@@ -10763,6 +10770,40 @@ const Admin = () => {
                 >
                   {isBulkPublishing ? <RefreshCw size={16} className="spin-icon" /> : <CheckCircle size={16} />}
                   <span>{isBulkPublishing ? 'Publishing...' : 'Confirm & Publish'}</span>
+                </button>
+              </div>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
+
+      {/* Delete Selected Questions Confirmation Modal */}
+      <AnimatePresence>
+        {deleteSelectedPreview && (
+          <div className="admin-modal-backdrop">
+            <motion.div className="admin-modal" style={{ maxWidth: '540px' }} initial={{ opacity: 0, scale: 0.95 }} animate={{ opacity: 1, scale: 1 }} exit={{ opacity: 0, scale: 0.95 }}>
+              <div className="admin-modal-header">
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', color: '#ef4444' }}>
+                  <Trash2 size={20} />
+                  <h2 className="admin-modal-title">DELETE SELECTED QUESTIONS</h2>
+                </div>
+                <button className="admin-modal-close" onClick={() => { if (!isBulkDeleting) setDeleteSelectedPreview(null) }} disabled={isBulkDeleting}>
+                  <X size={18} />
+                </button>
+              </div>
+              <div className="admin-modal-body" style={{ display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
+                <p style={{ color: 'var(--text-secondary)', lineHeight: 1.6, margin: 0 }}>
+                  Are you sure you want to delete these <strong>{deleteSelectedPreview.ids.length}</strong> selected question{deleteSelectedPreview.ids.length === 1 ? '' : 's'}?
+                </p>
+                <p style={{ color: '#fbbf24', fontSize: '0.84rem', margin: 0 }}>
+                  Warning: Only the selected questions will be deleted. This action cannot be undone.
+                </p>
+              </div>
+              <div className="admin-modal-footer">
+                <button className="admin-btn admin-btn-secondary" onClick={() => setDeleteSelectedPreview(null)} disabled={isBulkDeleting}>Cancel</button>
+                <button className="admin-btn" style={{ background: '#ef4444', color: '#fff' }} onClick={executeConfirmedDeleteSelected} disabled={isBulkDeleting}>
+                  {isBulkDeleting ? <RefreshCw size={16} className="spin-icon" /> : <Trash2 size={16} />}
+                  <span>{isBulkDeleting ? 'Deleting...' : 'Confirm Delete'}</span>
                 </button>
               </div>
             </motion.div>
