@@ -103,6 +103,15 @@ export async function seedCompleteSyllabusData(): Promise<number> {
         [examId, subjectSlug, `${examId}-${subjectSlug}`, unitNum]
       );
       if (q.rows.length > 0) {
+        // Repair canonical unit metadata on already-seeded rows (e.g. English
+        // Unit VI 'Translation & Literary Works' -> 'Translation' once Unit VII
+        // exists); otherwise a canonical fix never reaches the seeded DB.
+        await client.query(
+          `UPDATE syllabus_units
+           SET unit_code = $2, title = $3, display_order = $4, is_active = true
+           WHERE id = $1`,
+          [q.rows[0].id, unitCode || `Unit ${unitNum}`, title, unitNum]
+        );
         return q.rows[0].id;
       }
       const ins = await client.query(
@@ -149,6 +158,9 @@ export async function seedCompleteSyllabusData(): Promise<number> {
       const syllabusRef = lessonObj.syllabus_reference || null;
       const pageRef = lessonObj.textbook_page_reference || `Class ${standardNum} • ${term} • Lesson ${lessonNumber}`;
 
+      // Canonical rows win on conflict (unit/standard/lesson_number/title) so
+      // fixing canonicalSyllabusLessons repairs already-seeded DB rows; the
+      // previous COALESCE kept stale seeded titles forever.
       await client.query(`
         INSERT INTO syllabus_lessons (
           id, unit_id, exam_id, subject_id, standard_number, lesson_number,
@@ -163,7 +175,7 @@ export async function seedCompleteSyllabusData(): Promise<number> {
           subject_id = EXCLUDED.subject_id,
           standard_number = EXCLUDED.standard_number,
           lesson_number = EXCLUDED.lesson_number,
-          title = COALESCE(syllabus_lessons.title, EXCLUDED.title),
+          title = EXCLUDED.title,
           term = EXCLUDED.term,
           textbook_title = COALESCE(syllabus_lessons.textbook_title, EXCLUDED.textbook_title),
           textbook_unit_number = COALESCE(syllabus_lessons.textbook_unit_number, EXCLUDED.textbook_unit_number),
