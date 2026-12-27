@@ -2,6 +2,7 @@ import pool from '../db';
 import { seedCompleteSyllabusData } from './seedSyllabusCatalog';
 import { compareLessons, compareTopics } from '../utils/naturalSort';
 import { QuestionCountService } from './questionCountService';
+import { dedupeCanonicalLessons } from './canonicalLessonCatalog';
 
 function normalizeMatchedTopics(value: unknown): string[] {
   if (!value) return [];
@@ -345,12 +346,30 @@ export class StudyManagementService {
            AND l.is_active = true`
       );
 
+      // Legacy duplicate rows for one lesson identity with divergent
+      // titles make titles flip between reads; reseed (which deactivates
+      // non-canonical duplicates) while any such duplicate remains.
+      const checkDuplicateLessons = await pool.query(
+        `SELECT COUNT(*)::int AS count FROM (
+           SELECT 1
+           FROM syllabus_lessons l
+           JOIN syllabus_units u ON u.id = l.unit_id
+           WHERE l.is_active = true AND u.is_active = true
+             AND COALESCE(l.lesson_number, '') <> ''
+           GROUP BY l.exam_id,
+                    regexp_replace(l.subject_id, '^group[0-9a-z]+-', ''),
+                    l.standard_number, u.unit_number, l.lesson_number
+           HAVING COUNT(*) > 1
+         ) dup`
+      );
+
       if (
         checkGroup2aUnits.rows[0].count === 0 ||
         checkGroup4TamilUnits.rows[0].count === 0 ||
         checkGeneralStudiesUnits.rows[0].count === 0 ||
         checkLessons.rows[0].count < 1800 ||
-        checkEnglishUnit7Lessons.rows[0].count < 30
+        checkEnglishUnit7Lessons.rows[0].count < 30 ||
+        checkDuplicateLessons.rows[0].count > 0
       ) {
         console.log('[StudyManagement] Syncing complete canonical syllabus & focus areas across Group 1, Group 2, Group 2A, and Group 4...');
         await seedCompleteSyllabusData();
@@ -1546,23 +1565,22 @@ export class StudyManagementService {
       ]
     );
 
-    // Deduplicate lessons within the same (unit_number or unit_id, standard_number) by normalized title,
-    // preserving source exam_id ('group2' or 'group2a') on each lesson record
-    const sorted = res.rows.sort(compareLessons);
-    const deduped: LessonRecord[] = [];
-    const seenKeys = new Set<string>();
-    for (const row of sorted) {
-      const normTitle = (row.title || '')
-        .toLowerCase()
-        .trim()
-        .replace(/[^a-z0-9\u0B80-\u0BFF]+/g, '');
-      const uKey = unitNumById.get(Number(row.unit_id)) ?? row.unit_id;
-      const key = `${uKey}::${row.standard_number}::${normTitle || row.lesson_number}`;
-      if (!seenKeys.has(key)) {
-        seenKeys.add(key);
-        deduped.push(row);
-      }
-    }
+    // Deduplicate by lesson identity (exam family, subject, standard,
+    // unit, lesson_number), NOT by title: legacy duplicate rows with
+    // divergent titles for the same lesson number previously both
+    // survived and titles flipped between reads. The canonical seed
+    // row wins deterministically. Group 2/2A are one combined paper,
+    // so their rows collapse to a single lesson here.
+    const deduped: LessonRecord[] = dedupeCanonicalLessons(res.rows, (row: any) => ({
+      examId:
+        row.exam_id === 'group2' || row.exam_id === 'group2a' ? 'group2' : row.exam_id,
+      subjectId: row.subject_id,
+      standard: row.standard_number,
+      unitNumber: unitNumById.get(Number(row.unit_id)) ?? row.unit_id,
+      lessonNumber: row.lesson_number,
+      lessonId: row.id,
+      title: row.title || '',
+    })).sort(compareLessons);
 
     // Attach lesson-specific Focus Areas (syllabus_topics) to each returned lesson
     if (deduped.length > 0) {

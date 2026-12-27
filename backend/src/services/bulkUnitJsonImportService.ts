@@ -35,6 +35,7 @@ import {
 } from './unifiedLessonMappingService';
 import { invalidateQuestionCountCaches } from './questionCountService';
 import { invalidateCachePrefix } from '../utils/cache';
+import { dedupeCanonicalLessons } from './canonicalLessonCatalog';
 
 // ---------------------------------------------------------------------------
 // Types & Interfaces
@@ -468,7 +469,7 @@ export async function loadSyllabusCatalog(): Promise<SyllabusLessonNode[]> {
     WHERE l.is_active = true
       AND COALESCE(u.is_active, true) = true
     GROUP BY l.id, u.id
-    ORDER BY l.standard_number ASC, COALESCE(u.unit_number, 999) ASC, l.display_order ASC, l.lesson_number ASC
+    ORDER BY l.standard_number ASC, COALESCE(u.unit_number, 999) ASC, l.display_order ASC, l.lesson_number ASC, l.exam_id ASC, l.id ASC
   `);
 
   const nodes: SyllabusLessonNode[] = res.rows.map((r: any) => {
@@ -495,13 +496,26 @@ export async function loadSyllabusCatalog(): Promise<SyllabusLessonNode[]> {
     };
   });
 
-  nodes.sort((a, b) => {
+  // Legacy duplicate DB rows for the same lesson identity can carry
+  // divergent titles; collapse them deterministically (canonical seed
+  // row wins) so importer, filter and modal always see one title.
+  const deduped = dedupeCanonicalLessons(nodes, (n) => ({
+    examId: n.examGroup,
+    subjectId: n.subjectId,
+    standard: n.standard,
+    unitNumber: n.unitId,
+    lessonNumber: n.lessonNumber,
+    lessonId: n.lessonId,
+    title: n.lessonTitle,
+  }));
+
+  deduped.sort((a, b) => {
     if (a.standard !== b.standard) return a.standard - b.standard;
     if (a.unitId !== b.unitId) return a.unitId - b.unitId;
     return naturalCompare(a.lessonNumber || a.lessonTitle, b.lessonNumber || b.lessonTitle);
   });
 
-  return nodes;
+  return deduped;
 }
 
 // ---------------------------------------------------------------------------
