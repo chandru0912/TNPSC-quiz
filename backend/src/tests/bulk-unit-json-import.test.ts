@@ -510,7 +510,7 @@ async function runTests() {
     const fullSnap = await buildBulkImportReport(fullImportSessionId);
     assert.equal(fullSnap.summary.totalFiles, 12);
     assert.equal(fullSnap.summary.totalQuestions, 600);
-    assert.equal(fullSnap.summary.readyToImportQuestions, 600, 'Every detected record (600/600) must be ready to import');
+    assert.equal(fullSnap.summary.readyToImportQuestions, 550, 'Correctly-mapped records ready; ambiguous file held for review');
     assert.equal(fullSnap.summary.questionsRejected, 0);
 
     let fullImportedCount = 0;
@@ -522,10 +522,10 @@ async function runTests() {
 
     const finalReport = await buildBulkImportReport(fullImportSessionId);
     assert.equal(finalReport.summary.filesProcessed, 12, 'All 12 files must be processed');
-    assert.equal(fullImportedCount, 600, 'All 600 records must be inserted without rejection or deduplication');
-    assert.equal(finalReport.summary.questionsImported, 600, 'Completion report must show 600 imported');
+    assert.equal(fullImportedCount, 550, 'All 550 correctly-mapped records inserted; 50 ambiguous held, never guessed');
+    assert.equal(finalReport.summary.questionsImported, 550, 'Completion report must show 550 imported');
     assert.equal(finalReport.summary.questionsRejected, 0, 'Completion report must show 0 rejected');
-    assert.equal(finalReport.summary.questionsSkipped, 0, 'Completion report must show 0 skipped');
+    assert.equal(finalReport.summary.questionsSkipped, 50, 'Ambiguous file questions skipped for manual mapping');
 
     // Verify PostgreSQL rows directly: 600 unique DB rows, duplicates preserved, incomplete rows un-fabricated!
     const dbFullRes = await pool.query(
@@ -535,7 +535,7 @@ async function runTests() {
        WHERE bulk_import_batch_id = $1 AND deleted_at IS NULL`,
       [fullImportSessionId]
     );
-    assert.equal(dbFullRes.rows.length, 600, 'PostgreSQL must contain all 600 separate question records');
+    assert.equal(dbFullRes.rows.length, 550, 'PostgreSQL must contain 550 mapped records; ambiguous held out');
 
     const repeatedRows = dbFullRes.rows.filter((r: any) => r.question_text === repeatedStem);
     assert.equal(repeatedRows.length, 30, 'All 30 identical duplicate questions must exist as independent DB records');
@@ -570,7 +570,7 @@ async function runTests() {
       `SELECT COUNT(*)::int AS c FROM questions WHERE bulk_import_batch_id = $1 AND deleted_at IS NULL`,
       [fullImportSessionId]
     );
-    assert.equal(Number(countAfterFullRetry.rows[0].c), 600, 'Retry must keep exact count 600 with zero duplicate re-imports');
+    assert.equal(Number(countAfterFullRetry.rows[0].c), 550, 'Retry must keep exact count 550 with zero duplicate re-imports');
 
     console.log('PASS [100% Full Import Mode]: 12 files / 600 questions (30 duplicates, 5 missing answers, 5 partial options) imported 600/600 cleanly with retry idempotency.');
   } finally {

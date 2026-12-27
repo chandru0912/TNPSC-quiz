@@ -835,7 +835,7 @@ function getPreparedNodeInfo(node: SyllabusLessonNode) {
   return cached;
 }
 
-function resolveHintsAgainstCatalog(
+export function resolveHintsAgainstCatalog(
   hints: ExtractedSyllabusHints,
   catalog: SyllabusLessonNode[],
   sampleQuestionTexts: string[],
@@ -870,6 +870,7 @@ function resolveHintsAgainstCatalog(
     reasons: string[];
     conflicts: string[];
     exactMatch: boolean;
+    titleSimilarity: number;
   }
 
   const scored: ScoredNode[] = [];
@@ -879,6 +880,26 @@ function resolveHintsAgainstCatalog(
     const reasons: string[] = [];
     const conflicts: string[] = [];
     let exactMatch = false;
+    let titleSimilarity = 0;
+
+    // HARD FILTERS: explicit hierarchy metadata must never be overridden by
+    // fuzzy title/keyword similarity. A Std 8 file must not map to Std 6,
+    // a Unit 7 lesson must not map to Unit 6, etc. Group 2 / 2A are the
+    // only equivalence (combined TNPSC Group 2, 2A paper).
+    const groupEquivalent =
+      !hints.examGroup ||
+      node.examGroup === hints.examGroup ||
+      ((hints.examGroup === 'group2' || hints.examGroup === 'group2a') &&
+        (node.examGroup === 'group2' || node.examGroup === 'group2a'));
+    if (!groupEquivalent) continue;
+    if (hints.standard !== null && node.standard !== hints.standard) continue;
+    if (hints.subjectSlug && node.subjectId !== hints.subjectSlug) continue;
+    if (hints.unit !== null && node.unitId !== hints.unit) continue;
+    if (
+      hints.lessonNumber &&
+      node.lessonNumber &&
+      node.lessonNumber.toLowerCase() !== hints.lessonNumber.toLowerCase()
+    ) continue;
 
     // Group preference / filter
     const groupMatches = !groupCandidates || groupCandidates.has(node.examGroup);
@@ -951,6 +972,7 @@ function resolveHintsAgainstCatalog(
     // 3. Lesson title similarity
     if (hints.lessonTitle) {
       const sim = computeTitleSimilarity(hints.lessonTitle, node.lessonTitle);
+      titleSimilarity = sim;
       if (sim >= 95) {
         score += 85;
         exactMatch = true;
@@ -1005,7 +1027,7 @@ function resolveHintsAgainstCatalog(
     }
 
     if (score > 15) {
-      scored.push({ node, score, reasons, conflicts, exactMatch });
+      scored.push({ node, score, reasons, conflicts, exactMatch, titleSimilarity });
     }
   }
 
@@ -1068,7 +1090,23 @@ function resolveHintsAgainstCatalog(
       strategy: 'conflict',
       explanation: `Conflicting syllabus metadata detected: ${top.conflicts.join('; ')}. Please confirm target lesson.`,
       conflicts: top.conflicts,
-      destination: candidates[0],
+      destination: null,
+      candidates,
+    };
+  }
+
+  // Title gate: an explicit lesson title that does not closely match the
+  // catalog title (website lesson renamed since generation) must be held
+  // for manual review with NO destination, never auto-imported under the
+  // closest-sounding lesson.
+  if (hints.lessonTitle && !hasExplicitLessonIdMatch && top.titleSimilarity < 70) {
+    return {
+      mappingStatus: 'MANUAL_REVIEW',
+      confidence: Math.min(68, normalizedConfidence),
+      strategy: 'title_mismatch',
+      explanation: `Lesson title mismatch: file indicates "${hints.lessonTitle}", closest catalog lesson is "${top.node.lessonNumber} ${top.node.lessonTitle}" (${top.titleSimilarity}% similarity). Held for manual mapping; not imported.`,
+      conflicts: [`Lesson title mismatch (${top.titleSimilarity}% similarity)`],
+      destination: null,
       candidates,
     };
   }
@@ -1111,7 +1149,7 @@ function resolveHintsAgainstCatalog(
       strategy: 'ambiguous',
       explanation: `Ambiguous mapping between "${top.node.lessonNumber} ${top.node.lessonTitle}" and "${second.node.lessonNumber} ${second.node.lessonTitle}". Please confirm.`,
       conflicts: top.conflicts,
-      destination: candidates[0],
+      destination: null,
       candidates,
     };
   }
@@ -1606,11 +1644,15 @@ function extractRawOptionsList(rawItem: Record<string, any>, fallbackOpts: [stri
 function prepareQuestionForFullImport(q: BulkAnalyzedQuestion): void {
   q.issues = [];
   q.duplicateInfo = null;
-  q.validationStatus = 'valid';
-  q.approvedForImport = true;
   if (q.mappingStatus !== 'MAPPED' || !q.destination) {
-    q.warnings = ['Syllabus mapping needs review; original question record will still be preserved and imported.'];
+    // Full Import preserves duplicates/incomplete records, but must NEVER
+    // insert a question under a guessed/mismatched lesson. Hold for review.
+    q.validationStatus = 'needs_review';
+    q.approvedForImport = false;
+    q.warnings = ['Syllabus mapping needs review; held and NOT imported until manually mapped to the correct lesson.'];
   } else {
+    q.validationStatus = 'valid';
+    q.approvedForImport = true;
     q.warnings = [];
   }
 }
@@ -2319,7 +2361,13 @@ export async function importBulkJsonSessionBatch(
         }
 
         if (fullImportMode) {
-          // 100% FULL IMPORT MODE: Import EVERY source record without validation/duplicate rejection
+          if (q.mappingStatus !== 'MAPPED' || !q.destination) {
+            reviewSkipped += 1;
+            continue;
+          }
+          // Full Import: import every correctly-mapped record without
+          // validation/duplicate rejection. Mismatched records above are
+          // skipped, never inserted under a fallback/guessed lesson.
           const dest = buildFallbackDest(q);
           const verificationStatus = q.mappingStatus === 'MAPPED' && q.destination ? 'verified' : 'needs_review';
           const preservedOptions =
@@ -2802,11 +2850,12 @@ export async function getBulkJsonSessionSnapshot(sessionId: string): Promise<Bul
     summary.reviewQuestions += f.stats.reviewQuestions;
     summary.questionsImported += Number(f.importResult?.importedCount || 0) + Number(f.importResult?.updatedCount || 0);
     summary.duplicatesSkipped += fullImportMode ? 0 : Number(f.importResult?.skippedDuplicates || 0);
-    summary.questionsSkipped += fullImportMode
-      ? 0
-      : Number(f.importResult?.skippedDuplicates || 0) +
-        Number(f.importResult?.invalidSkipped || 0) +
-        Number(f.importResult?.reviewSkipped || 0);
+    summary.questionsSkipped +=
+      Number(f.importResult?.reviewSkipped || 0) +
+      (fullImportMode
+        ? 0
+        : Number(f.importResult?.skippedDuplicates || 0) +
+          Number(f.importResult?.invalidSkipped || 0));
 
     for (const q of f.questions) {
       if (q.mappingStatus !== 'MAPPED') summary.mappingReviewQuestions += 1;
@@ -2879,7 +2928,7 @@ export async function getBulkJsonSessionSnapshot(sessionId: string): Promise<Bul
     ug.lessons.sort((a, b) => naturalCompare(a.lessonNumber || a.lessonTitle, b.lessonNumber || b.lessonTitle));
   }
 
-  summary.readyToImportQuestions = fullImportMode ? summary.totalQuestions : summary.validQuestions;
+  summary.readyToImportQuestions = summary.validQuestions;
   summary.questionsRejected = 0;
 
   const computedStatus =

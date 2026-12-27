@@ -154,6 +154,9 @@ export function useSyllabusCascade(options: UseSyllabusCascadeOptions = {}): Syl
   // Fetch PostgreSQL dynamic units from Master Syllabus API
   useEffect(() => {
     let mounted = true
+    // Clear stale units from previous group/subject/standard so modal and
+    // filter never show another selection's units while fetching.
+    setDynamicUnits([])
     dynamicSyllabusService
       .getUnits(
         effectiveGroupId,
@@ -264,8 +267,20 @@ export function useSyllabusCascade(options: UseSyllabusCascadeOptions = {}): Syl
 
   // 4. Available lessons for selected Group, Subject, Standard, and Unit
   const availableLessons = useMemo(() => {
-    if (dynamicLessons.length > 0) {
-      return [...dynamicLessons].sort(compareLessons)
+    // Dynamic (DB) lessons are fetched for a specific standard+unit.
+    // In filter mode with standard/unit = all, that fetch is unscoped and
+    // must not replace the canonical list (modal/filter inconsistency).
+    const dynamicScopeIsSpecific = !allowAll || (classId !== 'all' && unitId !== 'all')
+    if (dynamicScopeIsSpecific && dynamicLessons.length > 0) {
+      const seen = new Set<string>()
+      return [...dynamicLessons]
+        .sort(compareLessons)
+        .filter((l) => {
+          const key = `${l.lessonNumber || ''}|${l.title}`
+          if (seen.has(key)) return false
+          seen.add(key)
+          return true
+        })
     }
     if (!allowAll) {
       return getLessonsForSelection(
