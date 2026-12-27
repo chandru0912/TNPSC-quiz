@@ -553,7 +553,7 @@
     border-bottom: 1px solid rgba(255, 215, 0, 0.25);
     border-top: 1px solid rgba(255, 215, 0, 0.12);
     box-shadow: 0 20px 48px rgba(0, 0, 0, 0.6);
-    max-height: calc(100dvh - var(--navbar-height, 80px));
+    max-height: calc(100svh - var(--navbar-height, 80px));
     overflow-y: auto;
     overscroll-behavior: contain;
     -webkit-overflow-scrolling: touch;
@@ -635,7 +635,7 @@
     width: min(78vw, 320px);
     max-width: 320px;
     height: auto;
-    max-height: calc(100dvh - var(--navbar-height, 64px) - 12px);
+    max-height: calc(100svh - var(--navbar-height, 64px) - 12px);
     overflow-y: auto;
     overscroll-behavior: contain;
     -webkit-overflow-scrolling: touch;
@@ -775,7 +775,7 @@
   }
 
   .nav-menu {
-    max-height: calc(100dvh - var(--navbar-height, 60px) - 12px);
+    max-height: calc(100svh - var(--navbar-height, 60px) - 12px);
   }
 
   .nav-container {
@@ -839,7 +839,7 @@
   }
 
   .nav-menu {
-    max-height: calc(100dvh - var(--navbar-height, 56px) - 12px);
+    max-height: calc(100svh - var(--navbar-height, 56px) - 12px);
   }
 
   .nav-container {

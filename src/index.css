@@ -63,3 +63,10 @@ textarea {
   line-height: 1.4;
 }
 
+/* background-attachment: fixed forces full-page repaints and
+   visible blinking while scrolling on iOS Safari. */
+@media (max-width: 1024px) {
+  body {
+    background-attachment: scroll;
+  }
+}

@@ -24,6 +24,11 @@ export const StudentDashboardLayout: React.FC = () => {
     if (mainViewportRef.current) {
       mainViewportRef.current.scrollTo({ top: 0, behavior: 'instant' });
     }
+    // On mobile/tablet the document itself scrolls (no inner
+    // container), so reset the window scroll position too.
+    if (window.innerWidth <= 1024) {
+      window.scrollTo({ top: 0, behavior: 'instant' });
+    }
     // Close mobile drawer on route transition
     setMobileSidebarOpen(false);
   }, [location.pathname]);
