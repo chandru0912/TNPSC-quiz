@@ -51,6 +51,7 @@
   overscroll-behavior: contain;
   scroll-behavior: smooth;
   -webkit-overflow-scrolling: touch;
+  touch-action: pan-y;
   padding: 1.25rem 0.95rem;
   display: flex;
   flex-direction: column;
@@ -725,3 +726,26 @@
   }
 }
 
+
+/* Mobile drawer: guarantee the options list itself touch-scrolls.
+   The inner region is a flex child of the drawer; height:100%
+   plus the body scroll-lock can freeze touch scrolling on some
+   mobile browsers, so size it by flex and allow pan-y explicitly. */
+.student-sidebar-mobile-root {
+  height: 100dvh;
+}
+
+.student-sidebar-drawer {
+  overflow: hidden;
+  min-height: 0;
+}
+
+.student-sidebar-drawer .student-sidebar-inner {
+  height: auto;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto !important;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  touch-action: pan-y;
+}
