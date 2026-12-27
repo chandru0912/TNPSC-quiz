@@ -419,3 +419,36 @@
   max-height: 100dvh;
   padding-top: 0;
 }
+
+/* =========================================================
+   Mobile/tablet: natural document scroll for student pages
+   The desktop app shell locks the page to height:100dvh with
+   an inner scroll container. On iOS Safari the dvh height
+   changes as the address bar collapses, which makes the
+   page blink/ghost and the inner container refuse to scroll
+   (snap-back). On <=1024px let the document itself scroll.
+   The fixed ambient blur orbs also force full-screen
+   repaints while scrolling on mobile GPUs, so hide them.
+   ========================================================= */
+@media (max-width: 1024px) {
+  .app.student-dashboard-app-mode {
+    height: auto;
+    max-height: none;
+    min-height: 100svh;
+    overflow: visible;
+    overflow-x: hidden;
+  }
+
+  .main-content.student-dashboard-main-mode,
+  .main-content.no-global-header.student-dashboard-main-mode {
+    height: auto;
+    max-height: none;
+    min-height: 0;
+    overflow: visible;
+    flex: none;
+  }
+
+  .ambient-glass-backdrop {
+    display: none;
+  }
+}

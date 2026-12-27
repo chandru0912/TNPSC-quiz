@@ -732,7 +732,7 @@
    plus the body scroll-lock can freeze touch scrolling on some
    mobile browsers, so size it by flex and allow pan-y explicitly. */
 .student-sidebar-mobile-root {
-  height: 100dvh;
+  height: 100svh;
 }
 
 .student-sidebar-drawer {
