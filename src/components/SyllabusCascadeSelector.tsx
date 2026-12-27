@@ -272,15 +272,30 @@ export function useSyllabusCascade(options: UseSyllabusCascadeOptions = {}): Syl
     // must not replace the canonical list (modal/filter inconsistency).
     const dynamicScopeIsSpecific = !allowAll || (classId !== 'all' && unitId !== 'all')
     if (dynamicScopeIsSpecific && dynamicLessons.length > 0) {
-      const seen = new Set<string>()
-      return [...dynamicLessons]
-        .sort(compareLessons)
-        .filter((l) => {
-          const key = `${l.lessonNumber || ''}|${l.title}`
-          if (seen.has(key)) return false
-          seen.add(key)
-          return true
-        })
+      // One row per lesson number: legacy duplicate DB rows with
+      // divergent titles must not both show (titles flipped between
+      // reads). Prefer the canonical registry title when present.
+      const canonicalTitles = new Map(
+        getLessonsForSelection(
+          effectiveGroupId,
+          effectiveSubjectIdForCascade,
+          currentClassId,
+          currentUnitId
+        ).map((l) => [l.lessonNumber, l.title])
+      )
+      const byNumber = new Map<string, LessonItem>()
+      for (const l of dynamicLessons) {
+        const key = l.lessonNumber || l.title
+        const existing = byNumber.get(key)
+        if (
+          !existing ||
+          (canonicalTitles.get(key) === l.title &&
+            canonicalTitles.get(key) !== existing.title)
+        ) {
+          byNumber.set(key, l)
+        }
+      }
+      return [...byNumber.values()].sort(compareLessons)
     }
     if (!allowAll) {
       return getLessonsForSelection(

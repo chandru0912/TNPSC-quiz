@@ -3,6 +3,8 @@ import fs from 'fs';
 import path from 'path';
 import ts from 'typescript';
 import { AISyllabusEngineService } from './aiSyllabusEngineService';
+import { CANONICAL_SYLLABUS_LESSONS } from '../data/canonicalSyllabusLessons';
+import { deterministicSeedLessonId } from './canonicalLessonCatalog';
 
 function loadTsModule(relPath: string): any {
   const filePath = path.resolve(__dirname, relPath);
@@ -279,6 +281,41 @@ export async function seedCompleteSyllabusData(): Promise<number> {
           }
         }
       }
+    }
+
+    // Deactivate legacy duplicate rows for canonical lessons: any active
+    // row sharing a canonical (exam, subject, standard, unit,
+    // lesson_number) identity but not carrying the deterministic seed id
+    // is a stale duplicate whose divergent title made lesson titles flip
+    // between reads. Canonical rows were upserted above with canonical
+    // titles, so the catalog now has exactly one row per lesson.
+    const canonicalIds: string[] = [];
+    for (const examId of ['group1', 'group2', 'group2a', 'group4']) {
+      for (const l of CANONICAL_SYLLABUS_LESSONS) {
+        canonicalIds.push(
+          deterministicSeedLessonId(examId, l.subjectId, l.unitId, l.standard, l.lessonNumber)
+        );
+      }
+    }
+    const deactivated = await client.query(
+      `UPDATE syllabus_lessons l
+       SET is_active = false, updated_at = CURRENT_TIMESTAMP
+       FROM syllabus_units u
+       WHERE u.id = l.unit_id
+         AND l.is_active = true
+         AND NOT (l.id = ANY($1::text[]))
+         AND EXISTS (
+           SELECT 1 FROM syllabus_lessons c
+           WHERE c.id = l.exam_id || '-' ||
+                 regexp_replace(l.subject_id, '^group[0-9a-z]+-', '') ||
+                 '-u' || u.unit_number || '-s' || l.standard_number ||
+                 '-l' || regexp_replace(l.lesson_number, '[^a-zA-Z0-9]', '_', 'g')
+             AND c.is_active = true
+         )`,
+      [canonicalIds]
+    );
+    if (deactivated.rowCount && deactivated.rowCount > 0) {
+      console.log(`[Seeder] Deactivated ${deactivated.rowCount} legacy duplicate lesson rows.`);
     }
 
     await client.query('COMMIT');

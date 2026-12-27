@@ -1830,20 +1830,36 @@ export function ensureDatabaseSchema(): Promise<void> {
                 AND u.is_active = true
                 AND l.is_active = true
             `);
-            if (unit7Check.rows[0].count >= 30) {
+            // Same stale-catalog hazard: legacy duplicate lesson rows
+            // with divergent titles flip titles between reads until the
+            // seed repair deactivates them.
+            const duplicateCheck = await pool.query(`
+              SELECT COUNT(*)::int AS count FROM (
+                SELECT 1
+                FROM syllabus_lessons l
+                JOIN syllabus_units u ON u.id = l.unit_id
+                WHERE l.is_active = true AND u.is_active = true
+                  AND COALESCE(l.lesson_number, '') <> ''
+                GROUP BY l.exam_id,
+                         regexp_replace(l.subject_id, '^group[0-9a-z]+-', ''),
+                         l.standard_number, u.unit_number, l.lesson_number
+                HAVING COUNT(*) > 1
+              ) dup
+            `);
+            if (unit7Check.rows[0].count >= 30 && duplicateCheck.rows[0].count === 0) {
               return;
             }
             console.log(
-              `[Migration] English Unit VII catalog short (${unit7Check.rows[0].count}/30 lessons); running syllabus seed repair...`
+              `[Migration] Syllabus catalog repair needed (English Unit VII ${unit7Check.rows[0].count}/30 lessons, ${duplicateCheck.rows[0].count} duplicate lesson identities); running syllabus seed repair...`
             );
             try {
               const { StudyManagementService } = require('./services/studyManagementService');
               await StudyManagementService.initSchema();
-              console.log('[Migration] English Unit VII syllabus seed repair completed.');
+              console.log('[Migration] Syllabus catalog seed repair completed.');
             } catch (repairErr: any) {
               // Non-fatal, mirroring runMigration(): a seed-repair failure
               // must not take the whole API down; it retries next cold start.
-              console.warn('[Migration] Non-fatal warning during English Unit VII seed repair:', repairErr?.message);
+              console.warn('[Migration] Non-fatal warning during syllabus catalog seed repair:', repairErr?.message);
             }
             return;
           }
