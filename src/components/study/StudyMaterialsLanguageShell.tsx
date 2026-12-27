@@ -357,10 +357,16 @@ export const WebsiteLanguageScope: React.FC<{ enabled: boolean; children: React.
 export const StudyMaterialsLanguageShell: React.FC = () => {
   const location = useLocation()
   const isMainMaterialsPage = location.pathname === '/materials' || location.pathname === '/materials/'
+  // Moonzoro: no translate button on the Home page or the
+  // Dashboard Overview page; keep it on every other page.
+  const isHomePage = location.pathname === '/' || location.pathname === ''
+  const isDashboardOverviewPage =
+    location.pathname === '/dashboard' || location.pathname === '/dashboard/'
+  const hideTranslatorBar = isMainMaterialsPage || isHomePage || isDashboardOverviewPage
 
   return (
     <WebsiteLanguageScope enabled>
-      {!isMainMaterialsPage && <StudyMaterialsTranslatorBar />}
+      {!hideTranslatorBar && <StudyMaterialsTranslatorBar />}
       <Outlet />
     </WebsiteLanguageScope>
   )
