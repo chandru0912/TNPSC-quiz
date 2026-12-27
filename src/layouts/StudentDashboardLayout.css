@@ -51,6 +51,7 @@
   overscroll-behavior: contain;
   scroll-behavior: smooth;
   -webkit-overflow-scrolling: touch;
+  touch-action: pan-y;
   padding: 1rem 1.5rem 3.5rem 0.75rem;
   box-sizing: border-box;
   position: relative;
