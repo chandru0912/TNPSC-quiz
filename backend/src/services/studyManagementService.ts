@@ -329,12 +329,28 @@ export class StudyManagementService {
         "SELECT COUNT(*)::int AS count FROM syllabus_units WHERE subject_id IN ('general-studies', 'group1-general-studies', 'group2-general-studies', 'group2a-general-studies', 'group4-general-studies')"
       );
       const checkLessons = await pool.query('SELECT COUNT(*)::int AS count FROM syllabus_lessons');
+      // Targeted repair check: General English Unit VII (Literary Works) was
+      // missing from the backend canonical seed, so seeded DBs have no Unit 7
+      // lessons even though total lesson count is >= 1800. Canonical seed has
+      // 15 Unit VII lessons per exam (std 6-9 x3, std 10-12 x1), so Group 2 +
+      // Group 2A must hold 30. Reseed only while that targeted count is short;
+      // once repaired this stays a single cheap count query per boot.
+      const checkEnglishUnit7Lessons = await pool.query(
+        `SELECT COUNT(*)::int AS count
+         FROM syllabus_lessons l
+         JOIN syllabus_units u ON u.id = l.unit_id
+         WHERE l.exam_id IN ('group2', 'group2a')
+           AND (l.subject_id = 'general-english' OR l.subject_id LIKE '%-general-english')
+           AND u.unit_number = 7
+           AND l.is_active = true`
+      );
 
       if (
         checkGroup2aUnits.rows[0].count === 0 ||
         checkGroup4TamilUnits.rows[0].count === 0 ||
         checkGeneralStudiesUnits.rows[0].count === 0 ||
-        checkLessons.rows[0].count < 1800
+        checkLessons.rows[0].count < 1800 ||
+        checkEnglishUnit7Lessons.rows[0].count < 30
       ) {
         console.log('[StudyManagement] Syncing complete canonical syllabus & focus areas across Group 1, Group 2, Group 2A, and Group 4...');
         await seedCompleteSyllabusData();

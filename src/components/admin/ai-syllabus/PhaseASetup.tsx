@@ -533,17 +533,19 @@ UNIT-V: READING COMPREHENSION
 (ii) Editorial and Discursive Passages Analysis.
 (iii) Tone Identification, Inferences and Fact Ascertainment.
 
-UNIT-VI: TRANSLATION & LITERARY WORKS
+UNIT-VI: TRANSLATION
 (i) Bilingual Translation from English to Tamil and Tamil to English.
 (ii) Grammatical Shift Patterns in Translation.
-(iii) Prescribed Poems and Prose Works from Samacheer Kalvi School Textbooks.
-(iv) Figures of Speech (Metaphor, Simile, Personification, Oxymoron).`);
+
+UNIT-VII: LITERARY WORKS
+(i) Prescribed Poems and Prose Works from Samacheer Kalvi School Textbooks.
+(ii) Figures of Speech (Metaphor, Simile, Personification, Oxymoron).`);
                 setErrorMsg(null);
               }}
-              title="Insert official 6-unit General English syllabus (Units 1 to 6)"
+              title="Insert official 7-unit General English syllabus (Units 1 to 7)"
             >
               <Sparkles size={11} style={{ display: 'inline', marginRight: '3px' }} />
-              Sample English (6 Units)
+              Sample English (7 Units)
             </button>
 
             <button

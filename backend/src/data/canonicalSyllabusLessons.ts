@@ -5,7 +5,7 @@
  * Strictly covers all 4 TNPSC Subjects:
  * 1. General Studies (Exactly 6 Parent Units: Units 1 to 6)
  * 2. Aptitude and Mental Ability (Units 1 to 2)
- * 3. General English (Units 1 to 4)
+ * 3. General English (Units 1 to 7: Grammar, Vocabulary, Writing Skills, Technical Terms, Reading Comprehension, Translation, Literary Works)
  * 4. General Tamil (Units 1 to 6)
  *
  * Full, non-missing coverage across Standards 6th through 12th.
@@ -4615,6 +4615,156 @@ export const CANONICAL_SYLLABUS_LESSONS: CanonicalLesson[] = [
     "mappedSubject": "English"
   },
   {
+    "subjectId": "general-english",
+    "unitId": 7,
+    "standard": 6,
+    "lessonId": "eng-6-7-7-1",
+    "lessonNumber": "7.1",
+    "title": "6th Std (Term 1): Sea Turtles (Prose) & The Crocodile (Poem)",
+    "term": "Term 1",
+    "mappedSubject": "English"
+  },
+  {
+    "subjectId": "general-english",
+    "unitId": 7,
+    "standard": 6,
+    "lessonId": "eng-6-7-7-2",
+    "lessonNumber": "7.2",
+    "title": "6th Std (Term 2): Sports Stars, Teamwork & I Dream of Spices",
+    "term": "Term 2",
+    "mappedSubject": "English"
+  },
+  {
+    "subjectId": "general-english",
+    "unitId": 7,
+    "standard": 6,
+    "lessonId": "eng-6-7-7-3",
+    "lessonNumber": "7.3",
+    "title": "6th Std (Term 3): From a Railway Carriage, A Tragic Story & The Star",
+    "term": "Term 3",
+    "mappedSubject": "English"
+  },
+  {
+    "subjectId": "general-english",
+    "unitId": 7,
+    "standard": 7,
+    "lessonId": "eng-7-7-7-1",
+    "lessonNumber": "7.1",
+    "title": "7th Std (Term 1): Eidgah (Prose), The Listeners & Your Space",
+    "term": "Term 1",
+    "mappedSubject": "English"
+  },
+  {
+    "subjectId": "general-english",
+    "unitId": 7,
+    "standard": 7,
+    "lessonId": "eng-7-7-7-2",
+    "lessonNumber": "7.2",
+    "title": "7th Std (Term 2): The Wind on Haunted Hill, The Last Stone Carver & Wandering Singers",
+    "term": "Term 2",
+    "mappedSubject": "English"
+  },
+  {
+    "subjectId": "general-english",
+    "unitId": 7,
+    "standard": 7,
+    "lessonId": "eng-7-7-7-3",
+    "lessonNumber": "7.3",
+    "title": "7th Std (Term 3): A Prayer to the Teacher, Sea Fever, Courage & Age of Chivalry",
+    "term": "Term 3",
+    "mappedSubject": "English"
+  },
+  {
+    "subjectId": "general-english",
+    "unitId": 7,
+    "standard": 8,
+    "lessonId": "eng-8-7-7-1",
+    "lessonNumber": "7.1",
+    "title": "8th Std (Term 1): The Nose Jewel, Special Hero & My Reminiscence",
+    "term": "Term 1",
+    "mappedSubject": "English"
+  },
+  {
+    "subjectId": "general-english",
+    "unitId": 7,
+    "standard": 8,
+    "lessonId": "eng-8-7-7-2",
+    "lessonNumber": "7.2",
+    "title": "8th Std (Term 2): Sir Isaac Newton & The Grumble Family",
+    "term": "Term 2",
+    "mappedSubject": "English"
+  },
+  {
+    "subjectId": "general-english",
+    "unitId": 7,
+    "standard": 8,
+    "lessonId": "eng-8-7-7-3",
+    "lessonNumber": "7.3",
+    "title": "8th Std (Term 3): The Comet, The Secret of the Machines & The Cat and the Painkiller",
+    "term": "Term 3",
+    "mappedSubject": "English"
+  },
+  {
+    "subjectId": "general-english",
+    "unitId": 7,
+    "standard": 9,
+    "lessonId": "eng-9-7-7-1",
+    "lessonNumber": "7.1",
+    "title": "9th Std (Term 1): Learning The Game & Stopping by Woods on a Snowy Evening",
+    "term": "Term 1",
+    "mappedSubject": "English"
+  },
+  {
+    "subjectId": "general-english",
+    "unitId": 7,
+    "standard": 9,
+    "lessonId": "eng-9-7-7-2",
+    "lessonNumber": "7.2",
+    "title": "9th Std (Term 2): I Can't Climb Trees Anymore, A Poison Tree & Old Man River",
+    "term": "Term 2",
+    "mappedSubject": "English"
+  },
+  {
+    "subjectId": "general-english",
+    "unitId": 7,
+    "standard": 9,
+    "lessonId": "eng-9-7-7-3",
+    "lessonNumber": "7.3",
+    "title": "9th Std (Term 3): Water – Elixir of Life, Seventeen Oranges & The Spider and The Fly",
+    "term": "Term 3",
+    "mappedSubject": "English"
+  },
+  {
+    "subjectId": "general-english",
+    "unitId": 7,
+    "standard": 10,
+    "lessonId": "eng-10-7-7-1",
+    "lessonNumber": "7.1",
+    "title": "10th Std (Complete SSLC): His First Flight, The Night the Ghost Got In, The Attic & The Dying Detective",
+    "term": "Term 1",
+    "mappedSubject": "English"
+  },
+  {
+    "subjectId": "general-english",
+    "unitId": 7,
+    "standard": 11,
+    "lessonId": "eng-11-7-7-1",
+    "lessonNumber": "7.1",
+    "title": "11th Standard: Higher Secondary Literary & Linguistic Analysis",
+    "term": "Term 1",
+    "mappedSubject": "English"
+  },
+  {
+    "subjectId": "general-english",
+    "unitId": 7,
+    "standard": 12,
+    "lessonId": "eng-12-7-7-1",
+    "lessonNumber": "7.1",
+    "title": "12th Standard: Higher Secondary Literary & Linguistic Analysis",
+    "term": "Term 1",
+    "mappedSubject": "English"
+  },
+  {
     "subjectId": "aptitude",
     "unitId": 1,
     "standard": 11,
@@ -5222,7 +5372,6 @@ export function getCanonicalLessons(
     if (!unitMatches) {
       if (normSub === 'general-english') {
         if ((targetUnit === 3 && l.unitId === 5) || (targetUnit === 5 && l.unitId === 3)) unitMatches = true;
-        if ((targetUnit === 4 && l.unitId === 7) || (targetUnit === 7 && l.unitId === 4)) unitMatches = true;
       } else if (normSub === 'general-tamil') {
         if ((targetUnit === 6 && l.unitId === 7) || (targetUnit === 7 && l.unitId === 6)) unitMatches = true;
       }

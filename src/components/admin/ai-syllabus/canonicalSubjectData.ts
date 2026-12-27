@@ -44,10 +44,10 @@ export const CANONICAL_SUBJECTS: CanonicalSubjectDef[] = [
     id: 'general-english',
     name: 'General English',
     code: 'ENG',
-    description: 'Official TNPSC General English: Units 1 to 6 (Grammar, Vocabulary, Writing Skills, Technical Terms, Reading Comprehension, Translation & Literary Works)',
+    description: 'Official TNPSC General English: Units 1 to 7 (Grammar, Vocabulary, Writing Skills, Technical Terms, Reading Comprehension, Translation, Literary Works)',
     color: '#34d399',
     badgeBg: 'rgba(52, 211, 153, 0.2)',
-    guaranteedUnitsCount: 6,
+    guaranteedUnitsCount: 7,
   },
   {
     id: 'general-tamil',
@@ -278,11 +278,19 @@ export const CANONICAL_OTHER_SUBJECT_UNITS: Record<string, Array<{
     {
       unit_number: 6,
       unit_code: 'Unit VI',
-      title: 'Translation & Literary Works',
-      description: 'Bilingual Translation, Prescribed Samacheer Poems, Prose Works, Figures of Speech',
+      title: 'Translation',
+      description: 'Bilingual Translation (English to Tamil & Tamil to English)',
       syllabus_topics: [
         'Bilingual Translation (English to Tamil & Tamil to English)',
         'Grammatical Shift Patterns in Translation',
+      ],
+    },
+    {
+      unit_number: 7,
+      unit_code: 'Unit VII',
+      title: 'Literary Works (SSLC Standard)',
+      description: 'Prescribed Samacheer Poems, Prose Works, Figures of Speech',
+      syllabus_topics: [
         'Prescribed Poems from Samacheer Kalvi School Textbooks',
         'Prescribed Prose Works and Famous Author Studies',
         'Figures of Speech (Metaphor, Simile, Personification, Oxymoron)',

@@ -176,7 +176,7 @@ export const CANONICAL_SUBJECT_DEFINITIONS = [
     id: 'general-english',
     name: 'General English',
     code: 'ENG',
-    description: 'Official TNPSC General English: Units 1 to 6 (Grammar, Vocabulary, Writing Skills, Technical Terms, Reading Comprehension, Translation & Literary Works)',
+    description: 'Official TNPSC General English: Units 1 to 7 (Grammar, Vocabulary, Writing Skills, Technical Terms, Reading Comprehension, Translation, Literary Works)',
     units: [
       {
         unit_number: 1,
@@ -245,10 +245,17 @@ export const CANONICAL_SUBJECT_DEFINITIONS = [
       {
         unit_number: 6,
         unit_code: 'Unit VI',
-        title: 'Translation & Literary Works',
+        title: 'Translation',
         syllabus_topics: [
           'Bilingual Translation (English to Tamil & Tamil to English)',
-          'Grammatical Shift Patterns in Translation',
+          'Grammatical Shift Patterns in Translation'
+        ]
+      },
+      {
+        unit_number: 7,
+        unit_code: 'Unit VII',
+        title: 'Literary Works (SSLC Standard)',
+        syllabus_topics: [
           'Prescribed Poems from Samacheer Kalvi School Textbooks',
           'Prescribed Prose Works and Famous Author Studies',
           'Figures of Speech (Metaphor, Simile, Personification, Oxymoron)',
@@ -757,8 +764,8 @@ ${batchContent.slice(0, 8000)}
    * Guarantees:
    * - General Studies: Exactly 6 parent units (Units 1 to 6).
    * - Aptitude and Mental Ability: 2 syllabus-based units.
-   * - General English: 4 syllabus-based units.
-   * - General Tamil: 6 syllabus-based units.
+   * - General English: 7 syllabus-based units (Unit VI Translation, Unit VII Literary Works).
+   * - General Tamil: 7 syllabus-based units.
    * - Strict standard isolation for Classes 6 through 12.
    */
   static getCanonicalUnitsForSubject(
