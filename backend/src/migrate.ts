@@ -1811,6 +1811,40 @@ export function ensureDatabaseSchema(): Promise<void> {
             row?.t_payment_events &&
             row?.has_vs_ended_at
           ) {
+            // Structural schema is present, but catalog *content* can still
+            // be stale: General English Unit VII lessons were added to the
+            // canonical seed after production was first seeded, and this
+            // fast-path return meant StudyManagementService.initSchema()
+            // (which reseeds while Unit VII is short) never ran, so bulk
+            // JSON import saw no Unit 7 lessons and left exact Unit VII
+            // files UNMAPPED with manual mapping capped at Unit VI.
+            // Canonical seed has 15 Unit VII lessons per exam, so Group 2 +
+            // Group 2A must hold 30 active lessons.
+            const unit7Check = await pool.query(`
+              SELECT COUNT(*)::int AS count
+              FROM syllabus_lessons l
+              JOIN syllabus_units u ON u.id = l.unit_id
+              WHERE l.exam_id IN ('group2', 'group2a')
+                AND (l.subject_id = 'general-english' OR l.subject_id LIKE '%-general-english')
+                AND u.unit_number = 7
+                AND u.is_active = true
+                AND l.is_active = true
+            `);
+            if (unit7Check.rows[0].count >= 30) {
+              return;
+            }
+            console.log(
+              `[Migration] English Unit VII catalog short (${unit7Check.rows[0].count}/30 lessons); running syllabus seed repair...`
+            );
+            try {
+              const { StudyManagementService } = require('./services/studyManagementService');
+              await StudyManagementService.initSchema();
+              console.log('[Migration] English Unit VII syllabus seed repair completed.');
+            } catch (repairErr: any) {
+              // Non-fatal, mirroring runMigration(): a seed-repair failure
+              // must not take the whole API down; it retries next cold start.
+              console.warn('[Migration] Non-fatal warning during English Unit VII seed repair:', repairErr?.message);
+            }
             return;
           }
         } catch (checkErr: any) {

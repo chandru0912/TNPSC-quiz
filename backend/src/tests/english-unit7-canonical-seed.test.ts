@@ -183,4 +183,22 @@ assert.ok(
   'seed trigger must reseed while Group2+2A Unit 7 lessons < 30'
 );
 
+// 7. Production boot path: ensureDatabaseSchema() fast-path must not return
+//    early while English Unit VII lessons are missing from the seeded DB.
+//    Regression: PR #17's reseed check lived inside initSchema(), but the
+//    fast-path returned before runMigration()/initSchema() ever ran on an
+//    already-migrated DB, so bulk import catalog had no Unit 7 lessons
+//    (exact Unit VII files UNMAPPED, manual mapping capped at Unit VI).
+const migrateSrc = fs.readFileSync(path.join(__dirname, '../migrate.ts'), 'utf8');
+const fastPathIdx = migrateSrc.indexOf('has_vs_ended_at');
+const unit7CheckIdx = migrateSrc.indexOf('unit7Check.rows[0].count >= 30');
+assert.ok(fastPathIdx >= 0 && unit7CheckIdx > fastPathIdx, 'fast-path must check Unit VII count');
+assert.ok(
+  migrateSrc.includes("u.unit_number = 7") &&
+    migrateSrc.includes("l.exam_id IN ('group2', 'group2a')"),
+  'fast-path Unit VII check must scope to Group 2/2A English Unit 7'
+);
+const repairIdx = migrateSrc.indexOf('StudyManagementService.initSchema()', unit7CheckIdx);
+assert.ok(repairIdx > unit7CheckIdx, 'short Unit VII catalog must run seed repair before returning');
+
 console.log('PASS english Unit 7 canonical seed tests');
