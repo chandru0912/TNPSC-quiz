@@ -234,17 +234,18 @@ export function resolveCanonicalRedirectUri(reqHostHint?: string): string {
 }
 
 export function validateDriveOAuthConfig(reqHostHint?: string): DriveOAuthConfigValidation {
-  const clientId = cleanEnvValue(process.env.GOOGLE_DRIVE_CLIENT_ID || process.env.GOOGLE_CLIENT_ID);
-  const clientSecret = cleanEnvValue(process.env.GOOGLE_DRIVE_CLIENT_SECRET || process.env.GOOGLE_CLIENT_SECRET);
+  // Admin Drive uses its own OAuth client only; never fall back to the student login client.
+  const clientId = cleanEnvValue(process.env.GOOGLE_DRIVE_CLIENT_ID);
+  const clientSecret = cleanEnvValue(process.env.GOOGLE_DRIVE_CLIENT_SECRET);
   const redirectUri = resolveCanonicalRedirectUri(reqHostHint);
   const prod = isProductionRuntime();
   const errors: string[] = [];
 
   if (!clientId || !clientId.endsWith('.apps.googleusercontent.com')) {
-    errors.push('GOOGLE_DRIVE_CLIENT_ID (or GOOGLE_CLIENT_ID) is missing or malformed.');
+    errors.push('GOOGLE_DRIVE_CLIENT_ID is missing or malformed. Set the dedicated admin Drive OAuth client; the student GOOGLE_CLIENT_ID is not used for Drive.');
   }
   if (!clientSecret || clientSecret.includes('your_') || clientSecret.includes('YOUR_')) {
-    errors.push('GOOGLE_DRIVE_CLIENT_SECRET (or GOOGLE_CLIENT_SECRET) is missing or set to a placeholder.');
+    errors.push('GOOGLE_DRIVE_CLIENT_SECRET is missing or set to a placeholder. Set the dedicated admin Drive OAuth client secret.');
   }
   if (!redirectUri || !/\/api\/drive\/oauth\/callback$/i.test(redirectUri)) {
     errors.push('GOOGLE_REDIRECT_URI must end with /api/drive/oauth/callback.');

@@ -94,8 +94,8 @@ export function classifyDriveError(err: any): ClassifiedDriveError {
       httpStatus: httpStatus || 401,
       googleReason: 'invalid_client',
       transient: false,
-      message: 'Google OAuth client authentication failed (invalid_client). Verify GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET.',
-      remediationHint: 'Verify GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET match Google Cloud Console in server environment variables.',
+      message: 'Google OAuth client authentication failed (invalid_client). Verify GOOGLE_DRIVE_CLIENT_ID and GOOGLE_DRIVE_CLIENT_SECRET.',
+      remediationHint: 'Verify GOOGLE_DRIVE_CLIENT_ID and GOOGLE_DRIVE_CLIENT_SECRET match Google Cloud Console in server environment variables.',
     };
   }
 
@@ -147,7 +147,7 @@ export function classifyDriveError(err: any): ClassifiedDriveError {
       errorSource: 'client_secret',
       transient: false,
       message: 'Google OAuth Client Secret or Client ID was rejected by Google.',
-      remediationHint: 'Verify GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET in backend/.env and Vercel Environment Variables.',
+      remediationHint: 'Verify GOOGLE_DRIVE_CLIENT_ID and GOOGLE_DRIVE_CLIENT_SECRET in backend/.env and Vercel Environment Variables.',
     };
   }
 
@@ -269,7 +269,7 @@ export interface ResolvedDriveOAuthCredentials {
   clientSecret: string;
   rawClientId: string;
   rawClientSecret: string;
-  source: 'GOOGLE_DRIVE_CLIENT_ID' | 'GOOGLE_CLIENT_ID' | 'none';
+  source: 'GOOGLE_DRIVE_CLIENT_ID' | 'none';
   isPlaceholderSecret: boolean;
   wasJsonBlob: boolean;
   hasFormattingIssue: boolean;
@@ -280,11 +280,12 @@ export function resolveDriveOAuthCredentials(
   clientSecretOverride?: string
 ): ResolvedDriveOAuthCredentials {
   const hasDedicatedId = Boolean(process.env.GOOGLE_DRIVE_CLIENT_ID && process.env.GOOGLE_DRIVE_CLIENT_ID.trim());
-  const rawClientId = clientIdOverride ?? (hasDedicatedId ? process.env.GOOGLE_DRIVE_CLIENT_ID! : (process.env.GOOGLE_CLIENT_ID || ''));
+  // Admin Drive uses its own OAuth client only; never fall back to the student login client.
+  const rawClientId = clientIdOverride ?? (hasDedicatedId ? process.env.GOOGLE_DRIVE_CLIENT_ID! : '');
   const hasDedicatedSecret = Boolean(process.env.GOOGLE_DRIVE_CLIENT_SECRET && process.env.GOOGLE_DRIVE_CLIENT_SECRET.trim());
   const rawClientSecret =
     clientSecretOverride ??
-    (hasDedicatedSecret ? process.env.GOOGLE_DRIVE_CLIENT_SECRET! : (process.env.GOOGLE_CLIENT_SECRET || ''));
+    (hasDedicatedSecret ? process.env.GOOGLE_DRIVE_CLIENT_SECRET! : '');
 
   let clientId = cleanCredential(rawClientId);
   let clientSecret = cleanCredential(rawClientSecret);
@@ -327,13 +328,7 @@ export function resolveDriveOAuthCredentials(
     clientSecret,
     rawClientId,
     rawClientSecret,
-    source: clientIdOverride
-      ? 'GOOGLE_DRIVE_CLIENT_ID'
-      : hasDedicatedId
-      ? 'GOOGLE_DRIVE_CLIENT_ID'
-      : clientId
-      ? 'GOOGLE_CLIENT_ID'
-      : 'none',
+    source: clientIdOverride || hasDedicatedId ? 'GOOGLE_DRIVE_CLIENT_ID' : 'none',
     isPlaceholderSecret,
     wasJsonBlob,
     hasFormattingIssue,
@@ -422,7 +417,7 @@ export function diagnoseDriveOAuthFailure(rawError: string, redirectUri?: string
     return {
       category: 'incorrect_oauth_client',
       summary: 'Incorrect Google OAuth client or secret (invalid_client).',
-      remediation: 'Verify GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET (or GOOGLE_DRIVE_CLIENT_ID / GOOGLE_DRIVE_CLIENT_SECRET) match the active Web OAuth Client in Google Cloud Console.',
+      remediation: 'Verify GOOGLE_DRIVE_CLIENT_ID and GOOGLE_DRIVE_CLIENT_SECRET match the dedicated admin Drive Web OAuth Client in Google Cloud Console.',
       googleCloudProjectNumber: projectNumber,
     };
   }
@@ -593,14 +588,14 @@ export function getAuthorizationUrl(
   const { clientId, isPlaceholderSecret } = resolveDriveOAuthCredentials(clientIdOverride);
   if (!clientId) {
     throw new Error(
-      'Google Cloud OAuth configuration missing: GOOGLE_CLIENT_ID is not configured. ' +
-      'Please ensure GOOGLE_CLIENT_ID is set in backend/.env (local) or Vercel Environment Variables (production).'
+      'Google Cloud OAuth configuration missing: GOOGLE_DRIVE_CLIENT_ID is not configured. ' +
+      'Please ensure GOOGLE_DRIVE_CLIENT_ID is set in backend/.env (local) or Vercel Environment Variables (production).'
     );
   }
 
   if (isPlaceholderSecret) {
     throw new Error(
-      'Google Cloud OAuth configuration missing: GOOGLE_CLIENT_SECRET is not configured in backend/.env. ' +
+      'Google Cloud OAuth configuration missing: GOOGLE_DRIVE_CLIENT_SECRET is not configured in backend/.env. ' +
       'Please configure your Google Client Secret (starting with GOCSPX-) before connecting.'
     );
   }
@@ -746,7 +741,7 @@ export async function getAuthenticatedClient(redirectUri?: string) {
   const { clientId, clientSecret, isPlaceholderSecret } = resolveDriveOAuthCredentials();
 
   if (!clientId || isPlaceholderSecret || !clientSecret) {
-    throw new Error('Google Cloud credentials missing: GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET must be configured.');
+    throw new Error('Google Cloud credentials missing: GOOGLE_DRIVE_CLIENT_ID and GOOGLE_DRIVE_CLIENT_SECRET must be configured.');
   }
 
   const stored = await getStoredTokens();
@@ -947,7 +942,7 @@ export async function verifyGoogleClientCredentials(redirectUri?: string): Promi
   if (!clientId || isPlaceholderSecret) {
     return {
       status: 'unconfigured',
-      details: 'GOOGLE_CLIENT_ID or GOOGLE_CLIENT_SECRET is missing, empty, or set to placeholder in backend/.env.',
+      details: 'GOOGLE_DRIVE_CLIENT_ID or GOOGLE_DRIVE_CLIENT_SECRET is missing, empty, or set to placeholder in backend/.env.',
       isAuthentic: false,
     };
   }
@@ -1115,7 +1110,7 @@ export async function handleOAuthCallback(code: string, state: string, redirectU
 
   if (!clientId || isPlaceholderSecret) {
     throw new Error(
-      'Google Cloud OAuth configuration missing: Valid GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET must be configured in server environment variables.'
+      'Google Cloud OAuth configuration missing: Valid GOOGLE_DRIVE_CLIENT_ID and GOOGLE_DRIVE_CLIENT_SECRET must be configured in server environment variables.'
     );
   }
 
@@ -1234,16 +1229,16 @@ export async function getConnectionStatus(forceRefresh = false): Promise<{
 
   if (!configured) {
     const errorMsg = !clientId
-      ? 'Google Client ID is missing. Configure GOOGLE_CLIENT_ID in server environment variables.'
+      ? 'Google Client ID is missing. Configure GOOGLE_DRIVE_CLIENT_ID in server environment variables.'
       : isPlaceholderSecret
-      ? 'Google Client Secret is not configured. Set GOOGLE_CLIENT_SECRET in server environment variables.'
+      ? 'Google Client Secret is not configured. Set GOOGLE_DRIVE_CLIENT_SECRET in server environment variables.'
       : 'Google OAuth Client ID & Secret are not configured in server environment variables.';
     return {
       connected: false,
       configured: false,
       connectionState: 'DISCONNECTED',
       errorSource: 'config',
-      remediationHint: 'Configure GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET in backend/.env (local) or Vercel Environment Variables (production).',
+      remediationHint: 'Configure GOOGLE_DRIVE_CLIENT_ID and GOOGLE_DRIVE_CLIENT_SECRET in backend/.env (local) or Vercel Environment Variables (production).',
       folderName: TARGET_FOLDER_NAME,
       redirectUri,
       clientInfo,
