@@ -1,71 +1,59 @@
 /**
  * TNPSC Aspirant Orbit - Shared Scroll Lock Utility
- * Provides robust background scroll locking with reference counting,
- * scroll position preservation, and mobile (iOS/Android) fixed-viewport support.
+ * Reference-counted background scroll locking for drawers,
+ * menus and modals.
+ *
+ * NOTE (2026-12-28 mobile blink fix): this used to lock the
+ * page with `body { position: fixed; top: -scrollY }` and
+ * restore + window.scrollTo() on unlock. Toggling fixed
+ * positioning forces the browser to repaint the whole page
+ * (fixed navbar, glass cards, everything), which showed on
+ * mobile as a visible blink every time the 3-line menu /
+ * sidebar opened and closed. Overflow locking achieves the
+ * same result without moving the page: no repaint, no
+ * scroll-position restore, no blink. Internal scroll areas
+ * (drawer list, modal bodies) keep scrolling via their own
+ * overflow + overscroll-behavior: contain.
  */
 
-interface SavedBodyStyles {
-  overflow: string;
-  position: string;
-  top: string;
-  left: string;
-  right: string;
-  width: string;
-  paddingRight: string;
+interface SavedStyles {
+  bodyOverflow: string;
+  bodyOverscrollBehavior: string;
+  bodyPaddingRight: string;
   htmlOverflow: string;
-  htmlScrollBehavior: string;
+  htmlOverscrollBehavior: string;
 }
 
 let activeLockCount = 0;
-let savedScrollY = 0;
-let savedStyles: SavedBodyStyles | null = null;
+let savedStyles: SavedStyles | null = null;
 
 /**
- * Locks the background page from scrolling while preserving the current scroll position.
- * Uses reference counting so multiple open overlays do not conflict.
+ * Locks background page scrolling. Reference counted so
+ * multiple open overlays do not conflict.
  */
 export function lockScroll(): void {
   if (typeof window === 'undefined' || typeof document === 'undefined') return;
 
   if (activeLockCount === 0) {
-    // Record current scroll position across all browser standards
-    savedScrollY =
-      window.scrollY ||
-      window.pageYOffset ||
-      document.documentElement.scrollTop ||
-      document.body.scrollTop ||
-      0;
-
     const body = document.body;
     const html = document.documentElement;
 
-    // Detect scrollbar width to prevent desktop layout shifting when scrollbar disappears
+    // Scrollbar width, so hiding it does not shift layout
+    // sideways on desktop.
     const scrollbarWidth = window.innerWidth - html.clientWidth;
 
-    // Save existing inline styles so we restore them perfectly
     savedStyles = {
-      overflow: body.style.overflow,
-      position: body.style.position,
-      top: body.style.top,
-      left: body.style.left,
-      right: body.style.right,
-      width: body.style.width,
-      paddingRight: body.style.paddingRight,
+      bodyOverflow: body.style.overflow,
+      bodyOverscrollBehavior: body.style.overscrollBehavior,
+      bodyPaddingRight: body.style.paddingRight,
       htmlOverflow: html.style.overflow,
-      htmlScrollBehavior: html.style.scrollBehavior,
+      htmlOverscrollBehavior: html.style.overscrollBehavior,
     };
 
-    // Temporarily disable smooth scroll behavior during lock to avoid animation jumps
-    html.style.scrollBehavior = 'auto';
     html.style.overflow = 'hidden';
-
-    // Lock body via position fixed + negative top offset (the standard for mobile Safari & Chrome)
-    body.style.position = 'fixed';
-    body.style.top = `-${savedScrollY}px`;
-    body.style.left = '0';
-    body.style.right = '0';
-    body.style.width = '100%';
+    html.style.overscrollBehavior = 'none';
     body.style.overflow = 'hidden';
+    body.style.overscrollBehavior = 'none';
 
     if (scrollbarWidth > 0) {
       body.style.paddingRight = `${scrollbarWidth}px`;
@@ -76,8 +64,9 @@ export function lockScroll(): void {
 }
 
 /**
- * Decrements the active lock count and restores original background scrolling
- * and scroll position once all overlays have closed.
+ * Decrements the lock count and restores background
+ * scrolling when the last overlay closes. The page never
+ * moved, so there is no scroll position to restore.
  */
 export function unlockScroll(): void {
   if (typeof window === 'undefined' || typeof document === 'undefined') return;
@@ -92,30 +81,15 @@ export function unlockScroll(): void {
   if (activeLockCount === 0 && savedStyles) {
     const body = document.body;
     const html = document.documentElement;
-    const restoreY = savedScrollY;
     const styles = savedStyles;
 
-    // Restore body styles
-    body.style.overflow = styles.overflow;
-    body.style.position = styles.position;
-    body.style.top = styles.top;
-    body.style.left = styles.left;
-    body.style.right = styles.right;
-    body.style.width = styles.width;
-    body.style.paddingRight = styles.paddingRight;
-
-    // Restore html styles
+    body.style.overflow = styles.bodyOverflow;
+    body.style.overscrollBehavior = styles.bodyOverscrollBehavior;
+    body.style.paddingRight = styles.bodyPaddingRight;
     html.style.overflow = styles.htmlOverflow;
-    html.style.scrollBehavior = styles.htmlScrollBehavior;
+    html.style.overscrollBehavior = styles.htmlOverscrollBehavior;
 
     savedStyles = null;
-
-    // Restore scroll position
-    window.scrollTo({
-      top: restoreY,
-      left: 0,
-      behavior: 'instant' as ScrollBehavior,
-    });
   }
 }
 
