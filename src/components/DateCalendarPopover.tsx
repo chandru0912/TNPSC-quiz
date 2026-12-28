@@ -446,31 +446,24 @@ const DateCalendarPopover = ({
                     )}
                   </div>
 
-                  <div className="date-pop-details" aria-live="polite">
-                    <p className="date-pop-details-date">
-                      {focusedDate.toLocaleDateString('en-IN', {
-                        weekday: 'long',
-                        day: 'numeric',
-                        month: 'long',
-                        year: 'numeric',
-                      })}
-                      {isSameDay(focusedDate, today) ? ' · Today' : ''}
-                    </p>
-                    {dateDetails && (
+                  {(focusedDetail || focusedSpecialDay || onSelect) && (
+                    <div className="date-pop-details" aria-live="polite">
+                    {/* Only present details are mentioned (Moonzoro): no
+                        repeated date (the header already names it) and no
+                        "no set / no special day" lines. */}
+                    {focusedDetail && (
                       <p className="date-pop-details-line">
-                        {focusedDetail
-                          ? focusedDetail.label +
-                            (focusedDetail.sublabel
-                              ? ` — ${focusedDetail.sublabel}`
-                              : '')
-                          : 'No Current Affairs set for this date'}
+                        {focusedDetail.label +
+                          (focusedDetail.sublabel
+                            ? ` — ${focusedDetail.sublabel}`
+                            : '')}
                       </p>
                     )}
-                    <p className="date-pop-details-line">
-                      {focusedSpecialDay
-                        ? `${focusedSpecialDay.kind === 'holiday' ? 'Holiday' : 'Special day'}: ${focusedSpecialDay.name}`
-                        : 'No holiday / special day'}
-                    </p>
+                    {focusedSpecialDay && (
+                      <p className="date-pop-details-line">
+                        {`${focusedSpecialDay.kind === 'holiday' ? 'Holiday' : 'Special day'}: ${focusedSpecialDay.name}`}
+                      </p>
+                    )}
                     {onSelect && (
                       <button
                         type="button"
@@ -480,7 +473,8 @@ const DateCalendarPopover = ({
                         Open this date
                       </button>
                     )}
-                  </div>
+                    </div>
+                  )}
                 </>
               ) : (
                 <div className="date-pop-grid" role="grid" aria-label={monthLabel}>
