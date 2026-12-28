@@ -63,11 +63,9 @@
       #0f172a 0%,
       #090e1a 100%
     ) !important;
-    /* Promote the sliding drawer to its own layer so the
-       slide does not repaint the page underneath. */
-    will-change: transform;
-    backface-visibility: hidden;
-    -webkit-backface-visibility: hidden;
+    /* NOTE: no will-change/backface-visibility here. A promoted
+       layer on the drawer freezes touch scrolling of the options
+       list inside it on iOS webviews (scroll stops). */
   }
 
   /* Hero video: stop the infinite cinematic zoom on
@@ -158,12 +156,18 @@
     transition-property: opacity, transform, background-color, border-color, color, visibility !important;
   }
 
-  /* Let the browser skip painting homepage sections that
-     are far below the fold while scrolling. */
-  .home .stats,
-  .home .features,
-  .home .cta {
-    content-visibility: auto;
-    contain-intrinsic-size: auto 700px;
+  /* Sidebar options list must always touch-scroll (Mock Tests,
+     Current Affairs, Previous Papers are below the fold). */
+  .student-sidebar-drawer,
+  .student-sidebar-drawer .student-sidebar-inner,
+  .student-sidebar-drawer .student-sidebar-link {
+    touch-action: pan-y !important;
+  }
+
+  .student-sidebar-drawer .student-sidebar-inner {
+    overflow-y: auto !important;
+    overscroll-behavior: contain;
+    scroll-behavior: auto;
+    -webkit-overflow-scrolling: touch;
   }
 }
