@@ -468,6 +468,14 @@
    sticky so it stays in place while the page scrolls.
    ========================================================= */
 @media (min-width: 1025px) {
+  /* overflow-x: hidden on html/body creates a scroll container
+     that breaks position: sticky; clip guards horizontal
+     overflow without that side effect. */
+  html:has(.app.student-dashboard-app-mode),
+  body:has(.app.student-dashboard-app-mode) {
+    overflow-x: clip !important;
+  }
+
   .app.student-dashboard-app-mode {
     height: auto;
     max-height: none;
