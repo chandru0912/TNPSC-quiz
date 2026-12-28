@@ -535,30 +535,19 @@ export const StudentSidebar: React.FC<StudentSidebarProps> = ({
         <div className="student-sidebar-glass-card glass">{sidebarBody}</div>
       </aside>
 
-      {/* Mobile Drawer with Overlay */}
-      <AnimatePresence>
-        {isOpenMobile && (
-          <div className="student-sidebar-mobile-root">
-            <motion.div
-              className="student-sidebar-backdrop"
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              exit={{ opacity: 0 }}
-              transition={{ duration: 0.2 }}
-              onClick={onCloseMobile}
-            />
-            <motion.aside
-              className="student-sidebar-drawer glass"
-              initial={{ x: '-100%' }}
-              animate={{ x: 0 }}
-              exit={{ x: '-100%' }}
-              transition={{ type: 'tween', duration: 0.25, ease: 'easeOut' }}
-            >
-              {sidebarBody}
-            </motion.aside>
-          </div>
-        )}
-      </AnimatePresence>
+      {/* Mobile Drawer with Overlay.
+          Always mounted and slid with a CSS transform: mounting /
+          unmounting the whole drawer (AnimatePresence) on every
+          open/close forced a full repaint that blinked on mobile. */}
+      <div
+        className={`student-sidebar-mobile-root ${isOpenMobile ? 'open' : ''}`}
+        aria-hidden={!isOpenMobile}
+      >
+        <div className="student-sidebar-backdrop" onClick={onCloseMobile} />
+        <aside className="student-sidebar-drawer glass" aria-label="Student Navigation Menu">
+          {sidebarBody}
+        </aside>
+      </div>
     </>
   );
 };

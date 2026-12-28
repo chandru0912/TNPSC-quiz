@@ -749,3 +749,42 @@
   -webkit-overflow-scrolling: touch;
   touch-action: pan-y;
 }
+
+/* Always-mounted mobile drawer (blink fix): hidden by default,
+   shown only on mobile/tablet, slid via transform so open/close
+   never mounts/unmounts the drawer tree. */
+.student-sidebar-mobile-root {
+  display: none;
+}
+
+@media (max-width: 1024px) {
+  .student-sidebar-mobile-root {
+    display: block;
+    visibility: hidden;
+    pointer-events: none;
+    transition: visibility 0.25s ease;
+  }
+
+  .student-sidebar-mobile-root.open {
+    visibility: visible;
+    pointer-events: auto;
+  }
+
+  .student-sidebar-backdrop {
+    opacity: 0;
+    transition: opacity 0.2s ease;
+  }
+
+  .student-sidebar-mobile-root.open .student-sidebar-backdrop {
+    opacity: 1;
+  }
+
+  .student-sidebar-drawer {
+    transform: translateX(-105%);
+    transition: transform 0.25s ease-out;
+  }
+
+  .student-sidebar-mobile-root.open .student-sidebar-drawer {
+    transform: translateX(0);
+  }
+}

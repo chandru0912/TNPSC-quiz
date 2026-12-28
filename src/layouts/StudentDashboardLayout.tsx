@@ -6,7 +6,6 @@ import { StudentAvatar } from '../components/StudentAvatar';
 import TargetGroupOnboardingModal from '../components/TargetGroupOnboardingModal';
 import { ErrorBoundary } from '../components/ErrorBoundary';
 import { useStudentAuth } from '../context/StudentAuthContext';
-import { useScrollLock } from '../hooks/useScrollLock';
 import './StudentDashboardLayout.css';
 
 export const StudentDashboardLayout: React.FC = () => {
@@ -15,8 +14,10 @@ export const StudentDashboardLayout: React.FC = () => {
   const mainViewportRef = useRef<HTMLDivElement>(null);
   const { student } = useStudentAuth();
 
-  // Lock background scroll when mobile sidebar drawer is active
-  useScrollLock(mobileSidebarOpen);
+  // No scroll-lock toggle for the mobile drawer: toggling body
+  // overflow/position repainted the whole page and blinked on
+  // open/close. The drawer backdrop uses touch-action: none and
+  // the drawer list overscroll-behavior: contain instead.
 
   // Automatically scroll right main viewport to top on route navigation,
   // without altering or reloading the left sidebar's scroll position

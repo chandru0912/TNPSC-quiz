@@ -3,7 +3,6 @@ import { Link, useLocation } from 'react-router-dom'
 import { Menu, X, GraduationCap, Home, BookOpen, FileText, BarChart3, Newspaper, User, UserPlus, LogOut } from 'lucide-react'
 import MobileAuthSlide, { type AuthSlideType } from './MobileAuthSlide'
 import OrbitBrandLogo from './OrbitBrandLogo'
-import { useScrollLock } from '../hooks/useScrollLock'
 import { useStudentAuth } from '../context/StudentAuthContext'
 import {
   getStudentInitials,
@@ -21,7 +20,7 @@ const Navbar = () => {
   const isAdminRoute = location.pathname === '/admin' || location.pathname.startsWith('/admin/')
 
   // Lock background scroll when mobile hamburger navigation menu is open
-  useScrollLock(isOpen)
+  // No scroll-lock toggle: it repainted/blinked the page on menu open/close.
 
   const navLinks = [
     { path: '/', label: 'Home', icon: Home },
