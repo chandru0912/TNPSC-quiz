@@ -82,9 +82,10 @@ const DateCalendarPopover = ({
   const maximumDate = parseDateValue(maxDate)
 
   const [open, setOpen] = useState(false)
-  // Month is the default so existing users see the familiar calendar first;
-  // week view is one tap away on the toggle.
-  const [view, setView] = useState<'month' | 'week'>('month')
+  // Week is the default opening view (Moonzoro's choice); Month is one tap
+  // away on the toggle. The choice is kept while the component stays mounted,
+  // so reopening does not fight a user who switched to Month.
+  const [view, setView] = useState<'month' | 'week'>('week')
   const [selectedDate, setSelectedDate] = useState<Date>(controlledDate || today)
   const [viewDate, setViewDate] = useState(() => {
     const initial = controlledDate || today
