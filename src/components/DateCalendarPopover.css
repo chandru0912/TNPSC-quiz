@@ -343,3 +343,135 @@
   opacity: 0.45;
   cursor: not-allowed;
 }
+
+/* Week / Month toggle — soft segmented pill, same neumorphic surface */
+.date-pop-toggle {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  padding: 4px;
+  border-radius: 999px;
+  background: linear-gradient(145deg, #10182c 0%, #16213c 100%);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  box-shadow: inset 3px 3px 8px rgba(4, 7, 16, 0.6), inset -2px -2px 6px rgba(148, 178, 255, 0.1);
+}
+
+.date-pop-toggle button {
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background: transparent;
+  color: #9db1d4;
+  font-family: inherit;
+  font-size: 0.8125rem;
+  font-weight: 650;
+  min-height: 34px;
+  padding: 0.4rem 0.75rem;
+  cursor: pointer;
+  transition: all 0.25s cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+.date-pop-toggle button.is-active {
+  background: linear-gradient(145deg, #2b3c6e 0%, #1c2a4e 100%);
+  border-color: rgba(192, 132, 252, 0.45);
+  color: #ffffff;
+  box-shadow: 4px 4px 9px rgba(4, 7, 16, 0.55), -3px -3px 7px rgba(168, 85, 247, 0.18), inset 0 1px 0 rgba(255, 255, 255, 0.12);
+}
+
+.date-pop-toggle button:focus-visible,
+.date-pop-open-date:focus-visible {
+  outline: 2px solid rgba(255, 215, 0, 0.7);
+  outline-offset: 2px;
+}
+
+/* Week strip + selected-date details (Soft Calendar style) */
+.date-pop-week-strip .date-pop-day {
+  min-height: 38px;
+}
+
+.date-pop-day {
+  position: relative;
+}
+
+.date-pop-dot {
+  position: absolute;
+  bottom: 4px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 5px;
+  height: 5px;
+  border-radius: 999px;
+  pointer-events: none;
+}
+
+.date-pop-dot.is-detail {
+  background: #ffd700;
+  box-shadow: 0 0 6px rgba(255, 215, 0, 0.8);
+}
+
+.date-pop-dot.is-special {
+  background: #c084fc;
+  box-shadow: 0 0 6px rgba(192, 132, 252, 0.8);
+}
+
+.date-pop-details {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  padding: 0.8rem 0.9rem;
+  border-radius: 18px;
+  background: linear-gradient(145deg, #141e36 0%, #10182c 100%);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  box-shadow: inset 3px 3px 8px rgba(4, 7, 16, 0.55), inset -2px -2px 6px rgba(148, 178, 255, 0.1);
+}
+
+.date-pop-details-date {
+  margin: 0;
+  font-size: 0.875rem;
+  font-weight: 700;
+  color: #f1f5ff;
+}
+
+.date-pop-details-line {
+  margin: 0;
+  font-size: 0.8125rem;
+  line-height: 1.45;
+  color: #b9c8e4;
+}
+
+.date-pop-open-date {
+  align-self: flex-start;
+  margin-top: 0.35rem;
+  border: 1px solid rgba(216, 180, 254, 0.55);
+  border-radius: 999px;
+  background: linear-gradient(135deg, rgba(124, 58, 237, 0.9) 0%, rgba(79, 70, 229, 0.95) 100%);
+  color: #ffffff;
+  font-family: inherit;
+  font-size: 0.8125rem;
+  font-weight: 700;
+  min-height: 38px;
+  padding: 0.5rem 1rem;
+  cursor: pointer;
+  box-shadow: 4px 4px 10px rgba(4, 7, 16, 0.55), -3px -3px 7px rgba(168, 85, 247, 0.2), inset 0 1px 0 rgba(255, 255, 255, 0.16);
+  transition: all 0.25s cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+.date-pop-open-date:hover {
+  background: linear-gradient(135deg, rgba(147, 51, 234, 0.95) 0%, rgba(99, 102, 241, 1) 100%);
+  transform: translateY(-1px);
+}
+
+.date-pop-open-date:active {
+  transform: translateY(1px) scale(0.98);
+  box-shadow: inset 3px 3px 8px rgba(24, 6, 60, 0.65), inset -2px -2px 6px rgba(216, 180, 254, 0.4);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .date-pop-toggle button,
+  .date-pop-open-date {
+    transition: none;
+  }
+
+  .date-pop-open-date:hover {
+    transform: none;
+  }
+}

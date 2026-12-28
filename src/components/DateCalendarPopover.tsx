@@ -2,11 +2,12 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { AnimatePresence, motion } from 'framer-motion'
 import { Calendar, ChevronLeft, ChevronRight } from 'lucide-react'
+import { getCalendarSpecialDay } from '../data/calendarSpecialDays'
 import './DateCalendarPopover.css'
 
 const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
 const POPOVER_WIDTH = 304
-const ESTIMATED_HEIGHT = 372
+const ESTIMATED_HEIGHT = 470
 
 const isSameDay = (a: Date, b: Date) =>
   a.getFullYear() === b.getFullYear() &&
@@ -14,6 +15,13 @@ const isSameDay = (a: Date, b: Date) =>
   a.getDate() === b.getDate()
 
 type Position = { top: number; left: number; width: number }
+
+export interface CalendarDateDetail {
+  /** Main detail line, e.g. "Current Affairs available". */
+  label: string
+  /** Optional second line, e.g. "15 questions · Free". */
+  sublabel?: string
+}
 
 interface DateCalendarPopoverProps {
   /** Controlled selected date in YYYY-MM-DD format. */
@@ -26,6 +34,17 @@ interface DateCalendarPopoverProps {
   triggerPrefix?: string
   /** Use a normal opaque calendar background instead of the glass effect. */
   solidBackground?: boolean
+  /**
+   * Optional per-date details keyed by YYYY-MM-DD (Current Affairs passes
+   * its already-loaded archive days). Shown in week view and as a dot on
+   * the day button. Omit on pages without such data (dashboard).
+   */
+  dateDetails?: Record<string, CalendarDateDetail>
+  /**
+   * Called with YYYY-MM when the calendar's visible month changes, so the
+   * page can load that month's dateDetails with its existing fetch.
+   */
+  onVisibleMonthChange?: (month: string) => void
 }
 
 const parseDateValue = (value?: string) => {
@@ -53,6 +72,8 @@ const DateCalendarPopover = ({
   onSelect,
   triggerPrefix,
   solidBackground = false,
+  dateDetails,
+  onVisibleMonthChange,
 }: DateCalendarPopoverProps = {}) => {
   const [today] = useState(() => new Date())
   const triggerRef = useRef<HTMLButtonElement>(null)
@@ -61,6 +82,9 @@ const DateCalendarPopover = ({
   const maximumDate = parseDateValue(maxDate)
 
   const [open, setOpen] = useState(false)
+  // Month is the default so existing users see the familiar calendar first;
+  // week view is one tap away on the toggle.
+  const [view, setView] = useState<'month' | 'week'>('month')
   const [selectedDate, setSelectedDate] = useState<Date>(controlledDate || today)
   const [viewDate, setViewDate] = useState(() => {
     const initial = controlledDate || today
@@ -72,6 +96,10 @@ const DateCalendarPopover = ({
     // controlledDate is derived from the value string on each render.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [value])
+  // Date previewed in week view (details below the strip). Selecting it
+  // there does not navigate until "Open this date" is tapped.
+  const [focusedDate, setFocusedDate] = useState<Date>(controlledDate || today)
+  const lastNotifiedMonthRef = useRef('')
   const [position, setPosition] = useState<Position>({
     top: 0,
     left: 0,
@@ -97,6 +125,18 @@ const DateCalendarPopover = ({
     month: 'long',
     year: 'numeric',
   })
+
+  const visibleMonth =
+    view === 'week'
+      ? formatDateValue(focusedDate).slice(0, 7)
+      : formatDateValue(viewDate).slice(0, 7)
+
+  useEffect(() => {
+    if (!open || !onVisibleMonthChange) return
+    if (lastNotifiedMonthRef.current === visibleMonth) return
+    lastNotifiedMonthRef.current = visibleMonth
+    onVisibleMonthChange(visibleMonth)
+  }, [open, onVisibleMonthChange, visibleMonth])
 
   /** Keep the popover anchored to the chip and inside the viewport */
   const placePopover = useCallback(() => {
@@ -163,6 +203,7 @@ const DateCalendarPopover = ({
     if (!open) {
       // Always re-open on the selected date's month
       setViewDate(new Date(selectedDate.getFullYear(), selectedDate.getMonth(), 1))
+      setFocusedDate(selectedDate)
     }
     setOpen((previous) => !previous)
   }
@@ -175,10 +216,107 @@ const DateCalendarPopover = ({
     const nextDate = new Date(year, month, day)
     if (maximumDate && nextDate > maximumDate) return
     setSelectedDate(nextDate)
+    setFocusedDate(nextDate)
     if (onSelect) {
       onSelect(formatDateValue(nextDate))
       setOpen(false)
     }
+  }
+
+  // Week view: tapping a day only previews it (details below the strip).
+  // Navigation happens on "Open this date", so the details can be read.
+  const previewDay = (date: Date) => {
+    if (maximumDate && date > maximumDate) return
+    setFocusedDate(date)
+  }
+
+  const openFocusedDate = () => {
+    if (!onSelect) return
+    if (maximumDate && focusedDate > maximumDate) return
+    onSelect(formatDateValue(focusedDate))
+    setOpen(false)
+  }
+
+  const changeWeek = (offset: number) => {
+    const next = new Date(focusedDate)
+    next.setDate(next.getDate() + offset * 7)
+    if (offset > 0 && maximumDate && next > maximumDate) {
+      // Land on the latest selectable date instead of overshooting it.
+      if (isSameDay(focusedDate, maximumDate)) return
+      setFocusedDate(maximumDate)
+      return
+    }
+    setFocusedDate(next)
+  }
+
+  const weekStart = new Date(focusedDate)
+  weekStart.setDate(focusedDate.getDate() - focusedDate.getDay())
+  const weekDays = Array.from({ length: 7 }, (_, index) => {
+    const date = new Date(weekStart)
+    date.setDate(weekStart.getDate() + index)
+    return date
+  })
+
+  const canGoNextWeek =
+    !maximumDate || !isSameDay(focusedDate, maximumDate)
+
+  const focusedValue = formatDateValue(focusedDate)
+  const focusedDetail = dateDetails?.[focusedValue]
+  const focusedSpecialDay = getCalendarSpecialDay(focusedValue)
+  const weekTitle = `${focusedDate.toLocaleDateString('en-IN', {
+    weekday: 'long',
+  })}, ${focusedDate.toLocaleDateString('en-IN', {
+    month: 'long',
+    year: 'numeric',
+  })}`
+
+  const renderDayButton = (
+    date: Date,
+    key: string | number,
+    onPick: () => void,
+  ) => {
+    const dateValue = formatDateValue(date)
+    const isSelected = isSameDay(date, view === 'week' ? focusedDate : selectedDate)
+    const isToday = isSameDay(date, today)
+    const isDisabled = Boolean(maximumDate && date > maximumDate)
+    const hasDetail = Boolean(dateDetails?.[dateValue])
+    const specialDay = getCalendarSpecialDay(dateValue)
+    const labelParts = [
+      date.toLocaleDateString('en-IN', {
+        weekday: 'long',
+        day: 'numeric',
+        month: 'long',
+        year: 'numeric',
+      }),
+    ]
+    if (hasDetail) labelParts.push(dateDetails?.[dateValue]?.label || '')
+    if (specialDay) labelParts.push(specialDay.name)
+
+    return (
+      <button
+        key={key}
+        type="button"
+        className={[
+          'date-pop-day',
+          isSelected ? 'is-selected' : '',
+          isToday && !isSelected ? 'is-today' : '',
+        ]
+          .filter(Boolean)
+          .join(' ')}
+        onClick={onPick}
+        disabled={isDisabled}
+        aria-pressed={isSelected}
+        aria-label={labelParts.filter(Boolean).join('. ')}
+      >
+        {date.getDate()}
+        {(hasDetail || specialDay) && (
+          <span
+            className={`date-pop-dot${hasDetail ? ' is-detail' : ' is-special'}`}
+            aria-hidden="true"
+          />
+        )}
+      </button>
+    )
   }
 
   const canGoNextMonth = !maximumDate ||
@@ -223,24 +361,63 @@ const DateCalendarPopover = ({
               aria-modal="false"
               aria-label="Select a date"
             >
+              <div
+                className="date-pop-toggle"
+                role="group"
+                aria-label="Calendar view"
+              >
+                <button
+                  type="button"
+                  className={view === 'week' ? 'is-active' : ''}
+                  onClick={() => {
+                    setFocusedDate(selectedDate)
+                    setView('week')
+                  }}
+                  aria-pressed={view === 'week'}
+                >
+                  Week
+                </button>
+                <button
+                  type="button"
+                  className={view === 'month' ? 'is-active' : ''}
+                  onClick={() => {
+                    setViewDate(
+                      new Date(
+                        focusedDate.getFullYear(),
+                        focusedDate.getMonth(),
+                        1,
+                      ),
+                    )
+                    setView('month')
+                  }}
+                  aria-pressed={view === 'month'}
+                >
+                  Month
+                </button>
+              </div>
+
               <div className="date-pop-head">
                 <button
                   type="button"
                   className="date-pop-nav"
-                  onClick={() => changeMonth(-1)}
-                  aria-label="Previous month"
+                  onClick={() =>
+                    view === 'week' ? changeWeek(-1) : changeMonth(-1)
+                  }
+                  aria-label={view === 'week' ? 'Previous week' : 'Previous month'}
                 >
                   <ChevronLeft size={18} />
                 </button>
                 <span className="date-pop-title" aria-live="polite">
-                  {monthLabel}
+                  {view === 'week' ? weekTitle : monthLabel}
                 </span>
                 <button
                   type="button"
                   className="date-pop-nav"
-                  onClick={() => changeMonth(1)}
-                  disabled={!canGoNextMonth}
-                  aria-label="Next month"
+                  onClick={() =>
+                    view === 'week' ? changeWeek(1) : changeMonth(1)
+                  }
+                  disabled={view === 'week' ? !canGoNextWeek : !canGoNextMonth}
+                  aria-label={view === 'week' ? 'Next week' : 'Next month'}
                 >
                   <ChevronRight size={18} />
                 </button>
@@ -254,49 +431,73 @@ const DateCalendarPopover = ({
                 ))}
               </div>
 
-              <div className="date-pop-grid" role="grid" aria-label={monthLabel}>
-                {cells.map((day, index) => {
-                  if (day === null) {
-                    return (
-                      <span
-                        key={`empty-${index}`}
-                        className="date-pop-empty"
-                        aria-hidden="true"
-                      />
-                    )
-                  }
+              {view === 'week' ? (
+                <>
+                  <div
+                    className="date-pop-grid date-pop-week-strip"
+                    role="grid"
+                    aria-label={`Week of ${weekTitle}`}
+                  >
+                    {weekDays.map((date) =>
+                      renderDayButton(date, formatDateValue(date), () =>
+                        previewDay(date),
+                      ),
+                    )}
+                  </div>
 
-                  const date = new Date(year, month, day)
-                  const isSelected = isSameDay(date, selectedDate)
-                  const isToday = isSameDay(date, today)
-                  const isDisabled = Boolean(maximumDate && date > maximumDate)
-
-                  return (
-                    <button
-                      key={day}
-                      type="button"
-                      className={[
-                        'date-pop-day',
-                        isSelected ? 'is-selected' : '',
-                        isToday && !isSelected ? 'is-today' : '',
-                      ]
-                        .filter(Boolean)
-                        .join(' ')}
-                      onClick={() => selectDay(day)}
-                      disabled={isDisabled}
-                      aria-pressed={isSelected}
-                      aria-label={date.toLocaleDateString('en-IN', {
+                  <div className="date-pop-details" aria-live="polite">
+                    <p className="date-pop-details-date">
+                      {focusedDate.toLocaleDateString('en-IN', {
                         weekday: 'long',
                         day: 'numeric',
                         month: 'long',
                         year: 'numeric',
                       })}
-                    >
-                      {day}
-                    </button>
-                  )
-                })}
-              </div>
+                      {isSameDay(focusedDate, today) ? ' · Today' : ''}
+                    </p>
+                    {dateDetails && (
+                      <p className="date-pop-details-line">
+                        {focusedDetail
+                          ? focusedDetail.label +
+                            (focusedDetail.sublabel
+                              ? ` — ${focusedDetail.sublabel}`
+                              : '')
+                          : 'No Current Affairs set for this date'}
+                      </p>
+                    )}
+                    <p className="date-pop-details-line">
+                      {focusedSpecialDay
+                        ? `${focusedSpecialDay.kind === 'holiday' ? 'Holiday' : 'Special day'}: ${focusedSpecialDay.name}`
+                        : 'No holiday / special day'}
+                    </p>
+                    {onSelect && (
+                      <button
+                        type="button"
+                        className="date-pop-open-date"
+                        onClick={openFocusedDate}
+                      >
+                        Open this date
+                      </button>
+                    )}
+                  </div>
+                </>
+              ) : (
+                <div className="date-pop-grid" role="grid" aria-label={monthLabel}>
+                  {cells.map((day, index) => {
+                    if (day === null) {
+                      return (
+                        <span
+                          key={`empty-${index}`}
+                          className="date-pop-empty"
+                          aria-hidden="true"
+                        />
+                      )
+                    }
+                    const date = new Date(year, month, day)
+                    return renderDayButton(date, day, () => selectDay(day))
+                  })}
+                </div>
+              )}
             </motion.div>
           )}
         </AnimatePresence>,
