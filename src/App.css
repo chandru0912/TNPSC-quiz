@@ -452,3 +452,42 @@
     display: none;
   }
 }
+
+/* =========================================================
+   Desktop student-page scroll fix (2026-12-28)
+   The translator wrapper (.study-materials-scope) sits
+   between <main> (fixed height, overflow hidden) and the
+   dashboard layout (height:100%). With no height rules of
+   its own, the wrapper grew to full content height, so the
+   layout and its scroll viewport also became full content
+   height: no scroll range, wheel did nothing, and content
+   below the fold was clipped. Homepage was unaffected
+   because it uses normal document scroll. Give the wrapper
+   and layout a proper bounded flex height on desktop so
+   .student-dashboard-viewport actually scrolls.
+   ========================================================= */
+@media (min-width: 1025px) {
+  .main-content.student-dashboard-main-mode > .study-materials-scope {
+    flex: 1 1 auto;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .main-content.student-dashboard-main-mode .student-dashboard-layout {
+    flex: 1 1 auto;
+    min-height: 0;
+    height: auto;
+    max-height: none;
+  }
+
+  .student-dashboard-viewport {
+    display: block;
+  }
+
+  .student-dashboard-content-stream {
+    display: block;
+    flex: none;
+    min-height: 0;
+  }
+}
