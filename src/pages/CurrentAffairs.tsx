@@ -157,6 +157,33 @@ const CurrentAffairs = () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // Calendar week-view details reuse the archive days this page already
+  // loads — no extra endpoint. Navigating the calendar to another month
+  // loads that month through the same existing archive fetch.
+  const calendarDateDetails = useMemo(() => {
+    const details: Record<string, { label: string; sublabel?: string }> = {};
+    archiveDays.forEach((archiveDay) => {
+      details[archiveDay.date] = {
+        label: 'Current Affairs available',
+        sublabel:
+          `${archiveDay.publishedItemCount} ${archiveDay.publishedItemCount === 1 ? 'question' : 'questions'}` +
+          (archiveDay.access?.locked
+            ? ' · Premium'
+            : archiveDay.access?.isFree
+              ? ' · Free'
+              : ''),
+      };
+    });
+    return details;
+  }, [archiveDays]);
+
+  const handleCalendarMonthChange = useCallback(
+    (monthToLoad: string) => {
+      void loadArchive(monthToLoad).catch(() => undefined);
+    },
+    [loadArchive]
+  );
+
   const selectDate = (date: string) => {
     if (!date || date > today) return;
     setSearchParams({ date });
@@ -288,6 +315,8 @@ const CurrentAffairs = () => {
             maxDate={today}
             onSelect={selectDate}
             solidBackground
+            dateDetails={calendarDateDetails}
+            onVisibleMonthChange={handleCalendarMonthChange}
           />
           <button
             type="button"
