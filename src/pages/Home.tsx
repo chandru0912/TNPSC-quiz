@@ -26,6 +26,14 @@ const Home = () => {
   const [currentSlide, setCurrentSlide] = useState(0)
   const [isPaused, setIsPaused] = useState(false)
   const touchStartX = useRef<number | null>(null)
+  const heroRef = useRef<HTMLElement | null>(null)
+  const [isHeroVisible, setIsHeroVisible] = useState(true)
+  // Mobile/tablet: skip entrance slide/fade animations. Animating
+  // transform+opacity on glass cards while the user is scrolling
+  // is what made homepage sections blink/ghost on phones.
+  const [isMobile] = useState(
+    () => typeof window !== 'undefined' && window.matchMedia('(max-width: 1024px)').matches
+  )
 
   const heroSlides = [
     {
@@ -79,13 +87,27 @@ const Home = () => {
     },
   ]
 
+  // Pause the auto-advance carousel while the hero is scrolled
+  // off screen; repainting it below the fold made the page
+  // blink during homepage scrolling on mobile.
   useEffect(() => {
-    if (isPaused) return
+    const hero = heroRef.current
+    if (!hero || typeof IntersectionObserver === 'undefined') return
+    const observer = new IntersectionObserver(
+      ([entry]) => setIsHeroVisible(entry.isIntersecting),
+      { threshold: 0.05 }
+    )
+    observer.observe(hero)
+    return () => observer.disconnect()
+  }, [])
+
+  useEffect(() => {
+    if (isPaused || !isHeroVisible) return
     const timer = setInterval(() => {
       setCurrentSlide((prev) => (prev + 1) % heroSlides.length)
     }, 4500)
     return () => clearInterval(timer)
-  }, [isPaused, heroSlides.length])
+  }, [isPaused, isHeroVisible, heroSlides.length])
 
   const nextSlide = () => setCurrentSlide((prev) => (prev + 1) % heroSlides.length)
   const prevSlide = () => setCurrentSlide((prev) => (prev - 1 + heroSlides.length) % heroSlides.length)
@@ -143,7 +165,7 @@ const Home = () => {
   return (
     <div className="home">
       {/* Hero Section */}
-      <section className="hero">
+      <section className="hero" ref={heroRef}>
         <div className="hero-background">
           <HeroBackgroundVideo />
           <div className="hero-gradient"></div>
@@ -153,7 +175,7 @@ const Home = () => {
         <div className="hero-container">
           <motion.div 
             className="hero-content"
-            initial={{ opacity: 0, y: 30 }}
+            initial={isMobile ? false : { opacity: 0, y: 30 }}
             animate={{ opacity: 1, y: 0 }}
             transition={{ duration: 0.8 }}
           >
@@ -187,7 +209,7 @@ const Home = () => {
           
           <motion.div 
             className="hero-visual"
-            initial={{ opacity: 0, scale: 0.9 }}
+            initial={isMobile ? false : { opacity: 0, scale: 0.9 }}
             animate={{ opacity: 1, scale: 1 }}
             transition={{ duration: 0.8, delay: 0.2 }}
           >
@@ -306,7 +328,7 @@ const Home = () => {
               <motion.div
                 key={index}
                 className="stat-card glass"
-                initial={{ opacity: 0, y: 20 }}
+                initial={isMobile ? false : { opacity: 0, y: 20 }}
                 whileInView={{ opacity: 1, y: 0 }}
                 transition={{ duration: 0.5, delay: index * 0.1 }}
                 viewport={{ once: true }}
@@ -327,7 +349,7 @@ const Home = () => {
         <div className="features-container">
           <motion.div 
             className="section-header"
-            initial={{ opacity: 0, y: 20 }}
+            initial={isMobile ? false : { opacity: 0, y: 20 }}
             whileInView={{ opacity: 1, y: 0 }}
             transition={{ duration: 0.6 }}
             viewport={{ once: true }}
@@ -347,11 +369,11 @@ const Home = () => {
                 <motion.div
                   key={index}
                   className="feature-card glass"
-                  initial={{ opacity: 0, y: 30 }}
+                  initial={isMobile ? false : { opacity: 0, y: 30 }}
                   whileInView={{ opacity: 1, y: 0 }}
                   transition={{ duration: 0.6, delay: index * 0.1 }}
                   viewport={{ once: true }}
-                  whileHover={{ scale: 1.02, y: -5 }}
+                  whileHover={isMobile ? undefined : { scale: 1.02, y: -5 }}
                 >
                   <div className="feature-icon-wrapper">
                     <Icon className="feature-icon" size={28} />
@@ -370,7 +392,7 @@ const Home = () => {
         <div className="cta-container">
           <motion.div 
             className="cta-card glass"
-            initial={{ opacity: 0, scale: 0.95 }}
+            initial={isMobile ? false : { opacity: 0, scale: 0.95 }}
             whileInView={{ opacity: 1, scale: 1 }}
             transition={{ duration: 0.6 }}
             viewport={{ once: true }}

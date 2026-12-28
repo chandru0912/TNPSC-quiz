@@ -1,0 +1,85 @@
+/* =========================================================
+   Mobile/tablet paint performance (<= 1024px)
+
+   Moonzoro's device video (2026-12-28) showed visible
+   blink/ghosting in three places on mobile:
+   1. Opening/closing the 3-line side menu
+   2. Scrolling the homepage
+   3. Scrolling student pages generally
+
+   Root cause: dozens of cards, the fixed navbar, the
+   full-screen menu backdrop and the sliding drawer all use
+   backdrop-filter blur. On mobile GPUs (especially iOS
+   Safari / in-app webviews) every scroll frame and every
+   drawer frame must re-sample and re-blur everything
+   underneath, which the compositor cannot keep up with,
+   so frames blink and ghost.
+
+   Fix: on <=1024px drop backdrop blur everywhere and give
+   the elements that relied on it mostly-opaque navy
+   backgrounds instead (same approach as the hero-card
+   white-overlay fix). Desktop keeps the full glass look.
+   !important is deliberate: lazy-loaded page CSS chunks
+   are inserted after this file at runtime, and this
+   override must win over them.
+   ========================================================= */
+@media (max-width: 1024px) {
+  *,
+  *::before,
+  *::after {
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+  }
+
+  /* Glass cards sit on a dark page background, so a
+     slightly stronger fill replaces the blur. */
+  .glass {
+    background-color: rgba(15, 23, 42, 0.88) !important;
+  }
+
+  /* Elements whose readability came from blur get a solid
+     navy background so text stays readable without it. */
+  .navbar,
+  .nav-menu,
+  .student-mobile-header,
+  .footer {
+    background-color: rgba(10, 16, 32, 0.97) !important;
+  }
+
+  .student-sidebar-backdrop {
+    background: rgba(0, 0, 0, 0.78) !important;
+    /* Backdrop must not let touch drags scroll the page
+       behind the drawer. */
+    touch-action: none;
+  }
+
+  .student-sidebar-drawer {
+    background: linear-gradient(
+      180deg,
+      #0f172a 0%,
+      #090e1a 100%
+    ) !important;
+    /* Promote the sliding drawer to its own layer so the
+       slide does not repaint the page underneath. */
+    will-change: transform;
+    backface-visibility: hidden;
+    -webkit-backface-visibility: hidden;
+  }
+
+  /* Hero video: stop the infinite cinematic zoom on
+     mobile. A constantly transforming full-width video
+     forces repaint of everything composited above it
+     while scrolling. The video itself still plays. */
+  .hero-background .hero-video {
+    animation: none !important;
+    will-change: auto !important;
+    filter: none !important;
+  }
+
+  /* Ambient blur orbs are already display:none on mobile
+     (App.css); make sure their animations cannot run. */
+  .ambient-orb {
+    animation: none !important;
+    will-change: auto !important;
+  }
+}

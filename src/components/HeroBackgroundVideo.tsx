@@ -23,6 +23,10 @@ const HeroBackgroundVideo: React.FC<HeroBackgroundVideoProps> = ({
   })
   const [saveData, setSaveData] = useState<boolean>(() => isSaveDataEnabled())
   const [hasError, setHasError] = useState(false)
+  // Pause playback while the hero is scrolled off screen or the
+  // tab is hidden. A playing video that keeps compositing below
+  // the fold makes homepage scrolling blink/ghost on mobile.
+  const [isOnScreen, setIsOnScreen] = useState(true)
 
   useEffect(() => {
     if (typeof window === 'undefined' || !window.matchMedia) return
@@ -47,9 +51,28 @@ const HeroBackgroundVideo: React.FC<HeroBackgroundVideoProps> = ({
 
   useEffect(() => {
     const video = videoRef.current
+    if (!video || typeof IntersectionObserver === 'undefined') return
+    const observer = new IntersectionObserver(
+      ([entry]) => setIsOnScreen(entry.isIntersecting && !document.hidden),
+      { threshold: 0.02 }
+    )
+    observer.observe(video)
+    const onVisibility = () => {
+      const rect = video.getBoundingClientRect()
+      setIsOnScreen(!document.hidden && rect.bottom > 0 && rect.top < window.innerHeight)
+    }
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => {
+      observer.disconnect()
+      document.removeEventListener('visibilitychange', onVisibility)
+    }
+  }, [hasError, prefersReducedMotion, saveData])
+
+  useEffect(() => {
+    const video = videoRef.current
     if (!video || hasError) return
 
-    if (prefersReducedMotion || saveData) {
+    if (prefersReducedMotion || saveData || !isOnScreen) {
       video.pause()
       return
     }
@@ -75,7 +98,7 @@ const HeroBackgroundVideo: React.FC<HeroBackgroundVideoProps> = ({
     return () => {
       video.removeEventListener('canplay', attemptPlay)
     }
-  }, [prefersReducedMotion, saveData, hasError])
+  }, [prefersReducedMotion, saveData, hasError, isOnScreen])
 
   return (
     <div className={`hero-bg-video-wrap ${className}`.trim()} aria-hidden="true">
