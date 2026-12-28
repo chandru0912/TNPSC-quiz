@@ -472,8 +472,9 @@
     height: auto;
     max-height: none;
     min-height: 100dvh;
+    /* overflow-x: hidden here would break the sticky sidebar;
+       html/body already guard horizontal overflow. */
     overflow: visible;
-    overflow-x: hidden;
   }
 
   .main-content.student-dashboard-main-mode,
