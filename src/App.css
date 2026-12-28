@@ -455,34 +455,62 @@
 
 /* =========================================================
    Desktop student-page scroll fix (2026-12-28)
-   The translator wrapper (.study-materials-scope) sits
-   between <main> (fixed height, overflow hidden) and the
-   dashboard layout (height:100%). With no height rules of
-   its own, the wrapper grew to full content height, so the
-   layout and its scroll viewport also became full content
-   height: no scroll range, wheel did nothing, and content
-   below the fold was clipped. Homepage was unaffected
-   because it uses normal document scroll. Give the wrapper
-   and layout a proper bounded flex height on desktop so
-   .student-dashboard-viewport actually scrolls.
+   Homepage scrolls, but dashboard-shell pages (Study
+   Materials, MCQ Practice, Mock Tests, Current Affairs...)
+   did not scroll at all on desktop Chrome: content below
+   the fold was clipped and wheel/PageDown did nothing.
+   The 100dvh app shell + nested inner-scroll viewport +
+   translator wrapper height chain left the viewport with
+   no scroll range. Verified in Moonzoro's Chrome on the
+   preview, twice.
+   Fix: same approach that fixed mobile (PR #21) — natural
+   document scroll on desktop too, with the sidebar pane
+   sticky so it stays in place while the page scrolls.
    ========================================================= */
 @media (min-width: 1025px) {
-  .main-content.student-dashboard-main-mode > .study-materials-scope {
-    flex: 1 1 auto;
+  .app.student-dashboard-app-mode {
+    height: auto;
+    max-height: none;
+    min-height: 100dvh;
+    overflow: visible;
+    overflow-x: hidden;
+  }
+
+  .main-content.student-dashboard-main-mode,
+  .main-content.no-global-header.student-dashboard-main-mode {
+    height: auto;
+    max-height: none;
     min-height: 0;
-    display: flex;
-    flex-direction: column;
+    overflow: visible;
+    flex: none;
+  }
+
+  .main-content.student-dashboard-main-mode > .study-materials-scope {
+    display: block;
   }
 
   .main-content.student-dashboard-main-mode .student-dashboard-layout {
-    flex: 1 1 auto;
-    min-height: 0;
     height: auto;
     max-height: none;
+    overflow: visible;
+    align-items: flex-start;
+  }
+
+  /* Sidebar stays put while the document scrolls; its own
+     options list keeps its independent inner scroll. */
+  .student-desktop-sidebar-pane {
+    position: sticky;
+    top: calc(var(--navbar-height, 56px) + 0.5rem);
+    height: calc(100dvh - var(--navbar-height, 56px) - 1rem);
+    max-height: calc(100dvh - var(--navbar-height, 56px) - 1rem);
   }
 
   .student-dashboard-viewport {
     display: block;
+    height: auto;
+    max-height: none;
+    overflow: visible !important;
+    overscroll-behavior: auto;
   }
 
   .student-dashboard-content-stream {
