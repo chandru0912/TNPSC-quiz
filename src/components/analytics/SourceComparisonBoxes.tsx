@@ -2,7 +2,62 @@ import React from 'react';
 import { BarChart3 } from 'lucide-react';
 import './SourceComparisonBoxes.css';
 
+export const SOURCE_ORDER = [
+  'mcq_practice',
+  'mock_test',
+  'current_affairs',
+  'previous_year_paper',
+  'test_batch',
+] as const;
+
+export type CanonicalSourceKey = (typeof SOURCE_ORDER)[number];
 export type SourceComparisonKey = 'samacheer' | 'mock_test' | 'current_affairs' | 'pyq' | 'test_batch';
+
+export interface CanonicalSourceMeta {
+  key: CanonicalSourceKey;
+  backendKey: SourceComparisonKey;
+  apiFilterKey: 'mcq_practice' | 'mock_test' | 'current_affairs' | 'previous_paper' | 'test_batch';
+  label: string;
+}
+
+export const SOURCE_META_MAP: Record<CanonicalSourceKey, CanonicalSourceMeta> = {
+  mcq_practice: {
+    key: 'mcq_practice',
+    backendKey: 'samacheer',
+    apiFilterKey: 'mcq_practice',
+    label: 'MCQ Practice',
+  },
+  mock_test: {
+    key: 'mock_test',
+    backendKey: 'mock_test',
+    apiFilterKey: 'mock_test',
+    label: 'Mock Test',
+  },
+  current_affairs: {
+    key: 'current_affairs',
+    backendKey: 'current_affairs',
+    apiFilterKey: 'current_affairs',
+    label: 'Current Affairs',
+  },
+  previous_year_paper: {
+    key: 'previous_year_paper',
+    backendKey: 'pyq',
+    apiFilterKey: 'previous_paper',
+    label: 'Previous Year Paper',
+  },
+  test_batch: {
+    key: 'test_batch',
+    backendKey: 'test_batch',
+    apiFilterKey: 'test_batch',
+    label: 'Test Batch',
+  },
+};
+
+export function getCanonicalKeyFromBackend(backendKey: 'all' | SourceComparisonKey): 'all' | CanonicalSourceKey {
+  if (backendKey === 'all') return 'all';
+  const match = SOURCE_ORDER.find((key) => SOURCE_META_MAP[key].backendKey === backendKey);
+  return match ?? 'all';
+}
 
 export interface SourceComparisonBoxData {
   sourceType: SourceComparisonKey;
@@ -35,11 +90,12 @@ export function toSafeNumeric(value: unknown, decimals = 1): number {
   return Math.round(num * factor) / factor;
 }
 
-export const FIVE_DEFAULT_SOURCE_BOXES: SourceComparisonBoxData[] = [
-  {
-    sourceType: 'samacheer',
-    label: 'MCQ Practice',
-    shortLabel: 'MCQ Practice',
+export const FIVE_DEFAULT_SOURCE_BOXES: SourceComparisonBoxData[] = SOURCE_ORDER.map((key) => {
+  const meta = SOURCE_META_MAP[key];
+  return {
+    sourceType: meta.backendKey,
+    label: meta.label,
+    shortLabel: meta.label,
     testsCount: 0,
     totalAttempts: 0,
     overallPercentage: 0,
@@ -48,60 +104,8 @@ export const FIVE_DEFAULT_SOURCE_BOXES: SourceComparisonBoxData[] = [
     lastAttemptScore: 0,
     avgMarksObtained: 0,
     avgMaxMarks: 0,
-  },
-  {
-    sourceType: 'mock_test',
-    label: 'Mock Test',
-    shortLabel: 'Mock Test',
-    testsCount: 0,
-    totalAttempts: 0,
-    overallPercentage: 0,
-    firstAttemptScore: 0,
-    bestAttemptScore: 0,
-    lastAttemptScore: 0,
-    avgMarksObtained: 0,
-    avgMaxMarks: 0,
-  },
-  {
-    sourceType: 'current_affairs',
-    label: 'Current Affairs',
-    shortLabel: 'Current Affairs',
-    testsCount: 0,
-    totalAttempts: 0,
-    overallPercentage: 0,
-    firstAttemptScore: 0,
-    bestAttemptScore: 0,
-    lastAttemptScore: 0,
-    avgMarksObtained: 0,
-    avgMaxMarks: 0,
-  },
-  {
-    sourceType: 'pyq',
-    label: 'Previous Year Paper',
-    shortLabel: 'Previous Year',
-    testsCount: 0,
-    totalAttempts: 0,
-    overallPercentage: 0,
-    firstAttemptScore: 0,
-    bestAttemptScore: 0,
-    lastAttemptScore: 0,
-    avgMarksObtained: 0,
-    avgMaxMarks: 0,
-  },
-  {
-    sourceType: 'test_batch',
-    label: 'Test Batch',
-    shortLabel: 'Test Batch',
-    testsCount: 0,
-    totalAttempts: 0,
-    overallPercentage: 0,
-    firstAttemptScore: 0,
-    bestAttemptScore: 0,
-    lastAttemptScore: 0,
-    avgMarksObtained: 0,
-    avgMaxMarks: 0,
-  },
-];
+  };
+});
 
 export function normalizeFiveSourceBoxes(rows?: SourceComparisonBoxData[] | null): SourceComparisonBoxData[] {
   const byKey = new Map<SourceComparisonKey, SourceComparisonBoxData>();
@@ -116,7 +120,7 @@ export function normalizeFiveSourceBoxes(rows?: SourceComparisonBoxData[] | null
     return {
       ...def,
       ...found,
-      label: found.label || def.label,
+      label: def.label,
     };
   });
 }

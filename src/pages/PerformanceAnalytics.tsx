@@ -28,6 +28,8 @@ import { subscribeStudentSync } from '../utils/studentSync';
 import { useStudyTimeTracker } from '../hooks/useStudyTimeTracker';
 import {
   SourceComparisonBoxes,
+  SOURCE_ORDER,
+  SOURCE_META_MAP,
   type SourceComparisonBoxData,
   type SourceComparisonKey,
 } from '../components/analytics/SourceComparisonBoxes';
@@ -439,11 +441,11 @@ export const PerformanceAnalytics: React.FC = () => {
             }}
           >
             <option value="all">All Test Sources</option>
-            <option value="samacheer">MCQ Practice</option>
-            <option value="mock_test">Mock Test</option>
-            <option value="current_affairs">Current Affairs Test</option>
-            <option value="pyq">Previous Year Papers</option>
-            <option value="test_batch">Test Batch</option>
+            {SOURCE_ORDER.map((key) => (
+              <option key={key} value={SOURCE_META_MAP[key].backendKey}>
+                {SOURCE_META_MAP[key].label}
+              </option>
+            ))}
           </select>
 
           <select

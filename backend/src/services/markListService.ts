@@ -979,7 +979,10 @@ export async function getStudentMarkList(studentId: number, filters: MarkListFil
 
   // Normalize filter key across UI chips & legacy params
   const resolvedSourceFilter =
-    filterSourceType === 'previous_paper' || filterSourceType === 'previous_papers' || filterSourceType === 'pyq'
+    filterSourceType === 'previous_year_paper' ||
+    filterSourceType === 'previous_paper' ||
+    filterSourceType === 'previous_papers' ||
+    filterSourceType === 'pyq'
       ? 'pyq'
       : filterSourceType === 'mcq_practice' || filterSourceType === 'samacheer'
         ? 'samacheer'

@@ -30,13 +30,17 @@ import { useStudentAuth } from '../context/StudentAuthContext'
 import { AwardShieldLogo, type AchievementAwardResult, type AchievementAwardTier } from '../components/exam/AchievementAwards'
 import {
   SourceComparisonBoxes,
+  SOURCE_ORDER,
+  SOURCE_META_MAP,
+  getCanonicalKeyFromBackend,
+  type CanonicalSourceKey,
   type SourceComparisonBoxData,
   type SourceComparisonKey,
 } from '../components/analytics/SourceComparisonBoxes'
 import './MarkList.css'
 
 type SourceTypeKey = 'samacheer' | 'current_affairs' | 'test_batch' | 'mock_test' | 'pyq'
-type MarkListChipKey = 'all' | 'mcq_practice' | 'current_affairs' | 'previous_paper' | 'mock_test' | 'test_batch'
+type MarkListChipKey = 'all' | CanonicalSourceKey
 
 interface AttemptItem {
   id: number
@@ -346,7 +350,9 @@ export const MarkList: React.FC = () => {
     setErrorMsg(null)
     try {
       const params = new URLSearchParams()
-      if (activeFilterChip !== 'all') params.set('sourceType', activeFilterChip)
+      if (activeFilterChip !== 'all') {
+        params.set('sourceType', SOURCE_META_MAP[activeFilterChip].apiFilterKey)
+      }
       if (selectedTestCategory !== 'all') params.set('testCategory', selectedTestCategory)
       if (selectedGroup !== 'all') params.set('group', selectedGroup)
       if (selectedSubject !== 'all') params.set('subject', selectedSubject)
@@ -483,12 +489,12 @@ export const MarkList: React.FC = () => {
     mock_test: counts.mock_test,
     pyq: counts.previous_paper,
   }
-  const chipCounts = {
+  const chipCounts: Record<MarkListChipKey, number> = {
     all: counts.all,
     mcq_practice: sourceCounts.samacheer ?? counts.mcq_practice,
-    current_affairs: sourceCounts.current_affairs ?? counts.current_affairs ?? 0,
-    previous_paper: sourceCounts.pyq ?? counts.previous_paper,
     mock_test: sourceCounts.mock_test ?? counts.mock_test,
+    current_affairs: sourceCounts.current_affairs ?? counts.current_affairs ?? 0,
+    previous_year_paper: sourceCounts.pyq ?? counts.previous_paper,
     test_batch: sourceCounts.test_batch ?? counts.test_batch ?? 0,
   }
   const availableFilters = data?.availableFilters || {
@@ -835,7 +841,7 @@ export const MarkList: React.FC = () => {
               </span>
             </h1>
             <p className="marklist-subtitle">
-              All your test results sorted latest first across MCQ Practice, Current Affairs, Previous Year Papers, Mock Tests, and Test Batch
+              All your test results sorted latest first across MCQ Practice, Mock Test, Current Affairs, Previous Year Paper, and Test Batch
             </p>
           </div>
           <div style={{ display: 'flex', gap: '0.6rem', flexWrap: 'wrap' }}>
@@ -971,44 +977,24 @@ export const MarkList: React.FC = () => {
           </div>
         </section>
 
-        {/* Source-wise Average Comparison Cards (All 5 Sources) */}
+        {/* Source-wise Average Comparison Cards (All 5 Sources in canonical SOURCE_ORDER) */}
         <SourceComparisonBoxes
           boxes={data?.sourceComparison}
-          activeSource={
-            activeFilterChip === 'mcq_practice'
-              ? 'samacheer'
-              : activeFilterChip === 'mock_test'
-                ? 'mock_test'
-                : activeFilterChip === 'current_affairs'
-                  ? 'current_affairs'
-                  : activeFilterChip === 'previous_paper'
-                    ? 'pyq'
-                    : activeFilterChip === 'test_batch'
-                      ? 'test_batch'
-                      : 'all'
-          }
+          activeSource={activeFilterChip === 'all' ? 'all' : SOURCE_META_MAP[activeFilterChip].backendKey}
           onSelectSource={(src: 'all' | SourceComparisonKey) => {
-            const chipBySource: Record<'all' | SourceComparisonKey, MarkListChipKey> = {
-              all: 'all',
-              samacheer: 'mcq_practice',
-              mock_test: 'mock_test',
-              current_affairs: 'current_affairs',
-              pyq: 'previous_paper',
-              test_batch: 'test_batch',
-            }
-            setActiveFilterChip(chipBySource[src])
+            setActiveFilterChip(getCanonicalKeyFromBackend(src))
           }}
         />
 
-        {/* Single Unified Row of Source Filter Chips */}
+        {/* Single Unified Row of Source Filter Chips synced with SOURCE_ORDER */}
         <div className="ml-filter-chips-bar glass" role="tablist" aria-label="Filter results by source">
           {[
             { id: 'all' as const, label: 'All', count: chipCounts.all },
-            { id: 'mcq_practice' as const, label: 'MCQ Practice', count: chipCounts.mcq_practice },
-            { id: 'current_affairs' as const, label: 'Current Affairs', count: chipCounts.current_affairs },
-            { id: 'previous_paper' as const, label: 'Previous Papers', count: chipCounts.previous_paper },
-            { id: 'mock_test' as const, label: 'Mock Tests', count: chipCounts.mock_test },
-            { id: 'test_batch' as const, label: 'Test Batch', count: chipCounts.test_batch },
+            ...SOURCE_ORDER.map((key) => ({
+              id: key,
+              label: SOURCE_META_MAP[key].label,
+              count: chipCounts[key],
+            })),
           ].map((chip) => (
             <button
               key={chip.id}
@@ -1195,15 +1181,7 @@ export const MarkList: React.FC = () => {
                   <span>
                     {activeFilterChip === 'all'
                       ? 'All Results'
-                      : activeFilterChip === 'mcq_practice'
-                        ? 'MCQ Practice Results'
-                        : activeFilterChip === 'current_affairs'
-                          ? 'Current Affairs Results'
-                          : activeFilterChip === 'previous_paper'
-                            ? 'Previous Papers Results'
-                            : activeFilterChip === 'mock_test'
-                              ? 'Mock Test Results'
-                              : 'Test Batch Results'}
+                      : `${SOURCE_META_MAP[activeFilterChip].label} Results`}
                   </span>
                 </h2>
                 <span className="ml-section-badge">{unifiedResults.length} Results</span>

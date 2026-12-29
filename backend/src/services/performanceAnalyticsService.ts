@@ -141,7 +141,10 @@ export async function getStudentPerformanceAnalytics(studentId: number, filters:
       ? 'samacheer'
       : rawSourceFilter === 'mock_tests' || rawSourceFilter === 'mock_test'
         ? 'mock_test'
-        : rawSourceFilter === 'previous_papers' || rawSourceFilter === 'pyq'
+        : rawSourceFilter === 'previous_year_paper' ||
+            rawSourceFilter === 'previous_paper' ||
+            rawSourceFilter === 'previous_papers' ||
+            rawSourceFilter === 'pyq'
           ? 'pyq'
           : rawSourceFilter === 'current_affairs'
             ? 'current_affairs'
