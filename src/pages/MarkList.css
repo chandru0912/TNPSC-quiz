@@ -937,3 +937,219 @@
     padding: 0.06rem 0.38rem;
   }
 }
+
+/* Unified Source Tags & TNPSC Key Status Badges */
+.ml-cat-tag.cat-ca {
+  background: rgba(16, 185, 129, 0.18);
+  border: 1px solid rgba(52, 211, 153, 0.45);
+  color: #a7f3d0;
+}
+
+.ml-cat-tag.cat-batch {
+  background: rgba(236, 72, 153, 0.18);
+  border: 1px solid rgba(244, 114, 182, 0.45);
+  color: #fbcfe8;
+}
+
+.ml-review-status.status-option_e {
+  color: #38bdf8;
+}
+
+.ml-review-status.status-dropped {
+  color: #fbbf24;
+}
+
+/* Single-Row Compact Filter Chips Bar + Mobile Overflow Safety */
+.ml-filter-chips-bar {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.45rem 0.55rem;
+  border-radius: 14px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  flex-wrap: wrap;
+}
+
+.ml-filter-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.42rem;
+  padding: 0.42rem 0.85rem;
+  border-radius: 9999px;
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  background: rgba(15, 23, 42, 0.55);
+  color: #cbd5e1;
+  font-size: 0.82rem;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: all 0.18s ease;
+}
+
+.ml-filter-chip:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: #ffffff;
+  border-color: rgba(167, 139, 250, 0.45);
+}
+
+.ml-filter-chip.active {
+  background: linear-gradient(135deg, rgba(124, 58, 237, 0.82), rgba(79, 70, 229, 0.82));
+  border-color: rgba(196, 181, 253, 0.55);
+  color: #ffffff;
+  box-shadow: 0 4px 14px rgba(109, 40, 217, 0.35);
+}
+
+.ml-review-explanation {
+  margin-top: 0.35rem;
+  padding: 0.55rem 0.75rem;
+  border-radius: 10px;
+  background: rgba(56, 189, 248, 0.08);
+  border: 1px solid rgba(56, 189, 248, 0.22);
+  font-size: 0.82rem;
+  line-height: 1.5;
+  color: #e2e8f0;
+}
+
+@media (max-width: 720px) {
+  .ml-filter-chips-bar {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: thin;
+  }
+
+  .ml-result-card {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+}
+
+/* Source-wise Average Comparison Table (All 5 Sources) */
+.ml-source-table-card {
+  padding: 1.15rem 1.25rem;
+  border-radius: 16px;
+  border: 1px solid rgba(255, 215, 0, 0.18);
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
+  margin-bottom: 0.25rem;
+}
+
+.ml-source-table-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+}
+
+.ml-source-table-title {
+  margin: 0;
+  font-size: 1.05rem;
+  font-weight: 700;
+  color: var(--gold-primary, #ffd700);
+}
+
+.ml-source-table-sub {
+  margin: 0.2rem 0 0;
+  font-size: 0.8rem;
+  color: rgba(226, 232, 240, 0.7);
+}
+
+.ml-overlap-note {
+  padding: 0.3rem 0.65rem;
+  border-radius: 9999px;
+  background: rgba(245, 158, 11, 0.14);
+  border: 1px solid rgba(245, 158, 11, 0.38);
+  color: #fde68a;
+  font-size: 0.74rem;
+  font-weight: 600;
+}
+
+.ml-source-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+}
+
+.ml-source-table {
+  width: 100%;
+  border-collapse: collapse;
+  min-width: 640px;
+  font-size: 0.86rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.ml-source-table th {
+  text-align: left;
+  padding: 0.65rem 0.8rem;
+  color: var(--gold-primary, #ffd700);
+  font-size: 0.78rem;
+  font-weight: 700;
+  border-bottom: 1px solid rgba(255, 215, 0, 0.2);
+  background: rgba(255, 215, 0, 0.05);
+  white-space: nowrap;
+}
+
+.ml-source-table td {
+  padding: 0.72rem 0.8rem;
+  color: #e2e8f0;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+  white-space: nowrap;
+}
+
+.ml-source-table tbody tr {
+  cursor: pointer;
+  transition: background 0.18s ease;
+}
+
+.ml-source-table tbody tr:hover {
+  background: rgba(255, 215, 0, 0.06);
+}
+
+.ml-source-table tbody tr.active-row {
+  background: rgba(124, 58, 237, 0.18);
+}
+
+.ml-source-table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.src-name-cell {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.ml-overlap-badge {
+  padding: 0.14rem 0.48rem;
+  border-radius: 9999px;
+  background: rgba(245, 158, 11, 0.16);
+  border: 1px solid rgba(245, 158, 11, 0.4);
+  color: #fde68a;
+  font-size: 0.68rem;
+  font-weight: 700;
+}
+
+.ml-imp-pill {
+  display: inline-flex;
+  padding: 0.18rem 0.52rem;
+  border-radius: 9999px;
+  font-weight: 700;
+  font-size: 0.78rem;
+}
+
+.ml-imp-pill.imp-pos {
+  background: rgba(16, 185, 129, 0.16);
+  color: #34d399;
+}
+
+.ml-imp-pill.imp-neg {
+  background: rgba(244, 63, 94, 0.16);
+  color: #fb7185;
+}
+
+.ml-imp-pill.imp-flat {
+  background: rgba(148, 163, 184, 0.14);
+  color: #cbd5e1;
+}

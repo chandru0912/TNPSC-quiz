@@ -7,7 +7,9 @@ export type QuestionPaletteStatus =
   | 'not-answered'
   | 'review'
   | 'answered-review'
-  | 'not-visited';
+  | 'not-visited'
+  | 'correct'
+  | 'wrong';
 
 export interface QuestionPaletteItem {
   id: string | number;
@@ -18,6 +20,7 @@ export interface QuestionPaletteItem {
 interface QuestionPaletteProps {
   title?: string;
   subtitle?: string;
+  mode?: 'exam' | 'practice';
   items: QuestionPaletteItem[];
   currentNumber: number;
   onSelectQuestion: (questionNumber: number) => void;
@@ -31,6 +34,7 @@ interface QuestionPaletteProps {
 export const QuestionPalette: React.FC<QuestionPaletteProps> = ({
   title = 'Question Palette',
   subtitle = 'Candidate',
+  mode = 'exam',
   items,
   currentNumber,
   onSelectQuestion,
@@ -42,14 +46,16 @@ export const QuestionPalette: React.FC<QuestionPaletteProps> = ({
 }) => {
   const counts = items.reduce(
     (acc, item) => {
-      if (item.status === 'answered') acc.answered++;
+      if (item.status === 'correct') acc.correct++;
+      else if (item.status === 'wrong') acc.wrong++;
+      else if (item.status === 'answered') acc.answered++;
       else if (item.status === 'answered-review') acc.answeredReview++;
       else if (item.status === 'review') acc.review++;
       else if (item.status === 'not-answered') acc.notAnswered++;
       else acc.notVisited++;
       return acc;
     },
-    { answered: 0, answeredReview: 0, review: 0, notAnswered: 0, notVisited: 0 }
+    { answered: 0, answeredReview: 0, review: 0, notAnswered: 0, notVisited: 0, correct: 0, wrong: 0 }
   );
 
   return (
@@ -72,27 +78,50 @@ export const QuestionPalette: React.FC<QuestionPaletteProps> = ({
       </div>
 
       <div className="qp-legend">
-        <div className="qp-legend-item">
-          <span className="qp-legend-dot answered" />
-          <span>Answered ({counts.answered})</span>
-        </div>
-        <div className="qp-legend-item">
-          <span className="qp-legend-dot not-answered" />
-          <span>Not Answered ({counts.notAnswered})</span>
-        </div>
-        <div className="qp-legend-item">
-          <span className="qp-legend-dot review" />
-          <span>Marked ({counts.review})</span>
-        </div>
-        <div className="qp-legend-item">
-          <span className="qp-legend-dot not-visited" />
-          <span>Not Visited ({counts.notVisited})</span>
-        </div>
-        {counts.answeredReview > 0 && (
-          <div className="qp-legend-item" style={{ gridColumn: '1 / -1' }}>
-            <span className="qp-legend-dot answered-review" />
-            <span>Answered &amp; Marked ({counts.answeredReview})</span>
-          </div>
+        {mode === 'practice' ? (
+          <>
+            <div className="qp-legend-item">
+              <span className="qp-legend-dot correct" />
+              <span>Correct ({counts.correct})</span>
+            </div>
+            <div className="qp-legend-item">
+              <span className="qp-legend-dot wrong" />
+              <span>Incorrect ({counts.wrong})</span>
+            </div>
+            <div className="qp-legend-item">
+              <span className="qp-legend-dot not-answered" />
+              <span>Visited ({counts.notAnswered})</span>
+            </div>
+            <div className="qp-legend-item">
+              <span className="qp-legend-dot not-visited" />
+              <span>Unattempted ({counts.notVisited})</span>
+            </div>
+          </>
+        ) : (
+          <>
+            <div className="qp-legend-item">
+              <span className="qp-legend-dot answered" />
+              <span>Answered ({counts.answered})</span>
+            </div>
+            <div className="qp-legend-item">
+              <span className="qp-legend-dot not-answered" />
+              <span>Not Answered ({counts.notAnswered})</span>
+            </div>
+            <div className="qp-legend-item">
+              <span className="qp-legend-dot review" />
+              <span>Marked ({counts.review})</span>
+            </div>
+            <div className="qp-legend-item">
+              <span className="qp-legend-dot not-visited" />
+              <span>Not Visited ({counts.notVisited})</span>
+            </div>
+            {counts.answeredReview > 0 && (
+              <div className="qp-legend-item" style={{ gridColumn: '1 / -1' }}>
+                <span className="qp-legend-dot answered-review" />
+                <span>Answered &amp; Marked ({counts.answeredReview})</span>
+              </div>
+            )}
+          </>
         )}
       </div>
 

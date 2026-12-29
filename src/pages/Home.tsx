@@ -20,6 +20,7 @@ import {
   Sparkles
 } from 'lucide-react'
 import HeroBackgroundVideo from '../components/HeroBackgroundVideo'
+import { LockedEnglishRouteRoot } from '../components/study/StudyMaterialsLanguageShell'
 import './Home.css'
 
 const Home = () => {
@@ -141,7 +142,7 @@ const Home = () => {
   ]
 
   return (
-    <div className="home">
+    <LockedEnglishRouteRoot className="home">
       {/* Hero Section */}
       <section className="hero">
         <div className="hero-background">
@@ -387,7 +388,7 @@ const Home = () => {
           </motion.div>
         </div>
       </section>
-    </div>
+    </LockedEnglishRouteRoot>
   )
 }
 

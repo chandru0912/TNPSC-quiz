@@ -4,13 +4,27 @@ import { broadcastAnalyticsEvent } from './analyticsEventBus';
 import { calculateSafePercentage, notifyStudentDashboardUpdate } from './studentDashboardService';
 import { calculateGrade } from './gradeService';
 import { calculateAttemptAward, getAwardSettings, resolveAwardForPercentage, AwardType } from './awardService';
+import { getStudentSubscriptionStatus } from './subscriptionPlansService';
+import {
+  AssessmentSourceType,
+  QuestionKeyStatus,
+  buildFiveSourceComparison,
+  computeGroupedAttemptAverages,
+  ensureUnifiedAnalyticsSchema,
+  evaluateTnpscQuestionResponses,
+  fetchUnmirroredCurrentAffairsAttempts,
+  formatSourceBadge,
+  normalizeAssessmentSourceType,
+} from './unifiedAnalyticsModel';
 
 export type AssessmentType =
   | 'mock_test'
   | 'lesson_quiz'
   | 'subject_drill'
   | 'study_material_quiz'
-  | 'previous_paper';
+  | 'previous_paper'
+  | 'current_affairs'
+  | 'test_batch';
 
 export type MarkListCategory = 'mock_test' | 'lesson_quiz' | 'subject_practice';
 
@@ -20,8 +34,11 @@ export interface QuestionResponseInput {
   options?: string[];
   subject?: string;
   topic?: string;
-  selectedOption: number | null;
-  correctAnswer: number;
+  selectedOption: number | string | null;
+  correctAnswer: number | null;
+  acceptedAnswers?: number[];
+  keyStatus?: QuestionKeyStatus;
+  isOptionE?: boolean;
   isCorrect: boolean;
 }
 
@@ -31,6 +48,13 @@ export interface SubmitAssessmentInput {
   category?: string;
   subject?: string;
   assessmentType?: string;
+  sourceType?: AssessmentSourceType | string;
+  batchId?: string | number | null;
+  pyqYear?: number | null;
+  negativeMarks?: number;
+  unansweredECount?: number;
+  droppedCount?: number;
+  multiAnswerCount?: number;
   submissionToken?: string;
   totalQuestions: number;
   attemptedQuestions: number;
@@ -91,8 +115,12 @@ export function normalizeAssessmentType(rawType?: string, testTitle?: string): A
   if (clean === 'subject_drill' || clean === 'subject_practice' || clean === 'drill') return 'subject_drill';
   if (clean === 'study_material_quiz' || clean === 'study_materials') return 'study_material_quiz';
   if (clean === 'previous_paper' || clean === 'previous_papers' || clean === 'pyq') return 'previous_paper';
+  if (clean === 'current_affairs' || clean === 'ca') return 'current_affairs';
+  if (clean === 'test_batch' || clean === 'batch') return 'test_batch';
 
   const titleLower = String(testTitle || '').toLowerCase();
+  if (titleLower.includes('current affairs')) return 'current_affairs';
+  if (titleLower.includes('test batch')) return 'test_batch';
   if (titleLower.includes('mock')) return 'mock_test';
   if (titleLower.includes('previous') || titleLower.includes('pyq')) return 'previous_paper';
   if (titleLower.includes('lesson')) return 'lesson_quiz';
@@ -106,6 +134,7 @@ export function mapAssessmentTypeToCategory(assessmentType: string): MarkListCat
       return 'lesson_quiz';
     case 'subject_drill':
     case 'previous_paper':
+    case 'current_affairs':
       return 'subject_practice';
     default:
       return 'mock_test';
@@ -120,7 +149,7 @@ function buildPerformanceBreakdown(
   const map = new Map<string, { name: string; total: number; correct: number; incorrect: number }>();
 
   for (const r of responses) {
-    if (r.selectedOption === null || r.selectedOption === undefined || r.selectedOption < 0) {
+    if (r.selectedOption === null || r.selectedOption === undefined || Number(r.selectedOption) < 0 || Number(r.selectedOption) === 4 || r.isOptionE) {
       continue;
     }
     const label = String(r[keyField] || '').trim() || fallbackLabel;
@@ -188,14 +217,17 @@ function formatScorecardRow(row: any) {
 }
 
 export async function submitAssessmentAttempt(studentId: number, input: SubmitAssessmentInput) {
+  await ensureUnifiedAnalyticsSchema();
   const cleanTitle = String(input.testTitle || '').trim();
   if (!cleanTitle) {
     throw new Error('Test title is required.');
   }
 
   const tTotal = Math.max(1, Number(input.totalQuestions) || 1);
+  const responses = Array.isArray(input.responses) ? input.responses.slice(0, 300) : [];
+  const evaluated = responses.length > 0 ? evaluateTnpscQuestionResponses(responses) : null;
   const tAttempted = Math.max(0, Number(input.attemptedQuestions) || 0);
-  if (tAttempted <= 0) {
+  if (tAttempted <= 0 && (evaluated?.optionECount ?? 0) <= 0 && (evaluated?.droppedCount ?? 0) <= 0) {
     return {
       ignored: true,
       attemptId: 0,
@@ -204,7 +236,7 @@ export async function submitAssessmentAttempt(studentId: number, input: SubmitAs
     };
   }
 
-  const tCorrect = Math.max(0, Math.min(tAttempted, Number(input.correctAnswers) || 0));
+  const tCorrect = Math.max(0, Math.min(tTotal, Number(input.correctAnswers) || 0));
   const tIncorrect =
     input.incorrectAnswers !== undefined
       ? Math.max(0, Number(input.incorrectAnswers))
@@ -223,7 +255,23 @@ export async function submitAssessmentAttempt(studentId: number, input: SubmitAs
       ? input.submissionToken.trim().slice(0, 120)
       : null;
 
-  const responses = Array.isArray(input.responses) ? input.responses.slice(0, 300) : [];
+  const sourceType = normalizeAssessmentSourceType({
+    sourceType: input.sourceType,
+    assessmentType,
+    testId: input.testId,
+    batchId: input.batchId != null ? String(input.batchId) : null,
+    pyqYear: input.pyqYear,
+    category: input.category,
+    testTitle: cleanTitle,
+    mockTestFormat: input.mockTestFormat,
+  });
+  const normBatchId = input.batchId != null && String(input.batchId).trim() ? String(input.batchId).trim() : null;
+  const normPyqYear = input.pyqYear != null && Number(input.pyqYear) > 1900 ? Number(input.pyqYear) : null;
+  const normNegMarks = Math.max(0, Math.round(Number(input.negativeMarks ?? evaluated?.negativeMarks ?? 0) * 100) / 100);
+  const normUnansweredE = Math.max(0, Math.trunc(Number(input.unansweredECount ?? evaluated?.optionECount ?? 0)));
+  const normDropped = Math.max(0, Math.trunc(Number(input.droppedCount ?? evaluated?.droppedCount ?? 0)));
+  const normMultiAnswer = Math.max(0, Math.trunc(Number(input.multiAnswerCount ?? evaluated?.multiAnswerCount ?? 0)));
+
   const subjectBreakdown = buildPerformanceBreakdown(responses, 'subject', 'General Studies');
   const topicBreakdown = buildPerformanceBreakdown(responses, 'topic', cleanTitle);
   const testKey = normalizeTestKey(input.testId, cleanTitle);
@@ -287,11 +335,13 @@ export async function submitAssessmentAttempt(studentId: number, input: SubmitAs
          score, max_score, percentage, time_spent_seconds, status,
          subject_breakdown, topic_breakdown, question_responses, started_at, completed_at,
          group_id, subject_id, standard_id, unit_id, lesson_id, lesson_title, mock_test_format, grade, attempt_uuid,
-         award_type, award_threshold_snapshot
+         award_type, award_threshold_snapshot,
+         source_type, batch_id, pyq_year, negative_marks, unanswered_e_count, dropped_count, multi_answer_count
        ) VALUES (
          $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, 'completed',
          $19::jsonb, $20::jsonb, $21::jsonb, $22, CURRENT_TIMESTAMP,
-         $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33::jsonb
+         $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33::jsonb,
+         $34, $35, $36, $37, $38, $39, $40
        )
        RETURNING id`,
       [
@@ -328,6 +378,13 @@ export async function submitAssessmentAttempt(studentId: number, input: SubmitAs
         attemptUuid,
         awardResult.awardType,
         JSON.stringify(awardResult.snapshot),
+        sourceType,
+        normBatchId,
+        normPyqYear,
+        normNegMarks,
+        normUnansweredE,
+        normDropped,
+        normMultiAnswer,
       ]
     );
 
@@ -384,6 +441,7 @@ export async function submitAssessmentAttempt(studentId: number, input: SubmitAs
 export interface MarkListFilters {
   type?: string;
   category?: string;
+  sourceType?: string;
   testCategory?: string;
   group?: string;
   subject?: string;
@@ -403,10 +461,13 @@ type MockTestSubCategory = 'lesson_wise' | 'unit_wise' | 'full_length';
 function resolveMarkListResultCategory(row: {
   assessment_type?: string | null;
   mock_test_format?: string | null;
+  source_type?: string | null;
 }): MarkListResultCategory {
+  const srcType = String(row.source_type || '').toLowerCase().trim();
   const aType = String(row.assessment_type || '').toLowerCase().trim();
   const fmt = String(row.mock_test_format || '').toLowerCase().trim();
-  if (aType === 'previous_paper') return 'previous_paper';
+  if (aType === 'previous_paper' || srcType === 'pyq') return 'previous_paper';
+  if (aType === 'test_batch' || srcType === 'test_batch') return 'mock_test';
   if (
     aType === 'mock_test' ||
     fmt === 'lesson_wise' ||
@@ -533,7 +594,9 @@ async function computeRankMapForTestKeys(
 }
 
 export async function getStudentMarkList(studentId: number, filters: MarkListFilters = {}) {
+  await ensureUnifiedAnalyticsSchema();
   const filterCategory = String(filters.category || filters.type || 'all').trim().toLowerCase();
+  const filterSourceType = String(filters.sourceType || 'all').trim().toLowerCase();
   const filterTestCategory = String(filters.testCategory || 'all').trim().toLowerCase();
   const filterGroup = String(filters.group || 'all').trim().toLowerCase();
   const filterSubject = String(filters.subject || 'all').trim().toLowerCase();
@@ -553,77 +616,225 @@ export async function getStudentMarkList(studentId: number, filters: MarkListFil
 
   const awardSettings = await getAwardSettings();
 
-  const rowsRes = await pool.query(
-    `SELECT
-       a.id,
-       a.attempt_uuid,
-       a.test_id,
-       COALESCE(NULLIF(TRIM(a.test_key), ''), COALESCE(NULLIF(TRIM(a.test_id), ''), LOWER(TRIM(a.test_title)))) AS resolved_test_key,
-       a.test_title,
-       a.category,
-       a.subject,
-       a.assessment_type,
-       a.attempt_number,
-       a.total_questions,
-       a.attempted_questions,
-       a.correct_answers,
-       a.incorrect_answers,
-       a.unanswered_questions,
-       a.score,
-       a.max_score,
-       a.percentage,
-       a.time_spent_seconds,
-       a.started_at,
-       a.completed_at,
-       a.group_id,
-       a.subject_id,
-       a.standard_id,
-       a.unit_id,
-       a.lesson_id,
-       a.lesson_title,
-       a.mock_test_format,
-       a.grade,
-       a.award_type,
-       p.year AS pyp_year,
-       p.exam AS pyp_exam,
-       p.subjects AS pyp_subjects,
-       mt.test_category AS mt_test_category,
-       mt.tnpsc_group AS mt_tnpsc_group,
-       mt.subject AS mt_subject,
-       mt.standard AS mt_standard,
-       mt.unit AS mt_unit,
-       mt.lesson AS mt_lesson,
-       mt.negative_marking AS mt_negative_marking
-     FROM mock_test_attempts a
-     LEFT JOIN previous_year_papers p
-       ON a.test_id = ('pyp-' || p.id::text)
-     LEFT JOIN mock_tests mt
-       ON a.test_id IS NOT NULL AND (mt.id::text = a.test_id OR mt.slug = a.test_id)
-     WHERE a.student_id = $1
-       AND COALESCE(a.status, 'completed') = 'completed'
-       AND a.attempted_questions > 0
-       AND (
-         a.assessment_type IN ('lesson_quiz', 'study_material_quiz', 'subject_drill', 'previous_paper', 'mock_test')
-         OR COALESCE(a.mock_test_format, '') IN ('mcq_practice', 'lesson_wise', 'unit_wise', 'full_length')
-       )
-     ORDER BY a.completed_at DESC, a.id DESC`,
-    [studentId]
+  const [rowsRes, legacyCaRows, migratedMockKeysRes, subscriptionStatus] = await Promise.all([
+    pool.query(
+      `SELECT
+         a.id,
+         a.attempt_uuid,
+         a.test_id,
+         COALESCE(NULLIF(TRIM(a.test_key), ''), COALESCE(NULLIF(TRIM(a.test_id), ''), LOWER(TRIM(a.test_title)))) AS resolved_test_key,
+         a.test_title,
+         a.category,
+         a.subject,
+         a.assessment_type,
+         a.source_type,
+         a.batch_id,
+         a.pyq_year,
+         a.negative_marks,
+         a.unanswered_e_count,
+         a.dropped_count,
+         a.multi_answer_count,
+         a.attempt_number,
+         a.total_questions,
+         a.attempted_questions,
+         a.correct_answers,
+         a.incorrect_answers,
+         a.unanswered_questions,
+         a.score,
+         a.max_score,
+         a.percentage,
+         a.time_spent_seconds,
+         a.started_at,
+         a.completed_at,
+         a.group_id,
+         a.subject_id,
+         a.standard_id,
+         a.unit_id,
+         a.lesson_id,
+         a.lesson_title,
+         a.mock_test_format,
+         a.grade,
+         a.award_type,
+         p.year AS pyp_year,
+         p.exam AS pyp_exam,
+         p.subjects AS pyp_subjects,
+         mt.test_category AS mt_test_category,
+         mt.tnpsc_group AS mt_tnpsc_group,
+         mt.subject AS mt_subject,
+         mt.standard AS mt_standard,
+         mt.unit AS mt_unit,
+         mt.lesson AS mt_lesson,
+         mt.negative_marking AS mt_negative_marking
+       FROM mock_test_attempts a
+       LEFT JOIN previous_year_papers p
+         ON a.test_id = ('pyp-' || p.id::text)
+       LEFT JOIN mock_tests mt
+         ON a.test_id IS NOT NULL AND (mt.id::text = a.test_id OR mt.slug = a.test_id)
+       WHERE a.student_id = $1
+         AND COALESCE(a.status, 'completed') = 'completed'
+         AND (a.attempted_questions > 0 OR COALESCE(a.dropped_count, 0) > 0 OR COALESCE(a.unanswered_e_count, 0) > 0)
+         AND (
+           a.assessment_type IN ('lesson_quiz', 'study_material_quiz', 'subject_drill', 'previous_paper', 'mock_test', 'current_affairs', 'test_batch')
+           OR COALESCE(a.source_type, '') IN ('samacheer', 'current_affairs', 'test_batch', 'mock_test', 'pyq')
+           OR COALESCE(a.mock_test_format, '') IN ('mcq_practice', 'lesson_wise', 'unit_wise', 'full_length')
+         )
+       ORDER BY a.completed_at DESC, a.id DESC`,
+      [studentId]
+    ),
+    fetchUnmirroredCurrentAffairsAttempts(studentId),
+    pool
+      .query(
+        `SELECT legacy_mock_test_id::text AS id_str, legacy_mock_test_slug AS slug
+         FROM test_batch_tests
+         WHERE legacy_mock_test_id IS NOT NULL OR legacy_mock_test_slug IS NOT NULL`
+      )
+      .catch(() => ({ rows: [] as Array<{ id_str: string | null; slug: string | null }> })),
+    getStudentSubscriptionStatus(studentId).catch(() => null),
+  ]);
+
+  const migratedMockKeySet = new Set<string>();
+  for (const mk of migratedMockKeysRes.rows) {
+    if (mk.id_str) migratedMockKeySet.add(String(mk.id_str).trim().toLowerCase());
+    if (mk.slug) migratedMockKeySet.add(String(mk.slug).trim().toLowerCase());
+  }
+
+  const hasTestBatchPlan = Boolean(subscriptionStatus?.activePlanIds?.includes('test_batch'));
+  const entSources = subscriptionStatus?.entitlementSources || {};
+  const testBatchModules = {
+    samacheer: entSources.mcq_practice?.planId === 'test_batch' || hasTestBatchPlan,
+    mock_test: entSources.mock_test?.planId === 'test_batch' || hasTestBatchPlan,
+    pyq: entSources.previous_papers?.planId === 'test_batch' || hasTestBatchPlan,
+  };
+
+  const combinedRows = [
+    ...rowsRes.rows,
+    ...legacyCaRows.map((ca) => ({
+      id: ca.id,
+      attempt_uuid: null,
+      test_id: ca.testId,
+      resolved_test_key: ca.testKey,
+      test_title: ca.testTitle,
+      category: ca.category,
+      subject: ca.subject,
+      assessment_type: ca.assessmentType,
+      source_type: ca.sourceType,
+      batch_id: null,
+      pyq_year: null,
+      negative_marks: 0,
+      unanswered_e_count: 0,
+      dropped_count: 0,
+      multi_answer_count: 0,
+      attempt_number: 1,
+      total_questions: ca.totalQuestions,
+      attempted_questions: ca.attemptedQuestions,
+      correct_answers: ca.correctAnswers,
+      incorrect_answers: ca.incorrectAnswers,
+      unanswered_questions: ca.unansweredQuestions,
+      score: ca.score,
+      max_score: ca.maxScore,
+      percentage: ca.percentage,
+      time_spent_seconds: ca.timeSpentSeconds,
+      started_at: ca.completedAt,
+      completed_at: ca.completedAt,
+      group_id: 'group1',
+      subject_id: null,
+      standard_id: null,
+      unit_id: null,
+      lesson_id: null,
+      lesson_title: ca.testTitle,
+      mock_test_format: 'mcq_practice',
+      grade: null,
+      award_type: null,
+      pyp_year: null,
+      pyp_exam: null,
+      pyp_subjects: null,
+      mt_test_category: null,
+      mt_tnpsc_group: null,
+      mt_subject: null,
+      mt_standard: null,
+      mt_unit: null,
+      mt_lesson: null,
+      mt_negative_marking: null,
+    })),
+  ].sort(
+    (a, b) =>
+      new Date(b.completed_at || 0).getTime() - new Date(a.completed_at || 0).getTime() ||
+      Number(b.id) - Number(a.id)
   );
 
-  const allTestKeys = rowsRes.rows.map((r) => String(r.resolved_test_key || ''));
+  const allTestKeys = combinedRows.map((r) => String(r.resolved_test_key || ''));
   const rankMap = await computeRankMapForTestKeys(studentId, allTestKeys);
 
-  const normalizedAttempts = rowsRes.rows.map((row) => {
-    const resultCategory = resolveMarkListResultCategory(row);
-    const isPreviousPaper = resultCategory === 'previous_paper';
-    const isMockTest = resultCategory === 'mock_test';
+  const normalizedAttempts = combinedRows.map((row) => {
+    const normalizedTestId = String(row.test_id || '').trim().toLowerCase();
+    const isMigratedBatchTest = Boolean(normalizedTestId && migratedMockKeySet.has(normalizedTestId));
+    const sourceType = normalizeAssessmentSourceType({
+      sourceType: row.source_type,
+      assessmentType: row.assessment_type,
+      testId: row.test_id,
+      batchId: row.batch_id,
+      pyqYear: row.pyq_year ?? row.pyp_year,
+      category: row.category,
+      testTitle: row.test_title,
+      mockTestFormat: row.mock_test_format,
+      isMigratedBatchTest,
+    });
+    const moduleSourceLabel =
+      sourceType === 'current_affairs'
+        ? 'Current Affairs'
+        : sourceType === 'pyq'
+          ? 'Previous Year Paper'
+          : sourceType === 'mock_test'
+            ? 'Mock Test'
+            : sourceType === 'test_batch'
+              ? 'Test Batch'
+              : 'MCQ Practice';
+    const isTestBatchModule = sourceType === 'test_batch';
+    const isTestBatchSubscription =
+      !isTestBatchModule &&
+      sourceType !== 'current_affairs' &&
+      ((sourceType === 'samacheer' && testBatchModules.samacheer) ||
+        (sourceType === 'mock_test' && testBatchModules.mock_test) ||
+        (sourceType === 'pyq' && testBatchModules.pyq));
+    const isTestBatch = isTestBatchModule || isTestBatchSubscription;
+    const testBatchOrigin: 'module' | 'subscription' | null = isTestBatchModule
+      ? 'module'
+      : isTestBatchSubscription
+        ? 'subscription'
+        : null;
+    const primarySourceLabel = isTestBatch ? 'Test Batch' : moduleSourceLabel;
+    const subSourceLabel = isTestBatchSubscription ? moduleSourceLabel : null;
+
+    const currentAffairsDate =
+      sourceType === 'current_affairs' && String(row.test_id || '').startsWith('ca-')
+        ? String(row.test_id).slice(3, 13)
+        : null;
+
+    const resultCategory = resolveMarkListResultCategory({
+      assessment_type: row.assessment_type,
+      mock_test_format: row.mock_test_format,
+      source_type: sourceType,
+    });
+    const isPreviousPaper = sourceType === 'pyq' || resultCategory === 'previous_paper';
+    const isMockTest = resultCategory === 'mock_test' && sourceType !== 'test_batch';
     const testCategory: MockTestSubCategory | null = isMockTest ? resolveMockTestSubCategory(row) : null;
-    const testCategoryLabel: string | null = testCategory ? formatMockTestSubCategoryLabel(testCategory) : null;
+    const testCategoryLabel: string | null =
+      isTestBatchModule
+        ? 'Test Batch Exam'
+        : isTestBatchSubscription
+          ? moduleSourceLabel
+          : sourceType === 'current_affairs'
+            ? 'Daily Current Affairs Quiz'
+            : testCategory
+              ? formatMockTestSubCategoryLabel(testCategory)
+              : null;
 
     const groupInfo = formatGroupLabel(row.group_id || row.mt_tnpsc_group, row.category);
     const subjectLabel = isPreviousPaper
       ? String(row.pyp_subjects || row.subject || 'Previous Year Paper').trim()
-      : formatSubjectLabel(row.subject_id, row.subject || row.mt_subject);
+      : sourceType === 'current_affairs'
+        ? 'Current Affairs'
+        : formatSubjectLabel(row.subject_id, row.subject || row.mt_subject);
     const totalQ = Number(row.total_questions || 0);
     const attemptedQ = Number(row.attempted_questions || 0);
     const correctA = Number(row.correct_answers || 0);
@@ -632,19 +843,25 @@ export async function getStudentMarkList(studentId: number, filters: MarkListFil
       row.unanswered_questions !== undefined && row.unanswered_questions !== null
         ? Number(row.unanswered_questions)
         : Math.max(0, totalQ - attemptedQ);
+    const unansweredECount = Number(row.unanswered_e_count || 0);
+    const droppedCount = Number(row.dropped_count || 0);
+    const multiAnswerCount = Number(row.multi_answer_count || 0);
     const marksObtained = Math.round(parseFloat(row.score ?? 0) * 100) / 100;
     const maxMarks = Math.round(parseFloat(row.max_score ?? totalQ) * 100) / 100;
     const percentage =
       maxMarks > 0 ? Math.round((marksObtained / maxMarks) * 1000) / 10 : Math.round(parseFloat(row.percentage ?? 0) * 10) / 10;
     const accuracy = calculateSafePercentage(correctA, attemptedQ);
     const configuredNegPerWrong = isMockTest && row.mt_negative_marking != null ? Number(row.mt_negative_marking) : 0;
+    const storedNegMarks = row.negative_marks != null ? Number(row.negative_marks) : 0;
     const expectedPositiveMarks = maxMarks > 0 && totalQ > 0 ? (correctA * maxMarks) / totalQ : correctA;
     const negativeMarks =
-      configuredNegPerWrong > 0 && incorrectA > 0
-        ? Math.round(incorrectA * configuredNegPerWrong * 100) / 100
-        : expectedPositiveMarks > marksObtained
-          ? Math.round((expectedPositiveMarks - marksObtained) * 100) / 100
-          : 0;
+      storedNegMarks > 0
+        ? Math.round(storedNegMarks * 100) / 100
+        : configuredNegPerWrong > 0 && incorrectA > 0
+          ? Math.round(incorrectA * configuredNegPerWrong * 100) / 100
+          : expectedPositiveMarks > marksObtained
+            ? Math.round((expectedPositiveMarks - marksObtained) * 100) / 100
+            : 0;
 
     const storedAward = String(row.award_type || '').toUpperCase().trim();
     const awardType: AwardType =
@@ -662,7 +879,7 @@ export async function getStudentMarkList(studentId: number, filters: MarkListFil
 
     const testKey = String(row.resolved_test_key || '');
     const rankInfo = rankMap.get(testKey) || null;
-    const examYear = isPreviousPaper ? extractExamYear(row.test_title, row.pyp_year) : null;
+    const examYear = isPreviousPaper ? extractExamYear(row.test_title, row.pyq_year ?? row.pyp_year) : null;
     const resolvedStandardId =
       row.standard_id != null ? Number(row.standard_id) : parseLeadingInt(row.mt_standard);
     const resolvedUnitId =
@@ -680,6 +897,15 @@ export async function getStudentMarkList(studentId: number, filters: MarkListFil
       testKey,
       testTitle: String(row.test_title || row.lesson_title || 'Assessment'),
       resultCategory,
+      sourceType,
+      sourceLabel: primarySourceLabel,
+      sourceShortLabel: primarySourceLabel,
+      moduleSourceLabel,
+      subSourceLabel,
+      isTestBatch,
+      testBatchOrigin,
+      currentAffairsDate,
+      batchId: row.batch_id || null,
       testCategory,
       testCategoryLabel,
       assessmentType: String(row.assessment_type || (isMockTest ? 'mock_test' : 'lesson_quiz')),
@@ -699,6 +925,9 @@ export async function getStudentMarkList(studentId: number, filters: MarkListFil
       correctAnswers: correctA,
       incorrectAnswers: incorrectA,
       unansweredQuestions: unansweredQ,
+      unansweredECount,
+      droppedCount,
+      multiAnswerCount,
       marksObtained,
       maxMarks,
       negativeMarks,
@@ -748,11 +977,34 @@ export async function getStudentMarkList(studentId: number, filters: MarkListFil
     ).entries()
   ).map(([id, label]) => ({ id, label }));
 
-  // Apply active filters
+  // Normalize filter key across UI chips & legacy params
+  const resolvedSourceFilter =
+    filterSourceType === 'previous_paper' || filterSourceType === 'previous_papers' || filterSourceType === 'pyq'
+      ? 'pyq'
+      : filterSourceType === 'mcq_practice' || filterSourceType === 'samacheer'
+        ? 'samacheer'
+        : filterSourceType === 'mock_tests' || filterSourceType === 'mock_test'
+          ? 'mock_test'
+          : filterSourceType === 'current_affairs'
+            ? 'current_affairs'
+            : filterSourceType === 'test_batch' || filterSourceType === 'test_batches'
+              ? 'test_batch'
+              : 'all';
+
+  // Apply active filters (each attempt matches once; zero double-counting)
   const filteredAttempts = normalizedAttempts.filter((item) => {
-    if (filterCategory === 'mcq_practice' && item.resultCategory !== 'mcq_practice') return false;
-    if (filterCategory === 'previous_paper' && item.resultCategory !== 'previous_paper') return false;
-    if (filterCategory === 'mock_test' && item.resultCategory !== 'mock_test') return false;
+    if (resolvedSourceFilter !== 'all') {
+      if (resolvedSourceFilter === 'test_batch') {
+        if (!item.isTestBatch) return false;
+      } else if (item.sourceType !== resolvedSourceFilter) {
+        return false;
+      }
+    }
+    if (filterCategory === 'mcq_practice' && item.sourceType !== 'samacheer') return false;
+    if (filterCategory === 'previous_paper' && item.sourceType !== 'pyq') return false;
+    if (filterCategory === 'mock_test' && item.sourceType !== 'mock_test') return false;
+    if (filterCategory === 'current_affairs' && item.sourceType !== 'current_affairs') return false;
+    if (filterCategory === 'test_batch' && !item.isTestBatch) return false;
     if (filterTestCategory !== 'all') {
       if (item.resultCategory !== 'mock_test' || item.testCategory !== filterTestCategory) return false;
     }
@@ -764,70 +1016,114 @@ export async function getStudentMarkList(studentId: number, filters: MarkListFil
     if (filterUnit !== null && !Number.isNaN(filterUnit) && item.unitId !== filterUnit) return false;
     if (filterLesson && !String(item.lessonTitle || item.testTitle).toLowerCase().includes(filterLesson)) return false;
     if (filterYear !== null && !Number.isNaN(filterYear) && item.examYear !== filterYear) return false;
-    if (filters.from && /^\d{4}-\d{2}-\d{2}$/.test(filters.from) && item.dateIsoIst < filters.from) return false;
-    if (filters.to && /^\d{4}-\d{2}-\d{2}$/.test(filters.to) && item.dateIsoIst > filters.to) return false;
+    if (filters.from && /^\d{4}-\d{2}-\d{2}$/.test(filters.from)) {
+      const matchesFrom =
+        item.dateIsoIst >= filters.from ||
+        Boolean(item.currentAffairsDate && item.currentAffairsDate >= filters.from);
+      if (!matchesFrom) return false;
+    }
+    if (filters.to && /^\d{4}-\d{2}-\d{2}$/.test(filters.to)) {
+      const matchesTo =
+        item.dateIsoIst <= filters.to ||
+        Boolean(item.currentAffairsDate && item.currentAffairsDate <= filters.to);
+      if (!matchesTo) return false;
+    }
     return true;
   });
 
-  // Group attempts by comparable testKey so each test shows Latest Attempt, Best Attempt, and full Attempt History
+  // Group attempts by (sourceType, testKey) sorted strictly latest-first by completedAt
   const groupByTest = (items: typeof filteredAttempts) => {
     const map = new Map<string, typeof filteredAttempts>();
-    for (const it of items) {
-      const key = `${it.resultCategory}::${it.testKey}`;
+    const sortedDesc = [...items].sort(
+      (a, b) =>
+        new Date(b.completedAt).getTime() - new Date(a.completedAt).getTime() || b.id - a.id
+    );
+    for (const it of sortedDesc) {
+      const key = `${it.sourceType}::${it.testKey}`;
       const list = map.get(key) || [];
       list.push(it);
       map.set(key, list);
     }
 
-    return Array.from(map.values()).map((attempts) => {
-      // attempts are already sorted newest-first (completed_at DESC)
-      const latestAttempt = attempts[0];
-      const firstAttempt = attempts[attempts.length - 1];
-      let bestAttempt = attempts[0];
-      for (const a of attempts) {
-        if (
-          a.percentage > bestAttempt.percentage ||
-          (a.percentage === bestAttempt.percentage && a.marksObtained > bestAttempt.marksObtained)
-        ) {
-          bestAttempt = a;
+    return Array.from(map.values())
+      .map((rawAttempts) => {
+        // Normalize sequential attempt numbers chronologically (1..N) so repeated attempts
+        // including Current Affairs on the same date/set display accurate Attempt #1, #2, ...
+        const asc = [...rawAttempts].sort(
+          (a, b) =>
+            new Date(a.completedAt).getTime() - new Date(b.completedAt).getTime() || a.id - b.id
+        );
+        const numberedAsc = asc.map((att, idx) => ({
+          ...att,
+          attemptNumber: idx + 1,
+        }));
+        const attempts = numberedAsc.slice().reverse();
+        const latestAttempt = attempts[0];
+        const firstAttempt = numberedAsc[0];
+        let bestAttempt = attempts[0];
+        for (const a of attempts) {
+          if (
+            a.percentage > bestAttempt.percentage ||
+            (a.percentage === bestAttempt.percentage && a.marksObtained > bestAttempt.marksObtained)
+          ) {
+            bestAttempt = a;
+          }
         }
-      }
-      return {
-        testKey: latestAttempt.testKey,
-        testId: latestAttempt.testId,
-        testTitle: latestAttempt.testTitle,
-        resultCategory: latestAttempt.resultCategory,
-        testCategory: latestAttempt.testCategory,
-        testCategoryLabel: latestAttempt.testCategoryLabel,
-        groupId: latestAttempt.groupId,
-        groupLabel: latestAttempt.groupLabel,
-        subjectId: latestAttempt.subjectId,
-        subjectLabel: latestAttempt.subjectLabel,
-        standardId: latestAttempt.standardId,
-        unitId: latestAttempt.unitId,
-        lessonId: latestAttempt.lessonId,
-        lessonTitle: latestAttempt.lessonTitle,
-        examName: latestAttempt.examName,
-        examYear: latestAttempt.examYear,
-        totalAttempts: attempts.length,
-        firstAttemptDate: firstAttempt.date,
-        latestAttempt,
-        bestAttempt,
-        rank: latestAttempt.rank,
-        totalParticipants: latestAttempt.totalParticipants,
-        percentile: latestAttempt.percentile,
-        attempts,
-      };
-    });
+        return {
+          testKey: latestAttempt.testKey,
+          testId: latestAttempt.testId,
+          testTitle: latestAttempt.testTitle,
+          resultCategory: latestAttempt.resultCategory,
+          sourceType: latestAttempt.sourceType,
+          sourceLabel: latestAttempt.sourceLabel,
+          sourceShortLabel: latestAttempt.sourceShortLabel,
+          moduleSourceLabel: latestAttempt.moduleSourceLabel,
+          subSourceLabel: latestAttempt.subSourceLabel,
+          isTestBatch: latestAttempt.isTestBatch,
+          testBatchOrigin: latestAttempt.testBatchOrigin,
+          currentAffairsDate: latestAttempt.currentAffairsDate,
+          batchId: latestAttempt.batchId,
+          testCategory: latestAttempt.testCategory,
+          testCategoryLabel: latestAttempt.testCategoryLabel,
+          groupId: latestAttempt.groupId,
+          groupLabel: latestAttempt.groupLabel,
+          subjectId: latestAttempt.subjectId,
+          subjectLabel: latestAttempt.subjectLabel,
+          standardId: latestAttempt.standardId,
+          unitId: latestAttempt.unitId,
+          lessonId: latestAttempt.lessonId,
+          lessonTitle: latestAttempt.lessonTitle,
+          examName: latestAttempt.examName,
+          examYear: latestAttempt.examYear,
+          totalAttempts: attempts.length,
+          firstAttemptDate: firstAttempt.date,
+          latestAttempt,
+          bestAttempt,
+          rank: latestAttempt.rank,
+          totalParticipants: latestAttempt.totalParticipants,
+          percentile: latestAttempt.percentile,
+          attempts,
+        };
+      })
+      .sort(
+        (a, b) =>
+          new Date(b.latestAttempt.completedAt).getTime() - new Date(a.latestAttempt.completedAt).getTime() ||
+          b.latestAttempt.id - a.latestAttempt.id
+      );
   };
 
-  const mcqAttempts = filteredAttempts.filter((a) => a.resultCategory === 'mcq_practice');
-  const previousPaperAttempts = filteredAttempts.filter((a) => a.resultCategory === 'previous_paper');
-  const mockTestAttempts = filteredAttempts.filter((a) => a.resultCategory === 'mock_test');
+  const mcqAttempts = filteredAttempts.filter((a) => a.sourceType === 'samacheer');
+  const previousPaperAttempts = filteredAttempts.filter((a) => a.sourceType === 'pyq');
+  const mockTestAttempts = filteredAttempts.filter((a) => a.sourceType === 'mock_test');
+  const currentAffairsAttempts = filteredAttempts.filter((a) => a.sourceType === 'current_affairs');
+  const testBatchAttempts = filteredAttempts.filter((a) => a.isTestBatch);
 
+  const allResults = groupByTest(filteredAttempts);
   const mcqPracticeResults = groupByTest(mcqAttempts);
   const previousPaperResults = groupByTest(previousPaperAttempts);
   const mockTestResults = groupByTest(mockTestAttempts);
+  const currentAffairsResults = groupByTest(currentAffairsAttempts);
+  const testBatchResults = groupByTest(testBatchAttempts);
 
   // Summary statistics across the student's filtered completed results
   let totalQuestionsAttempted = 0;
@@ -851,14 +1147,46 @@ export async function getStudentMarkList(studentId: number, filters: MarkListFil
   const overallAccuracy = calculateSafePercentage(totalCorrect, totalQuestionsAttempted);
   const totalAwardsEarned = goldCount + platinumCount + silverCount;
 
+  // Overall First/Best/Latest averages across all 5 sources (each attempt counted strictly once)
+  const overallAvgStats = computeGroupedAttemptAverages(
+    filteredAttempts.map((a) => ({
+      id: a.id,
+      testKey: a.testKey,
+      sourceType: a.sourceType,
+      percentage: a.percentage,
+      attemptedQuestions: a.attemptedQuestions,
+      correctAnswers: a.correctAnswers,
+      completedAt: a.completedAt,
+      isTestBatch: a.isTestBatch,
+    }))
+  );
+
+  // Explicit 5-source comparison table built across all normalized attempts (no double-counting in Overall)
+  const sourceComparison = buildFiveSourceComparison(
+    normalizedAttempts.map((a) => ({
+      id: a.id,
+      testKey: a.testKey,
+      sourceType: a.sourceType,
+      percentage: a.percentage,
+      attemptedQuestions: a.attemptedQuestions,
+      correctAnswers: a.correctAnswers,
+      completedAt: a.completedAt,
+      isTestBatch: a.isTestBatch,
+    }))
+  );
+
   return {
     summary: {
       totalTestsCompleted: filteredAttempts.length,
-      uniqueTestsCompleted: mcqPracticeResults.length + previousPaperResults.length + mockTestResults.length,
+      uniqueTestsCompleted: allResults.length,
       totalQuestionsAttempted,
       overallMarksObtained: Math.round(overallMarksObtained * 100) / 100,
       overallMaxMarks: Math.round(overallMaxMarks * 100) / 100,
       overallAccuracy,
+      firstAttemptAverage: overallAvgStats.firstAttemptAverage,
+      bestAttemptAverage: overallAvgStats.bestAttemptAverage,
+      latestAttemptAverage: overallAvgStats.latestAttemptAverage,
+      overallImprovement: overallAvgStats.improvement,
       totalAwardsEarned,
       goldCount,
       platinumCount,
@@ -866,12 +1194,26 @@ export async function getStudentMarkList(studentId: number, filters: MarkListFil
       mcqPracticeCount: mcqPracticeResults.length,
       previousPapersCount: previousPaperResults.length,
       mockTestsCount: mockTestResults.length,
+      currentAffairsCount: currentAffairsResults.length,
+      testBatchCount: testBatchResults.length,
+      samacheerCount: normalizedAttempts.filter((a) => a.sourceType === 'samacheer').length,
+      pyqCount: normalizedAttempts.filter((a) => a.sourceType === 'pyq').length,
     },
     counts: {
       all: normalizedAttempts.length,
-      mcq_practice: normalizedAttempts.filter((a) => a.resultCategory === 'mcq_practice').length,
-      previous_paper: normalizedAttempts.filter((a) => a.resultCategory === 'previous_paper').length,
-      mock_test: normalizedAttempts.filter((a) => a.resultCategory === 'mock_test').length,
+      mcq_practice: normalizedAttempts.filter((a) => a.sourceType === 'samacheer').length,
+      current_affairs: normalizedAttempts.filter((a) => a.sourceType === 'current_affairs').length,
+      previous_paper: normalizedAttempts.filter((a) => a.sourceType === 'pyq').length,
+      mock_test: normalizedAttempts.filter((a) => a.sourceType === 'mock_test').length,
+      test_batch: normalizedAttempts.filter((a) => a.isTestBatch).length,
+    },
+    sourceCounts: {
+      all: normalizedAttempts.length,
+      samacheer: normalizedAttempts.filter((a) => a.sourceType === 'samacheer').length,
+      current_affairs: normalizedAttempts.filter((a) => a.sourceType === 'current_affairs').length,
+      test_batch: normalizedAttempts.filter((a) => a.isTestBatch).length,
+      mock_test: normalizedAttempts.filter((a) => a.sourceType === 'mock_test').length,
+      pyq: normalizedAttempts.filter((a) => a.sourceType === 'pyq').length,
     },
     availableFilters: {
       groups: availableGroups,
@@ -882,20 +1224,102 @@ export async function getStudentMarkList(studentId: number, filters: MarkListFil
       years: availableYears,
       testCategories: availableTestCategories,
     },
+    sourceComparison,
+    allResults,
     mcqPracticeResults,
     previousPaperResults,
     mockTestResults,
+    currentAffairsResults,
+    testBatchResults,
     // Backward-compatible scorecards array
     scorecards: filteredAttempts.slice(0, 100),
   };
 }
 
 export async function getStudentScorecardDetail(studentId: number, attemptId: number) {
+  await ensureUnifiedAnalyticsSchema();
+  const awardSettings = await getAwardSettings();
+
+  // Support historical Current Affairs attempts keyed by negative id (-current_affairs_attempts.id)
+  if (attemptId < 0) {
+    const caRows = await fetchUnmirroredCurrentAffairsAttempts(studentId);
+    const match = caRows.find((r) => r.id === attemptId);
+    if (!match) return null;
+    const evaluated = evaluateTnpscQuestionResponses(match.questionResponses, { marksPerQuestion: 1, negativePerWrong: 0 });
+    const awardType = resolveAwardForPercentage(match.percentage, awardSettings);
+    const completedAt = match.completedAt;
+    const dateFormatted = new Date(completedAt).toLocaleDateString('en-IN', {
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+    });
+    return {
+      id: match.id,
+      testId: match.testId,
+      testName: match.testTitle,
+      assessmentType: 'current_affairs',
+      sourceType: 'current_affairs' as AssessmentSourceType,
+      sourceLabel: 'Current Affairs',
+      category: 'subject_practice' as MarkListCategory,
+      groupTag: 'CURRENT AFFAIRS',
+      totalQuestions: match.totalQuestions,
+      attemptedQuestions: match.attemptedQuestions,
+      correctAnswers: match.correctAnswers,
+      incorrectAnswers: match.incorrectAnswers,
+      unansweredQuestions: match.unansweredQuestions,
+      marksObtained: match.score,
+      maxMarks: match.maxScore,
+      percentage: match.percentage,
+      timeSpentSeconds: match.timeSpentSeconds,
+      date: dateFormatted,
+      completedAt,
+      status: (match.percentage >= 80 ? 'excellent' : match.percentage >= 50 ? 'passed' : 'needs_practice') as
+        | 'excellent'
+        | 'passed'
+        | 'needs_practice',
+      attemptNumber: 1,
+      resultCategory: 'mcq_practice' as MarkListResultCategory,
+      testCategory: null,
+      testCategoryLabel: 'Daily Current Affairs Quiz',
+      negativeMarks: 0,
+      groupId: 'group1',
+      groupLabel: 'TNPSC Group 1',
+      subjectLabel: 'Current Affairs',
+      standardId: null,
+      unitId: null,
+      lessonTitle: match.testTitle,
+      examYear: null,
+      batchId: null,
+      awardType,
+      grade: null,
+      rank: null,
+      totalParticipants: null,
+      percentile: null,
+      accuracyPercentage: calculateSafePercentage(match.correctAnswers, match.attemptedQuestions),
+      breakdown: {
+        totalQuestions: match.totalQuestions,
+        correct: match.correctAnswers,
+        wrong: match.incorrectAnswers,
+        skippedBlank: match.unansweredQuestions,
+        optionE: evaluated.optionECount,
+        skippedOrE: match.unansweredQuestions + evaluated.optionECount,
+        dropped: evaluated.droppedCount,
+        multiAnswer: evaluated.multiAnswerCount,
+        negativeMarks: 0,
+      },
+      subjectPerformance: match.subjectBreakdown,
+      topicPerformance: match.topicBreakdown,
+      questionResponses: evaluated.responses,
+    };
+  }
+
   const res = await pool.query(
     `SELECT
        a.id, a.test_id,
        COALESCE(NULLIF(TRIM(a.test_key), ''), COALESCE(NULLIF(TRIM(a.test_id), ''), LOWER(TRIM(a.test_title)))) AS resolved_test_key,
-       a.test_title, a.category, a.subject, a.assessment_type, a.mock_test_format, a.attempt_number,
+       a.test_title, a.category, a.subject, a.assessment_type, a.source_type, a.batch_id, a.pyq_year,
+       a.negative_marks, a.unanswered_e_count, a.dropped_count, a.multi_answer_count,
+       a.mock_test_format, a.attempt_number,
        a.total_questions, a.attempted_questions, a.correct_answers, a.incorrect_answers, a.unanswered_questions,
        a.score, a.max_score, a.percentage, a.time_spent_seconds,
        a.group_id, a.subject_id, a.standard_id, a.unit_id, a.lesson_id, a.lesson_title, a.grade, a.award_type,
@@ -917,7 +1341,6 @@ export async function getStudentScorecardDetail(studentId: number, attemptId: nu
   if (res.rows.length === 0) return null;
   const row = res.rows[0];
   const base = formatScorecardRow(row);
-  const awardSettings = await getAwardSettings();
   const storedAward = String(row.award_type || '').toUpperCase().trim();
   const awardType: AwardType =
     storedAward === 'GOLD' || storedAward === 'PLATINUM' || storedAward === 'SILVER' || storedAward === 'NONE'
@@ -927,46 +1350,101 @@ export async function getStudentScorecardDetail(studentId: number, attemptId: nu
   const testKey = String(row.resolved_test_key || '');
   const rankMap = await computeRankMapForTestKeys(studentId, [testKey]);
   const rankInfo = rankMap.get(testKey) || null;
-  const resultCategory = resolveMarkListResultCategory(row);
-  const isPreviousPaper = resultCategory === 'previous_paper';
+  const sourceType = normalizeAssessmentSourceType({
+    sourceType: row.source_type,
+    assessmentType: row.assessment_type,
+    testId: row.test_id,
+    batchId: row.batch_id,
+    pyqYear: row.pyq_year ?? row.pyp_year,
+    category: row.category,
+    testTitle: row.test_title,
+    mockTestFormat: row.mock_test_format,
+  });
+  const sourceBadge = formatSourceBadge(sourceType);
+  const resultCategory = resolveMarkListResultCategory({
+    assessment_type: row.assessment_type,
+    mock_test_format: row.mock_test_format,
+    source_type: sourceType,
+  });
+  const isPreviousPaper = sourceType === 'pyq' || resultCategory === 'previous_paper';
   const isMockTest = resultCategory === 'mock_test';
   const testCategory = isMockTest ? resolveMockTestSubCategory(row) : null;
-  const testCategoryLabel = testCategory ? formatMockTestSubCategoryLabel(testCategory) : null;
+  const testCategoryLabel =
+    sourceType === 'test_batch'
+      ? 'Test Batch Exam'
+      : sourceType === 'current_affairs'
+        ? 'Daily Current Affairs Quiz'
+        : testCategory
+          ? formatMockTestSubCategoryLabel(testCategory)
+          : null;
   const groupInfo = formatGroupLabel(row.group_id || row.mt_tnpsc_group, row.category);
   const marksPerQ = base.totalQuestions > 0 ? Math.round((base.maxMarks / base.totalQuestions) * 100) / 100 : 1;
   const configuredNegPerWrong = isMockTest && row.mt_negative_marking != null ? Number(row.mt_negative_marking) : 0;
+  const storedNegMarks = row.negative_marks != null ? Number(row.negative_marks) : 0;
   const expectedPositiveMarks =
     base.maxMarks > 0 && base.totalQuestions > 0 ? (base.correctAnswers * base.maxMarks) / base.totalQuestions : base.correctAnswers;
   const negativeMarks =
-    configuredNegPerWrong > 0 && base.incorrectAnswers > 0
-      ? Math.round(base.incorrectAnswers * configuredNegPerWrong * 100) / 100
-      : expectedPositiveMarks > base.marksObtained
-        ? Math.round((expectedPositiveMarks - base.marksObtained) * 100) / 100
-        : 0;
+    storedNegMarks > 0
+      ? Math.round(storedNegMarks * 100) / 100
+      : configuredNegPerWrong > 0 && base.incorrectAnswers > 0
+        ? Math.round(base.incorrectAnswers * configuredNegPerWrong * 100) / 100
+        : expectedPositiveMarks > base.marksObtained
+          ? Math.round((expectedPositiveMarks - base.marksObtained) * 100) / 100
+          : 0;
 
   const rawResponses = Array.isArray(row.question_responses) ? row.question_responses : [];
-  const enrichedResponses = rawResponses.map((q: any, idx: number) => {
-    const selectedOption = q?.selectedOption ?? null;
-    const correctAnswer = q?.correctAnswer ?? null;
-    const isUnanswered = selectedOption === null || selectedOption === undefined || Number(selectedOption) < 0;
-    const isCorrect = Boolean(!isUnanswered && q?.isCorrect);
-    return {
-      index: idx + 1,
-      questionId: q?.questionId ?? null,
-      questionText: q?.questionText || `Question ${idx + 1}`,
-      options: Array.isArray(q?.options) ? q.options : [],
-      subject: q?.subject || null,
-      topic: q?.topic || null,
-      selectedOption: isUnanswered ? null : Number(selectedOption),
-      correctAnswer: correctAnswer !== null && correctAnswer !== undefined ? Number(correctAnswer) : null,
-      status: isUnanswered ? 'unanswered' : isCorrect ? 'correct' : 'incorrect',
-      isCorrect,
-      marksAwarded: isCorrect ? marksPerQ : 0,
-    };
+  let enrichedRawResponses = rawResponses;
+
+  // Backfill Current Affairs explanations / options from current_affairs_items when stored JSON lacks them
+  if (sourceType === 'current_affairs' && rawResponses.length > 0) {
+    const missingExplanationIds = rawResponses
+      .map((q: any) => Number(q?.questionId ?? q?.id))
+      .filter((id: number, idx: number) => Number.isInteger(id) && id > 0 && !rawResponses[idx]?.explanation);
+    if (missingExplanationIds.length > 0) {
+      try {
+        const caItemsRes = await pool.query(
+          `SELECT id, question_text, options, explanation
+           FROM current_affairs_items
+           WHERE id = ANY($1::int[])`,
+          [missingExplanationIds]
+        );
+        const byId = new Map<number, any>(caItemsRes.rows.map((r) => [Number(r.id), r]));
+        enrichedRawResponses = rawResponses.map((q: any) => {
+          const item = byId.get(Number(q?.questionId ?? q?.id));
+          if (!item) return q;
+          return {
+            ...q,
+            questionText: q?.questionText || item.question_text,
+            options: Array.isArray(q?.options) && q.options.length > 0 ? q.options : item.options,
+            explanation: q?.explanation || item.explanation || null,
+          };
+        });
+      } catch {
+        // Safe fallback if current_affairs_items is unavailable
+      }
+    }
+  }
+
+  const evaluated = evaluateTnpscQuestionResponses(enrichedRawResponses, {
+    marksPerQuestion: marksPerQ,
+    negativePerWrong:
+      configuredNegPerWrong > 0
+        ? configuredNegPerWrong
+        : base.incorrectAnswers > 0 && negativeMarks > 0
+          ? negativeMarks / base.incorrectAnswers
+          : 0,
   });
+  const optionECount = Math.max(Number(row.unanswered_e_count || 0), evaluated.optionECount);
+  const droppedCount = Math.max(Number(row.dropped_count || 0), evaluated.droppedCount);
+  const multiAnswerCount = Math.max(Number(row.multi_answer_count || 0), evaluated.multiAnswerCount);
+  const skippedBlank =
+    rawResponses.length > 0 ? evaluated.skippedBlankCount : Math.max(0, base.unansweredQuestions - optionECount);
 
   return {
     ...base,
+    sourceType,
+    sourceLabel: sourceBadge.label,
+    batchId: row.batch_id || null,
     attemptNumber: Number(row.attempt_number || 1),
     resultCategory,
     testCategory,
@@ -976,20 +1454,33 @@ export async function getStudentScorecardDetail(studentId: number, attemptId: nu
     groupLabel: groupInfo.label,
     subjectLabel: isPreviousPaper
       ? String(row.pyp_subjects || row.subject || 'Previous Year Paper').trim()
-      : formatSubjectLabel(row.subject_id, row.subject || row.mt_subject),
+      : sourceType === 'current_affairs'
+        ? 'Current Affairs'
+        : formatSubjectLabel(row.subject_id, row.subject || row.mt_subject),
     standardId: row.standard_id != null ? Number(row.standard_id) : parseLeadingInt(row.mt_standard),
     unitId: row.unit_id != null ? Number(row.unit_id) : parseLeadingInt(row.mt_unit),
     lessonTitle: row.lesson_title || row.mt_lesson || null,
-    examYear: isPreviousPaper ? extractExamYear(row.test_title, row.pyp_year) : null,
+    examYear: isPreviousPaper ? extractExamYear(row.test_title, row.pyq_year ?? row.pyp_year) : null,
     awardType,
     grade: row.grade || null,
     rank: rankInfo?.rank ?? null,
     totalParticipants: rankInfo?.totalParticipants ?? null,
     percentile: rankInfo?.percentile ?? null,
     accuracyPercentage: calculateSafePercentage(base.correctAnswers, base.attemptedQuestions),
+    breakdown: {
+      totalQuestions: base.totalQuestions,
+      correct: base.correctAnswers,
+      wrong: base.incorrectAnswers,
+      skippedBlank,
+      optionE: optionECount,
+      skippedOrE: skippedBlank + optionECount,
+      dropped: droppedCount,
+      multiAnswer: multiAnswerCount,
+      negativeMarks,
+    },
     subjectPerformance: Array.isArray(row.subject_breakdown) ? row.subject_breakdown : [],
     topicPerformance: Array.isArray(row.topic_breakdown) ? row.topic_breakdown : [],
-    questionResponses: enrichedResponses,
+    questionResponses: evaluated.responses,
   };
 }
 

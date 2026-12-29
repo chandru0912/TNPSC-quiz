@@ -65,6 +65,7 @@ import { MockTestMcqGenerator } from '../components/admin/MockTestMcqGenerator'
 import { AdminHelpCenterPanel } from '../components/admin/AdminHelpCenterPanel'
 import { AdminNotificationWidget } from '../components/admin/AdminNotificationWidget'
 import { PreviousYearPapersManager } from '../components/admin/PreviousYearPapersManager'
+import { TestBatchManager } from '../components/admin/TestBatchManager'
 import { CurrentAffairsManager } from '../components/admin/CurrentAffairsManager'
 import { PreviousPaperAiPdfGenerator } from '../components/admin/PreviousPaperAiPdfGenerator'
 import { GradeAndProgressSettings } from '../components/admin/GradeAndProgressSettings'
@@ -231,6 +232,7 @@ const Admin = () => {
   const isLessonMappings = rawPath === '/admin/lesson-mappings'
   const isMockTests = rawPath === '/admin/mock-tests'
   const isMockTestGenerator = rawPath === '/admin/mock-test-generator'
+  const isTestBatches = rawPath === '/admin/test-batches'
   const isPreviousYearPapers = rawPath === '/admin/previous-year-papers'
   const isCurrentAffairs = rawPath === '/admin/current-affairs'
   const isHelpCenter = rawPath === '/admin/help-center'
@@ -251,6 +253,7 @@ const Admin = () => {
   const resolvedSection: AdminSectionType =
     isStudyMaterialsManagement ? 'study-materials-management' :
     isLessonMappings ? 'lesson-mappings' :
+    isTestBatches ? 'test-batches' :
     isPreviousYearPapers ? 'previous-year-papers' :
     isCurrentAffairs ? 'current-affairs' :
     isHelpCenter ? 'help-center' :
@@ -4851,7 +4854,7 @@ const Admin = () => {
         />
 
         <div className="admin-enterprise-body-content">
-          <div className={`admin-page ${(isQuestions || isTextbooks || isNotes || isStudyMaterialsManagement || isMockTests || isMockTestGenerator || isPreviousYearPapers || isCurrentAffairs || isHelpCenter || isGdrive || isClaude || isAiAgentWorkflow || isAiAspirantOrbit || isEliteMcqSkill) ? 'is-content-page' : ''}`}>
+          <div className={`admin-page ${(isQuestions || isTextbooks || isNotes || isStudyMaterialsManagement || isMockTests || isMockTestGenerator || isTestBatches || isPreviousYearPapers || isCurrentAffairs || isHelpCenter || isGdrive || isClaude || isAiAgentWorkflow || isAiAspirantOrbit || isEliteMcqSkill) ? 'is-content-page' : ''}`}>
             <div className="admin-container">
         {/* Toast Notification */}
         {actionMessage && (
@@ -5050,13 +5053,13 @@ const Admin = () => {
         )}
 
         {/* 5. Header for Content Management & Integration Pages (Zero Horizontal Tabs) */}
-        {(isQuestions || isTextbooks || isNotes || isStudyMaterialsManagement || isMockTests || isMockTestGenerator || isPreviousYearPapers || isCurrentAffairs || isGdrive || isClaude || isAiAgentWorkflow || isEliteMcqSkill) && (
+        {(isQuestions || isTextbooks || isNotes || isStudyMaterialsManagement || isMockTests || isMockTestGenerator || isTestBatches || isPreviousYearPapers || isCurrentAffairs || isGdrive || isClaude || isAiAgentWorkflow || isEliteMcqSkill) && (
           <div className="admin-header">
             <div className="admin-header-main">
               <div className="admin-badge-row">
                 <span className="admin-badge">
                   <Sparkles size={13} />
-                  {isQuestions ? 'Question Bank' : isTextbooks ? 'Textbook Management' : isNotes ? 'Study Notes' : isStudyMaterialsManagement ? 'Study Materials Management' : isPreviousYearPapers ? 'Previous Year Papers Management' : isCurrentAffairs ? 'Daily Current Affairs' : isMockTestGenerator ? 'Mock Test MCQ Generator' : isMockTests ? 'Mock Test Management' : isGdrive ? 'Google Drive' : isEliteMcqSkill ? 'TNPSC Elite MCQ Skill' : 'AI Provider Hub'}
+                  {isQuestions ? 'Question Bank' : isTextbooks ? 'Textbook Management' : isNotes ? 'Study Notes' : isStudyMaterialsManagement ? 'Study Materials Management' : isTestBatches ? 'Test Batch Management' : isPreviousYearPapers ? 'Previous Year Papers Management' : isCurrentAffairs ? 'Daily Current Affairs' : isMockTestGenerator ? 'Mock Test MCQ Generator' : isMockTests ? 'Mock Test Management' : isGdrive ? 'Google Drive' : isEliteMcqSkill ? 'TNPSC Elite MCQ Skill' : 'AI Provider Hub'}
                 </span>
                 <span
                   className="admin-user-pill admin-db-pill"
@@ -5120,6 +5123,7 @@ const Admin = () => {
                 {isStudyMaterialsManagement && 'Study Materials Management'}
                 {isMockTests && 'Mock Test Management'}
                 {isMockTestGenerator && 'Mock Test MCQ Generator'}
+                {isTestBatches && 'Test Batch Management'}
                 {isPreviousYearPapers && 'Previous Year Papers Management'}
                 {isCurrentAffairs && 'Daily Current Affairs Management'}
                 {isGdrive && 'Google Drive PDF Materials'}
@@ -5135,6 +5139,7 @@ const Admin = () => {
                 {isStudyMaterialsManagement && 'Manage syllabus hierarchy dynamically across Exam, Subject, Standard (6th–12th), Units, Lessons, Topics, and Study Notes.'}
                 {isMockTests && 'Create, configure, schedule, and publish full-length TNPSC Mock Tests using real questions from the Question Bank.'}
                 {isMockTestGenerator && 'Generate Lesson-wise, Unit-wise, and Full-length (6th–12th Standard) Mock Tests from the existing Question Bank with staging review and publishing.'}
+                {isTestBatches && 'Create, edit, import JSON question sets, and publish curated TNPSC Test Batches directly to the Student Panel.'}
                 {isPreviousYearPapers && 'Upload official TNPSC previous-year question paper PDFs, extract and verify questions with answer keys, and publish online examinations.'}
                 {isCurrentAffairs && 'Add TNPSC Current Affairs date by date. Today rolls forward automatically in India time and every previous date remains in the archive.'}
                 {isGdrive && 'Connect your personal Google Drive account to store and stream official PDF textbooks and study materials with zero serverless size limits.'}
@@ -7086,6 +7091,15 @@ const Admin = () => {
           <div className="admin-mock-tests-mgmt-section" style={{ width: '100%' }}>
             <ErrorBoundary key="mtmg" compact fallbackTitle="Mock Test MCQ Generator failed to render">
               <MockTestMcqGenerator token={token} onPublishedCountChange={setPublishedMockTestsCount} />
+            </ErrorBoundary>
+          </div>
+        )}
+
+        {/* Test Batch Management Module */}
+        {isTestBatches && (
+          <div className="admin-mock-tests-mgmt-section" style={{ width: '100%' }}>
+            <ErrorBoundary key="tbm" compact fallbackTitle="Test Batch Management failed to render">
+              <TestBatchManager token={token} />
             </ErrorBoundary>
           </div>
         )}

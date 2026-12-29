@@ -23,6 +23,8 @@ import {
   saveSessionAnswer,
   submitPaperSession,
   getSessionResult,
+  getPaperPracticeQuestions,
+  checkPaperPracticeAnswer,
 } from '../services/previousPapersService';
 import {
   getAdminPreviousPapersStats,
@@ -815,6 +817,51 @@ router.get('/', async (req: Request, res: Response) => {
   } catch (err: any) {
     console.error('[Previous Papers List Error]:', err);
     return res.status(500).json({ status: 'error', message: err.message || 'Failed to load previous year papers.' });
+  }
+});
+
+// GET /api/previous-papers/:paperId/practice (Practice Mode questions without leaking answers upfront)
+router.get('/:paperId(\\d+)/practice', async (req: Request, res: Response) => {
+  try {
+    const paperId = Number(req.params.paperId);
+    const data = await getPaperPracticeQuestions(paperId);
+    if (!data) {
+      return res.status(404).json({ status: 'error', message: 'Previous year paper not found.' });
+    }
+    return res.status(200).json({ status: 'success', data });
+  } catch (err: any) {
+    console.error('[Previous Paper Practice Load Error]:', err);
+    return res.status(500).json({ status: 'error', message: err.message || 'Failed to load practice set.' });
+  }
+});
+
+// POST /api/previous-papers/:paperId/practice/check (Practice Mode immediate per-question verify)
+router.post('/:paperId(\\d+)/practice/check', async (req: Request, res: Response) => {
+  try {
+    const paperId = Number(req.params.paperId);
+    const questionId = Number(req.body?.questionId);
+    const selectedOption = Number(req.body?.selectedOption);
+    if (
+      !Number.isInteger(questionId) ||
+      questionId <= 0 ||
+      !Number.isInteger(selectedOption) ||
+      selectedOption < 0 ||
+      selectedOption > 3
+    ) {
+      return res.status(400).json({
+        status: 'error',
+        message: 'Valid questionId and selectedOption (0-3) are required.',
+      });
+    }
+
+    const result = await checkPaperPracticeAnswer(paperId, questionId, selectedOption);
+    if (!result) {
+      return res.status(404).json({ status: 'error', message: 'Question not found for this paper.' });
+    }
+    return res.status(200).json({ status: 'success', data: result });
+  } catch (err: any) {
+    console.error('[Previous Paper Practice Check Error]:', err);
+    return res.status(500).json({ status: 'error', message: err.message || 'Failed to check practice answer.' });
   }
 });
 

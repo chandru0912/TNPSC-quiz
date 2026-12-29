@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import pool from '../db';
 import { getStudentSubscriptionStatus } from './subscriptionPlansService';
+import { submitAssessmentAttempt } from './markListService';
 
 export const CURRENT_AFFAIRS_TIME_ZONE = 'Asia/Kolkata';
 export const CURRENT_AFFAIRS_FREE_DAYS = 7;
@@ -931,7 +932,8 @@ export async function getStudentCurrentAffairsMonth(monthInput: unknown, student
 export async function recordCurrentAffairsAttempt(
   dateInput: unknown,
   studentId: number,
-  rawAnswers: unknown
+  rawAnswers: unknown,
+  timeSpentSeconds?: number
 ) {
   const date = normalizeDate(dateInput, 'date');
   const payload = await studentDayPayload(date, studentId);
@@ -943,13 +945,43 @@ export async function recordCurrentAffairsAttempt(
 
   const answers = rawAnswers as Record<string, unknown>;
   let score = 0;
+  let attemptedQuestions = 0;
+  let incorrectAnswers = 0;
   const normalizedAnswers: Record<string, number> = {};
+  const questionResponses: Array<{
+    questionId: number;
+    questionText: string;
+    options: string[];
+    subject: string;
+    topic: string;
+    explanation: string | null;
+    selectedOption: number | null;
+    correctAnswer: number;
+    isCorrect: boolean;
+  }> = [];
+
   for (const item of payload.items) {
-    const answer = Number(answers[String(item.id)]);
-    if (Number.isInteger(answer) && answer >= 0 && answer <= 3) {
-      normalizedAnswers[String(item.id)] = answer;
-      if (answer === item.correctAnswer) score += 1;
+    const rawVal = answers[String(item.id)];
+    const parsed = rawVal !== undefined && rawVal !== null && rawVal !== '' ? Number(rawVal) : NaN;
+    const isAttempted = Number.isInteger(parsed) && parsed >= 0 && parsed <= 3;
+    const isCorrect = isAttempted && parsed === item.correctAnswer;
+    if (isAttempted) {
+      normalizedAnswers[String(item.id)] = parsed;
+      attemptedQuestions += 1;
+      if (isCorrect) score += 1;
+      else incorrectAnswers += 1;
     }
+    questionResponses.push({
+      questionId: item.id,
+      questionText: item.questionText || `Current Affairs Q${questionResponses.length + 1}`,
+      options: Array.isArray(item.options) ? item.options : [],
+      subject: 'Current Affairs',
+      topic: item.topicLabel || item.topicKey || 'Current Affairs',
+      explanation: item.explanation ? String(item.explanation) : null,
+      selectedOption: isAttempted ? parsed : null,
+      correctAnswer: Number(item.correctAnswer ?? 0),
+      isCorrect,
+    });
   }
 
   const result = await pool.query(
@@ -959,8 +991,41 @@ export async function recordCurrentAffairsAttempt(
     [studentId, payload.day.id, score, payload.items.length, JSON.stringify(normalizedAnswers)]
   );
 
+  const caAttemptId = Number(result.rows[0].id);
+  let unifiedAttemptId: number | null = null;
+  if (payload.items.length > 0 && attemptedQuestions > 0) {
+    try {
+      const outcome = await submitAssessmentAttempt(studentId, {
+        testId: `ca-${date}`,
+        testTitle: payload.day.title || `Daily Current Affairs (${date})`,
+        category: 'current_affairs',
+        subject: 'Current Affairs',
+        assessmentType: 'current_affairs',
+        sourceType: 'current_affairs',
+        submissionToken: `ca_${caAttemptId}`,
+        totalQuestions: payload.items.length,
+        attemptedQuestions,
+        correctAnswers: score,
+        incorrectAnswers,
+        unansweredQuestions: Math.max(0, payload.items.length - attemptedQuestions),
+        score,
+        maxScore: payload.items.length,
+        timeSpentSeconds:
+          timeSpentSeconds !== undefined && Number(timeSpentSeconds) > 0
+            ? Number(timeSpentSeconds)
+            : Math.max(1, attemptedQuestions * 15),
+        responses: questionResponses,
+        mockTestFormat: 'mcq_practice',
+      });
+      if (outcome.attemptId) unifiedAttemptId = outcome.attemptId;
+    } catch (syncErr) {
+      console.error('[CurrentAffairs] Mirror to unified attempts notice:', syncErr);
+    }
+  }
+
   return {
-    id: Number(result.rows[0].id),
+    id: caAttemptId,
+    attemptId: unifiedAttemptId,
     date,
     score,
     totalQuestions: payload.items.length,

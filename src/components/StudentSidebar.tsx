@@ -10,6 +10,7 @@ import {
   GraduationCap,
   Newspaper,
   Archive,
+  Layers,
   Award,
   TrendingUp,
   BarChart3,
@@ -37,12 +38,14 @@ interface StudentSidebarProps {
   isOpenMobile?: boolean;
   onCloseMobile?: () => void;
   streakCount?: number;
+  forceLang?: 'en';
 }
 
-export const StudentSidebar: React.FC<StudentSidebarProps> = ({
+export const StudentSidebar: React.FC<StudentSidebarProps> = React.memo(({
   isOpenMobile = false,
   onCloseMobile,
   streakCount = 5,
+  forceLang = 'en',
 }) => {
   const location = useLocation();
   const navigate = useNavigate();
@@ -227,6 +230,7 @@ export const StudentSidebar: React.FC<StudentSidebarProps> = ({
     { label: 'MCQ Practice', to: '/practice', icon: FileText },
     { label: 'Current Affairs', to: '/current-affairs', icon: Newspaper },
     { label: 'Mock Tests', to: '/mock-tests', icon: GraduationCap },
+    { label: 'Test Batch', to: '/test-batch', icon: Layers },
     { label: 'Previous Year Questions', to: '/previous-papers', icon: Archive },
     { label: 'Performance Analytics', to: '/performance-analytics', icon: BarChart3 },
     { label: 'Mark List', to: '/mark-list', icon: Award },
@@ -268,7 +272,12 @@ export const StudentSidebar: React.FC<StudentSidebarProps> = ({
   const sidebarBody = (
     <div className="student-sidebar-inner">
       {/* 1. Header Branding: Study Hub (TNPSC Premium) */}
-      <div className="student-sidebar-brand">
+      <div
+        className="student-sidebar-brand notranslate"
+        translate="no"
+        data-no-translate="true"
+        lang={forceLang}
+      >
         <Link to="/" className="student-brand-link" onClick={handleLinkClick}>
           <div className="student-brand-mark">
             <OrbitBrandLogo size={24} />
@@ -282,7 +291,10 @@ export const StudentSidebar: React.FC<StudentSidebarProps> = ({
 
       {/* 2. Student Profile Card */}
       <div
-        className="student-sidebar-profile"
+        className="student-sidebar-profile notranslate"
+        translate="no"
+        data-no-translate="true"
+        lang={forceLang}
         title={`${userName} — ${userGroup}`}
       >
         <StudentAvatar
@@ -307,7 +319,13 @@ export const StudentSidebar: React.FC<StudentSidebarProps> = ({
       </div>
 
       {/* 3. Navigation List (Section: LEARNING) */}
-      <nav className="student-sidebar-nav" aria-label="Student Learning Navigation">
+      <nav
+        className="student-sidebar-nav notranslate"
+        aria-label="Student Learning Navigation"
+        translate="no"
+        data-no-translate="true"
+        lang={forceLang}
+      >
         <span className="student-sidebar-nav-label">LEARNING</span>
         <div className="student-sidebar-links-list">
           {navItems.map((item) => {
@@ -483,7 +501,10 @@ export const StudentSidebar: React.FC<StudentSidebarProps> = ({
               <motion.div
                 role="menu"
                 aria-label="Help and Support Submenu"
-                className="student-help-flyout"
+                className="student-help-flyout notranslate"
+                translate="no"
+                data-no-translate="true"
+                lang={forceLang}
                 style={{
                   position: 'fixed',
                   bottom: `${helpFlyoutPos.bottom}px`,
@@ -531,14 +552,25 @@ export const StudentSidebar: React.FC<StudentSidebarProps> = ({
     <>
       {helpFlyoutPortal}
       {/* Desktop Persistent Sidebar (Rendered directly in layout container) */}
-      <aside className="student-desktop-sidebar-pane" aria-label="Student Navigation Sidebar">
+      <aside
+        className="student-desktop-sidebar-pane notranslate"
+        aria-label="Student Navigation Sidebar"
+        translate="no"
+        data-no-translate="true"
+        lang={forceLang}
+      >
         <div className="student-sidebar-glass-card glass">{sidebarBody}</div>
       </aside>
 
       {/* Mobile Drawer with Overlay */}
       <AnimatePresence>
         {isOpenMobile && (
-          <div className="student-sidebar-mobile-root">
+          <div
+            className="student-sidebar-mobile-root notranslate"
+            translate="no"
+            data-no-translate="true"
+            lang={forceLang}
+          >
             <motion.div
               className="student-sidebar-backdrop"
               initial={{ opacity: 0 }}
@@ -548,7 +580,10 @@ export const StudentSidebar: React.FC<StudentSidebarProps> = ({
               onClick={onCloseMobile}
             />
             <motion.aside
-              className="student-sidebar-drawer glass"
+              className="student-sidebar-drawer glass notranslate"
+              translate="no"
+              data-no-translate="true"
+              lang={forceLang}
               initial={{ x: '-100%' }}
               animate={{ x: 0 }}
               exit={{ x: '-100%' }}
@@ -561,7 +596,9 @@ export const StudentSidebar: React.FC<StudentSidebarProps> = ({
       </AnimatePresence>
     </>
   );
-};
+});
+
+StudentSidebar.displayName = 'StudentSidebar';
 
 export default StudentSidebar;
 

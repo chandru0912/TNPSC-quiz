@@ -15,7 +15,12 @@ html {
   scroll-behavior: auto;
   overflow-y: auto;
   overflow-x: hidden;
-  scrollbar-gutter: auto;
+  scrollbar-gutter: stable;
+}
+
+.notranslate,
+[data-no-translate="true"] {
+  unicode-bidi: isolate;
 }
 
 body {

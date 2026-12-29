@@ -29,26 +29,65 @@ function isTranslatableText(text: string): boolean {
   return true
 }
 
-function shouldSkipElement(el: Element | null): boolean {
+const LOCKED_ENGLISH_SELECTOR_CLASSES = [
+  'admin-enterprise-layout',
+  'notranslate',
+  'locked-english-route',
+  'navbar',
+  'student-desktop-sidebar-pane',
+  'student-sidebar-drawer',
+  'student-sidebar-mobile-root',
+  'student-help-flyout',
+] as const
+
+export function isLockedEnglishRoute(pathname: string): boolean {
+  const normalized = pathname.replace(/\/+$/, '') || '/'
+  return normalized === '/' || normalized === '/dashboard'
+}
+
+export const LOCKED_ENGLISH_ROUTE_ATTRS = {
+  lang: 'en',
+  'data-locale': 'en',
+  'data-route-locked': 'true',
+  'data-no-translate': 'true',
+  translate: 'no' as const,
+} as const
+
+export const LockedEnglishRouteRoot: React.FC<{
+  className?: string
+  children: React.ReactNode
+}> = ({ className = '', children }) => (
+  <div
+    {...LOCKED_ENGLISH_ROUTE_ATTRS}
+    className={`locked-english-route notranslate ${className}`.trim()}
+  >
+    {children}
+  </div>
+)
+
+const ATTR_SKIP_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT'])
+
+function isLockedOrSkippedNode(el: Element | null, skipTags: Set<string>): boolean {
   let curr: Element | null = el
   while (curr) {
-    if (SKIP_TAGS.has(curr.tagName)) return true
+    if (skipTags.has(curr.tagName)) return true
+    if (curr.getAttribute('data-route-locked') === 'true') return true
     if (curr.getAttribute('data-no-translate') === 'true') return true
-    if (curr.classList.contains('admin-enterprise-layout')) return true
+    if (curr.getAttribute('translate') === 'no') return true
+    for (const cls of LOCKED_ENGLISH_SELECTOR_CLASSES) {
+      if (curr.classList.contains(cls)) return true
+    }
     curr = curr.parentElement
   }
   return false
 }
 
+function shouldSkipElement(el: Element | null): boolean {
+  return isLockedOrSkippedNode(el, SKIP_TAGS)
+}
+
 function shouldSkipAttrElement(el: Element | null): boolean {
-  let curr: Element | null = el
-  while (curr) {
-    if (curr.tagName === 'SCRIPT' || curr.tagName === 'STYLE' || curr.tagName === 'NOSCRIPT') return true
-    if (curr.getAttribute('data-no-translate') === 'true') return true
-    if (curr.classList.contains('admin-enterprise-layout')) return true
-    curr = curr.parentElement
-  }
-  return false
+  return isLockedOrSkippedNode(el, ATTR_SKIP_TAGS)
 }
 
 /**
@@ -347,8 +386,14 @@ export const WebsiteLanguageScope: React.FC<{ enabled: boolean; children: React.
     }
   }, [enabled, language, retryNonce, location.pathname, location.search, getCachedTranslation, translateTextsBatch])
 
+  const scopeLang = isLockedEnglishRoute(location.pathname)
+    ? 'en'
+    : enabled && language === 'ta'
+      ? 'ta'
+      : 'en'
+
   return (
-    <div ref={scopeRef} className="study-materials-scope" lang={enabled && language === 'ta' ? 'ta' : 'en'}>
+    <div ref={scopeRef} className="study-materials-scope" lang={scopeLang}>
       {children}
     </div>
   )
@@ -357,15 +402,11 @@ export const WebsiteLanguageScope: React.FC<{ enabled: boolean; children: React.
 export const StudyMaterialsLanguageShell: React.FC = () => {
   const location = useLocation()
   const isMainMaterialsPage = location.pathname === '/materials' || location.pathname === '/materials/'
-  // Moonzoro: no translate button on the Home page or the
-  // Dashboard Overview page; keep it on every other page.
-  const isHomePage = location.pathname === '/' || location.pathname === ''
-  const isDashboardOverviewPage =
-    location.pathname === '/dashboard' || location.pathname === '/dashboard/'
-  const hideTranslatorBar = isMainMaterialsPage || isHomePage || isDashboardOverviewPage
+  const lockedEnglish = isLockedEnglishRoute(location.pathname)
+  const hideTranslatorBar = isMainMaterialsPage || lockedEnglish
 
   return (
-    <WebsiteLanguageScope enabled>
+    <WebsiteLanguageScope enabled={!lockedEnglish}>
       {!hideTranslatorBar && <StudyMaterialsTranslatorBar />}
       <Outlet />
     </WebsiteLanguageScope>

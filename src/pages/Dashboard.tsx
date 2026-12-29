@@ -31,6 +31,7 @@ import { CloudAiGeneratorModal } from '../components/CloudAiGeneratorModal'
 import { AwardShieldLogo } from '../components/exam/AchievementAwards'
 import { SubscriptionButton } from '../components/SubscriptionButton'
 import { resolveStudentDisplayName } from '../utils/studentProfile'
+import { LockedEnglishRouteRoot } from '../components/study/StudyMaterialsLanguageShell'
 
 interface DashboardData {
   student: {
@@ -447,7 +448,7 @@ const Dashboard = () => {
   const ringCircumference = 2 * Math.PI * ringRadius
 
   return (
-    <div className="dashboard-shell dashboard-shell-viewport">
+    <LockedEnglishRouteRoot className="dashboard-shell dashboard-shell-viewport">
       <div className="dashboard-content dashboard-content-viewport">
         {/* Header */}
         <motion.header
@@ -467,7 +468,7 @@ const Dashboard = () => {
           </div>
           <div className="dash-header-meta">
             <SubscriptionButton variant="header" />
-            <DateCalendarPopover />
+            <DateCalendarPopover lockedEnglish />
             <div className="dash-chip dash-chip-gold">
               <Flame size={16} />
               <span>{`${data.metrics.currentStreak} day streak`}</span>
@@ -1048,7 +1049,7 @@ const Dashboard = () => {
         token={adminToken}
         initialMode="notes"
       />
-    </div>
+    </LockedEnglishRouteRoot>
   )
 }
 

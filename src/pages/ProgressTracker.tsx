@@ -119,6 +119,49 @@ interface CalendarDay {
   isActive: boolean;
 }
 
+type UnifiedSourceType = 'samacheer' | 'current_affairs' | 'test_batch' | 'mock_test' | 'pyq';
+
+interface SourceBreakdownItem {
+  sourceType: UnifiedSourceType;
+  label: string;
+  shortLabel: string;
+  attemptsCount: number;
+  uniqueTestsCount: number;
+  catalogTotal: number;
+  questionsAttempted: number;
+  correctAnswers: number;
+  incorrectAnswers: number;
+  skippedOrECount: number;
+  droppedCount: number;
+  multiAnswerCount: number;
+  accuracy: number;
+  averagePercentage: number;
+  completionPct: number;
+  streakDays: number;
+  trend: { id: number; index: number; title: string; percentage: number; accuracy: number; date: string }[];
+  recentHistory: {
+    id: number;
+    title: string;
+    attempted: number;
+    correct: number;
+    percentage: number;
+    score: number;
+    maxScore: number;
+    date: string;
+  }[];
+}
+
+interface AccuracyTrendPoint {
+  id: number;
+  index: number;
+  title: string;
+  sourceType: UnifiedSourceType;
+  sourceShortLabel: string;
+  percentage: number;
+  accuracy: number;
+  date: string;
+}
+
 interface ProgressTrackerPayload {
   metrics: {
     totalStudySeconds: number;
@@ -141,6 +184,15 @@ interface ProgressTrackerPayload {
     mockTests: CategoryAccuracyBucket;
   };
   mcqPerformance?: McqPerformanceData;
+  sourceBreakdown?: SourceBreakdownItem[];
+  accuracyTrends?: AccuracyTrendPoint[];
+  sourceTotals?: {
+    totalAttempts: number;
+    totalQuestionsAttempted: number;
+    overallAccuracy: number;
+    averagePercentage: number;
+    activeSourcesCount: number;
+  };
   studyCalendar: CalendarDay[];
   consistency: {
     weeklyConsistencyPct: number;
@@ -196,6 +248,14 @@ const DEFAULT_DATA: ProgressTrackerPayload = {
     byStandard: [],
     byLesson: [],
   },
+  sourceBreakdown: [
+    { sourceType: 'samacheer', label: 'Samacheer MCQs', shortLabel: 'Samacheer', attemptsCount: 0, uniqueTestsCount: 0, catalogTotal: 0, questionsAttempted: 0, correctAnswers: 0, incorrectAnswers: 0, skippedOrECount: 0, droppedCount: 0, multiAnswerCount: 0, accuracy: 0, averagePercentage: 0, completionPct: 0, streakDays: 0, trend: [], recentHistory: [] },
+    { sourceType: 'current_affairs', label: 'Current Affairs', shortLabel: 'Current Affairs', attemptsCount: 0, uniqueTestsCount: 0, catalogTotal: 0, questionsAttempted: 0, correctAnswers: 0, incorrectAnswers: 0, skippedOrECount: 0, droppedCount: 0, multiAnswerCount: 0, accuracy: 0, averagePercentage: 0, completionPct: 0, streakDays: 0, trend: [], recentHistory: [] },
+    { sourceType: 'test_batch', label: 'Test Batch', shortLabel: 'Test Batch', attemptsCount: 0, uniqueTestsCount: 0, catalogTotal: 0, questionsAttempted: 0, correctAnswers: 0, incorrectAnswers: 0, skippedOrECount: 0, droppedCount: 0, multiAnswerCount: 0, accuracy: 0, averagePercentage: 0, completionPct: 0, streakDays: 0, trend: [], recentHistory: [] },
+    { sourceType: 'mock_test', label: 'Mock Tests', shortLabel: 'Mock Tests', attemptsCount: 0, uniqueTestsCount: 0, catalogTotal: 0, questionsAttempted: 0, correctAnswers: 0, incorrectAnswers: 0, skippedOrECount: 0, droppedCount: 0, multiAnswerCount: 0, accuracy: 0, averagePercentage: 0, completionPct: 0, streakDays: 0, trend: [], recentHistory: [] },
+    { sourceType: 'pyq', label: 'Previous Year (PYQ)', shortLabel: 'PYQ', attemptsCount: 0, uniqueTestsCount: 0, catalogTotal: 0, questionsAttempted: 0, correctAnswers: 0, incorrectAnswers: 0, skippedOrECount: 0, droppedCount: 0, multiAnswerCount: 0, accuracy: 0, averagePercentage: 0, completionPct: 0, streakDays: 0, trend: [], recentHistory: [] },
+  ],
+  accuracyTrends: [],
   studyCalendar: [],
   consistency: {
     weeklyConsistencyPct: 0,
@@ -212,6 +272,9 @@ export const ProgressTracker: React.FC = () => {
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [data, setData] = useState<ProgressTrackerPayload>(DEFAULT_DATA);
+  const [sourceFilter, setSourceFilter] = useState<'all' | UnifiedSourceType>('all');
+  const [examFilter, setExamFilter] = useState<string>('all');
+  const [unitFilter, setUnitFilter] = useState<string>('all');
   const [expandedStandard, setExpandedStandard] = useState<number | null>(null);
   const [selectedDay, setSelectedDay] = useState<CalendarDay | null>(null);
 
@@ -224,7 +287,11 @@ export const ProgressTracker: React.FC = () => {
 
       if (!silent) setIsRefreshing(true);
       try {
-        const res = await apiFetch('/api/student/progress-tracker', {
+        const params = new URLSearchParams();
+        if (examFilter !== 'all') params.set('group', examFilter);
+        if (unitFilter !== 'all') params.set('unit', unitFilter);
+        const query = params.toString();
+        const res = await apiFetch(`/api/student/progress-tracker${query ? `?${query}` : ''}`, {
           headers: { Authorization: `Bearer ${token}` },
         });
         const json = await res.json().catch(() => ({}));
@@ -243,7 +310,7 @@ export const ProgressTracker: React.FC = () => {
         if (!silent) setIsRefreshing(false);
       }
     },
-    [token]
+    [token, examFilter, unitFilter]
   );
 
   // Reset state immediately on student change + SSE + 10s fallback polling
@@ -315,6 +382,24 @@ export const ProgressTracker: React.FC = () => {
   }, [token, student?.id, fetchTrackerStats]);
 
   const { metrics, weeklyProgress, standards, units, categoryAccuracy, mcqPerformance, studyCalendar, consistency } = data;
+  const sourceBreakdown = data.sourceBreakdown || DEFAULT_DATA.sourceBreakdown || [];
+  const filteredSources =
+    sourceFilter === 'all' ? sourceBreakdown : sourceBreakdown.filter((s) => s.sourceType === sourceFilter);
+  const sourceLabelByType: Record<UnifiedSourceType, string> = {
+    samacheer: 'Samacheer',
+    current_affairs: 'Current Affairs',
+    test_batch: 'Test Batch',
+    mock_test: 'Mock Tests',
+    pyq: 'PYQ',
+  };
+  const activeTrendPoints =
+    sourceFilter === 'all'
+      ? data.accuracyTrends || []
+      : (sourceBreakdown.find((s) => s.sourceType === sourceFilter)?.trend || []).map((t) => ({
+          ...t,
+          sourceType: sourceFilter,
+          sourceShortLabel: sourceLabelByType[sourceFilter],
+        }));
   const ringRadius = 54;
   const ringCircumference = 2 * Math.PI * ringRadius;
 
@@ -344,15 +429,55 @@ export const ProgressTracker: React.FC = () => {
           </div>
         </div>
 
-        <button
-          type="button"
-          className="tracker-refresh-btn"
-          onClick={() => fetchTrackerStats()}
-          title="Refresh Progress"
-        >
-          <RotateCcw size={16} className={isRefreshing ? 'spinning' : ''} />
-          <span>Refresh</span>
-        </button>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', flexWrap: 'wrap' }}>
+          <select
+            aria-label="Filter progress by exam group"
+            value={examFilter}
+            onChange={(e) => setExamFilter(e.target.value)}
+            style={{
+              padding: '0.5rem 0.75rem',
+              borderRadius: '10px',
+              background: 'rgba(15, 23, 42, 0.75)',
+              border: '1px solid rgba(255, 255, 255, 0.14)',
+              color: '#f8fafc',
+              fontSize: '0.84rem',
+            }}
+          >
+            <option value="all">All Exams</option>
+            <option value="group_1">TNPSC Group 1</option>
+            <option value="group_2_2a">TNPSC Group 2 &amp; 2A</option>
+            <option value="group_4">TNPSC Group 4</option>
+          </select>
+          <select
+            aria-label="Filter progress by unit"
+            value={unitFilter}
+            onChange={(e) => setUnitFilter(e.target.value)}
+            style={{
+              padding: '0.5rem 0.75rem',
+              borderRadius: '10px',
+              background: 'rgba(15, 23, 42, 0.75)',
+              border: '1px solid rgba(255, 255, 255, 0.14)',
+              color: '#f8fafc',
+              fontSize: '0.84rem',
+            }}
+          >
+            <option value="all">All Units (I–X)</option>
+            {['I', 'II', 'III', 'IV', 'V', 'VI', 'VII', 'VIII', 'IX', 'X'].map((roman, idx) => (
+              <option key={roman} value={String(idx + 1)}>
+                Unit {roman}
+              </option>
+            ))}
+          </select>
+          <button
+            type="button"
+            className="tracker-refresh-btn"
+            onClick={() => fetchTrackerStats()}
+            title="Refresh Progress"
+          >
+            <RotateCcw size={16} className={isRefreshing ? 'spinning' : ''} />
+            <span>Refresh</span>
+          </button>
+        </div>
       </motion.div>
 
       {error && (
@@ -527,6 +652,123 @@ export const ProgressTracker: React.FC = () => {
       </div>
 
       {/* 4. Separate Accuracy Analytics (Study Materials, MCQ Practice, Mock Tests) */}
+      <div className="tracker-section-card glass">
+        <div className="tracker-section-head">
+          <div className="tracker-section-head-left">
+            <Target size={20} className="text-gold" />
+            <div>
+              <h2 className="tracker-section-title">Unified Source Coverage &amp; Accuracy</h2>
+              <p className="tracker-section-sub">
+                Completion %, accuracy trends, attempt counts, and streaks across Samacheer MCQs, Current Affairs, Test Batch, Mock Tests, and PYQ
+              </p>
+            </div>
+          </div>
+          <div className="tracker-source-pills" role="tablist" aria-label="Filter progress by source">
+            {[
+              { id: 'all' as const, label: 'All Sources' },
+              { id: 'samacheer' as const, label: 'Samacheer' },
+              { id: 'current_affairs' as const, label: 'Current Affairs' },
+              { id: 'test_batch' as const, label: 'Test Batch' },
+              { id: 'mock_test' as const, label: 'Mock Tests' },
+              { id: 'pyq' as const, label: 'PYQ' },
+            ].map((pill) => (
+              <button
+                key={pill.id}
+                type="button"
+                role="tab"
+                aria-selected={sourceFilter === pill.id}
+                className={`tracker-source-pill ${sourceFilter === pill.id ? 'active' : ''}`}
+                onClick={() => setSourceFilter(pill.id)}
+              >
+                {pill.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {filteredSources.length > 0 && (
+          <div className="tracker-sources-grid" style={{ marginBottom: '1.1rem' }}>
+            {filteredSources.map((src) => {
+              const targetRoute =
+                src.sourceType === 'current_affairs'
+                  ? '/current-affairs'
+                  : src.sourceType === 'test_batch'
+                    ? '/test-batch'
+                    : src.sourceType === 'mock_test'
+                      ? '/mock-tests'
+                      : src.sourceType === 'pyq'
+                        ? '/previous-papers'
+                        : '/practice';
+              return (
+                <div key={src.sourceType} className="tracker-std-item tracker-source-card">
+                  <div className="tracker-std-top">
+                    <span className="tracker-std-name">{src.label}</span>
+                    <span className="tracker-std-pct">{src.accuracy}% Acc</span>
+                  </div>
+                  <div className="tracker-std-bar-bg" title={`Coverage: ${src.completionPct}%`}>
+                    <div className="tracker-std-bar-fill" style={{ width: `${Math.min(100, src.completionPct)}%` }} />
+                  </div>
+                  <div className="tracker-std-meta">
+                    <span>Coverage: {src.completionPct}%</span>
+                    <span>Attempts: {src.attemptsCount}</span>
+                  </div>
+                  <div className="tracker-std-meta" style={{ marginTop: '0.25rem', opacity: 0.85 }}>
+                    <span>
+                      {src.correctAnswers} / {src.questionsAttempted} Qs
+                    </span>
+                    <span>Streak: {src.streakDays}d</span>
+                  </div>
+                  {(src.skippedOrECount > 0 || src.droppedCount > 0 || src.multiAnswerCount > 0) && (
+                    <div className="tracker-std-meta" style={{ marginTop: '0.25rem', opacity: 0.78 }}>
+                      <span>Skipped/E: {src.skippedOrECount}</span>
+                      <span>
+                        Key Adj: {src.droppedCount + src.multiAnswerCount}
+                      </span>
+                    </div>
+                  )}
+                  <div style={{ marginTop: '0.45rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '0.74rem' }}>
+                    <span style={{ color: 'rgba(255,255,255,0.68)' }}>Avg Score: {src.averagePercentage}%</span>
+                    <Link to={targetRoute} style={{ color: '#ffd700', fontWeight: 600, textDecoration: 'none' }}>
+                      Practice →
+                    </Link>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {activeTrendPoints.length > 0 && (
+          <div className="tracker-trend-strip">
+            <div className="tracker-trend-strip-head">
+              <span>Accuracy &amp; Score Trend ({sourceFilter === 'all' ? 'All Sources' : sourceLabelByType[sourceFilter]})</span>
+              <span>Last {activeTrendPoints.length} attempts</span>
+            </div>
+            <div className="tracker-trend-bars">
+              {activeTrendPoints.map((pt) => (
+                <div
+                  key={`${pt.sourceType}_${pt.id}_${pt.index}`}
+                  className="tracker-trend-bar-col"
+                  title={`${pt.title} (${pt.sourceShortLabel}): ${pt.percentage}% score, ${pt.accuracy}% accuracy`}
+                >
+                  <span className="tracker-trend-bar-val">{Math.round(pt.accuracy)}%</span>
+                  <div className="tracker-trend-bar-track">
+                    <div
+                      className="tracker-trend-bar-fill"
+                      style={{
+                        height: `${Math.max(8, Math.min(100, pt.accuracy))}%`,
+                      }}
+                    />
+                  </div>
+                  <span className="tracker-trend-bar-lbl">{pt.sourceShortLabel.split(' ')[0]}</span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* 4A. Category-Wise Accuracy Analytics (Study Materials, MCQ Practice, Mock Tests) */}
       <div className="tracker-section-card glass">
         <div className="tracker-section-head">
           <div className="tracker-section-head-left">

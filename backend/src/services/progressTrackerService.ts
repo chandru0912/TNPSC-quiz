@@ -1,6 +1,13 @@
 import pool from '../db';
 import { calculateSafePercentage, getStudentDashboardData } from './studentDashboardService';
 import { QuestionCountService } from './questionCountService';
+import {
+  AssessmentSourceType,
+  ensureUnifiedAnalyticsSchema,
+  fetchUnmirroredCurrentAffairsAttempts,
+  formatSourceBadge,
+  normalizeAssessmentSourceType,
+} from './unifiedAnalyticsModel';
 
 const TNPSC_UNITS = [
   { unitNumber: 1, unitCode: 'Unit I', unitName: 'General Science', weightageQuestions: 15, keywords: ['science', 'physics', 'chemistry', 'biology', 'botany', 'zoology'] },
@@ -26,7 +33,26 @@ function matchUnitNumber(unitId: number | null, subject: string | null, lessonTi
   return null;
 }
 
-export async function getStudentProgressTrackerData(studentId: number) {
+export async function getStudentProgressTrackerData(
+  studentId: number,
+  filters: { group?: string; unit?: string } = {}
+) {
+  await ensureUnifiedAnalyticsSchema();
+  const groupFilterRaw = String(filters.group || 'all').trim().toLowerCase();
+  const groupAliases: string[] | null =
+    !groupFilterRaw || groupFilterRaw === 'all'
+      ? null
+      : groupFilterRaw === 'group_1' || groupFilterRaw === 'group1' || groupFilterRaw === 'group 1'
+        ? ['group1', 'group_1', 'group 1']
+        : groupFilterRaw === 'group_2_2a' || groupFilterRaw === 'group2_2a' || groupFilterRaw === 'group2' || groupFilterRaw === 'group2a'
+          ? ['group2_2a', 'group_2_2a', 'group2', 'group2a', 'group 2', 'group 2 & 2a']
+          : groupFilterRaw === 'group_4' || groupFilterRaw === 'group4' || groupFilterRaw === 'group4_vao'
+            ? ['group4', 'group_4', 'group4_vao', 'group 4']
+            : [groupFilterRaw];
+  const unitFilterNum =
+    filters.unit && filters.unit !== 'all' && /^\d+$/.test(String(filters.unit).trim())
+      ? Number(filters.unit)
+      : null;
   const [
     dashboard,
     standardsCatalogRes,
@@ -39,6 +65,10 @@ export async function getStudentProgressTrackerData(studentId: number) {
     mockHistoryRes,
     allQaRes,
     calendarRes,
+    allUnifiedAttemptsRes,
+    legacyCaRows,
+    sourceCatalogRes,
+    migratedMockKeysRes,
   ] = await Promise.all([
     getStudentDashboardData(studentId),
     pool.query(`
@@ -127,9 +157,12 @@ export async function getStudentProgressTrackerData(studentId: number) {
          COUNT(*)::int AS tests_completed
        FROM mock_test_attempts
        WHERE student_id = $1
-         AND COALESCE(assessment_type, 'mock_test') = 'mock_test'
+         AND (
+           COALESCE(assessment_type, 'mock_test') IN ('mock_test', 'test_batch')
+           OR COALESCE(source_type, '') = 'test_batch'
+         )
          AND COALESCE(status, 'completed') = 'completed'
-         AND attempted_questions > 0`,
+         AND (attempted_questions > 0 OR COALESCE(dropped_count, 0) > 0 OR COALESCE(unanswered_e_count, 0) > 0)`,
       [studentId]
     ),
     pool.query(
@@ -142,9 +175,12 @@ export async function getStudentProgressTrackerData(studentId: number) {
          completed_at
        FROM mock_test_attempts
        WHERE student_id = $1
-         AND COALESCE(assessment_type, 'mock_test') = 'mock_test'
+         AND (
+           COALESCE(assessment_type, 'mock_test') IN ('mock_test', 'test_batch')
+           OR COALESCE(source_type, '') = 'test_batch'
+         )
          AND COALESCE(status, 'completed') = 'completed'
-         AND attempted_questions > 0
+         AND (attempted_questions > 0 OR COALESCE(dropped_count, 0) > 0 OR COALESCE(unanswered_e_count, 0) > 0)
        ORDER BY completed_at DESC
        LIMIT 8`,
       [studentId]
@@ -170,6 +206,54 @@ export async function getStudentProgressTrackerData(studentId: number) {
        ORDER BY activity_date ASC`,
       [studentId]
     ),
+    pool.query(
+      `SELECT
+         id,
+         test_id,
+         COALESCE(NULLIF(TRIM(test_key), ''), COALESCE(NULLIF(TRIM(test_id), ''), LOWER(TRIM(test_title)))) AS test_key,
+         test_title,
+         category,
+         subject,
+         unit_id,
+         assessment_type,
+         source_type,
+         batch_id,
+         pyq_year,
+         mock_test_format,
+         total_questions,
+         attempted_questions,
+         correct_answers,
+         incorrect_answers,
+         unanswered_questions,
+         COALESCE(unanswered_e_count, 0)::int AS unanswered_e_count,
+         COALESCE(dropped_count, 0)::int AS dropped_count,
+         COALESCE(multi_answer_count, 0)::int AS multi_answer_count,
+         score,
+         max_score,
+         percentage,
+         completed_at
+       FROM mock_test_attempts
+       WHERE student_id = $1
+         AND COALESCE(status, 'completed') = 'completed'
+         AND (attempted_questions > 0 OR COALESCE(dropped_count, 0) > 0 OR COALESCE(unanswered_e_count, 0) > 0)
+       ORDER BY completed_at DESC, id DESC`,
+      [studentId]
+    ),
+    fetchUnmirroredCurrentAffairsAttempts(studentId),
+    pool.query(`
+      SELECT
+        (SELECT COUNT(*)::int FROM current_affairs_days WHERE status = 'published') AS total_ca_days,
+        (SELECT COUNT(*)::int FROM test_batch_tests WHERE status = 'published') AS total_batch_tests,
+        (SELECT COUNT(*)::int FROM previous_year_papers WHERE status = 'published') AS total_pyq_papers,
+        (SELECT COUNT(*)::int FROM mock_tests WHERE status = 'published' AND COALESCE(test_category, 'full_length') NOT IN ('unit_wise', 'lesson_wise')) AS total_mock_tests
+    `),
+    pool
+      .query(
+        `SELECT legacy_mock_test_id::text AS id_str, legacy_mock_test_slug AS slug
+         FROM test_batch_tests
+         WHERE legacy_mock_test_id IS NOT NULL OR legacy_mock_test_slug IS NOT NULL`
+      )
+      .catch(() => ({ rows: [] as Array<{ id_str: string | null; slug: string | null }> })),
   ]);
 
   if (!dashboard) return null;
@@ -279,8 +363,18 @@ export async function getStudentProgressTrackerData(studentId: number) {
     if (r.is_correct) cur.correct += 1;
     unitQaStats.set(uNum, cur);
   }
+  // Feed Test Batch & Mock Test attempts into TNPSC Unit Mastery breakdown
+  for (const r of allUnifiedAttemptsRes.rows) {
+    if (groupAliases && !groupAliases.includes(String(r.category || '').toLowerCase())) continue;
+    const uNum = matchUnitNumber(r.unit_id != null ? Number(r.unit_id) : null, r.subject, r.test_title);
+    if (!uNum) continue;
+    const cur = unitQaStats.get(uNum) || { attempted: 0, correct: 0 };
+    cur.attempted += Number(r.attempted_questions || 0);
+    cur.correct += Number(r.correct_answers || 0);
+    unitQaStats.set(uNum, cur);
+  }
 
-  const units = TNPSC_UNITS.map((u) => {
+  const units = TNPSC_UNITS.filter((u) => unitFilterNum === null || u.unitNumber === unitFilterNum).map((u) => {
     const completedTopics = unitCompletedSets.get(u.unitNumber)?.size || 0;
     const totalTopics = Math.max(completedTopics, unitTopicTotals.get(u.unitNumber) || 0);
     const rawCoverage = calculateSafePercentage(completedTopics, totalTopics);
@@ -406,6 +500,188 @@ export async function getStudentProgressTrackerData(studentId: number) {
   const activeDays30 = studyCalendar.filter((d) => d.isActive).length;
   const activeDays7 = studyCalendar.slice(-7).filter((d) => d.isActive).length;
 
+  // 5. Unified 5-Source Coverage, Attempts, Streaks & Accuracy Trends
+  const sourceCatalogRow = sourceCatalogRes.rows[0] || {};
+  const migratedMockKeySet = new Set<string>();
+  for (const mk of migratedMockKeysRes.rows) {
+    if (mk.id_str) migratedMockKeySet.add(String(mk.id_str).trim().toLowerCase());
+    if (mk.slug) migratedMockKeySet.add(String(mk.slug).trim().toLowerCase());
+  }
+
+  const unifiedRows = [
+    ...allUnifiedAttemptsRes.rows.map((r) => {
+      const normalizedTestId = String(r.test_id || '').trim().toLowerCase();
+      const isMigratedBatchTest = Boolean(normalizedTestId && migratedMockKeySet.has(normalizedTestId));
+      const sourceType = normalizeAssessmentSourceType({
+        sourceType: r.source_type,
+        assessmentType: r.assessment_type,
+        testId: r.test_id,
+        batchId: r.batch_id,
+        pyqYear: r.pyq_year,
+        category: r.category,
+        testTitle: r.test_title,
+        mockTestFormat: r.mock_test_format,
+        isMigratedBatchTest,
+      });
+      const resolvedUnitId = matchUnitNumber(r.unit_id != null ? Number(r.unit_id) : null, r.subject, r.test_title);
+      return {
+        id: Number(r.id),
+        testKey: String(r.test_key || r.test_title || r.id),
+        title: String(r.test_title || 'Assessment'),
+        category: String(r.category || '').toLowerCase(),
+        unitId: resolvedUnitId,
+        sourceType,
+        attempted: Number(r.attempted_questions || 0),
+        correct: Number(r.correct_answers || 0),
+        incorrect: Number(r.incorrect_answers || 0),
+        skippedOrE: Number(r.unanswered_questions || 0) + Number(r.unanswered_e_count || 0),
+        dropped: Number(r.dropped_count || 0),
+        multiAnswer: Number(r.multi_answer_count || 0),
+        score: parseFloat(r.score ?? 0),
+        maxScore: parseFloat(r.max_score ?? 0),
+        percentage: Math.round(parseFloat(r.percentage ?? 0) * 10) / 10,
+        completedAt: r.completed_at ? new Date(r.completed_at).toISOString() : new Date().toISOString(),
+      };
+    }),
+    ...legacyCaRows.map((ca) => ({
+      id: ca.id,
+      testKey: ca.testKey,
+      title: ca.testTitle,
+      category: String(ca.category || '').toLowerCase(),
+      unitId: 2 as number | null,
+      sourceType: 'current_affairs' as AssessmentSourceType,
+      attempted: ca.attemptedQuestions,
+      correct: ca.correctAnswers,
+      incorrect: ca.incorrectAnswers,
+      skippedOrE: ca.unansweredQuestions,
+      dropped: 0,
+      multiAnswer: 0,
+      score: ca.score,
+      maxScore: ca.maxScore,
+      percentage: ca.percentage,
+      completedAt: ca.completedAt,
+    })),
+  ]
+    .filter((row) => {
+      if (groupAliases && !groupAliases.includes(row.category)) return false;
+      if (unitFilterNum !== null && row.unitId !== unitFilterNum) return false;
+      return true;
+    })
+    .sort(
+      (a, b) => new Date(b.completedAt).getTime() - new Date(a.completedAt).getTime() || b.id - a.id
+    );
+
+  const sourceOrder: AssessmentSourceType[] = ['samacheer', 'current_affairs', 'test_batch', 'mock_test', 'pyq'];
+  const sourceCatalogTargets: Record<AssessmentSourceType, number> = {
+    samacheer: mcqPerformance.totalQuestionsAvailable > 0 ? 1 : 0,
+    current_affairs: Number(sourceCatalogRow.total_ca_days || 0),
+    test_batch: Number(sourceCatalogRow.total_batch_tests || 0),
+    mock_test: Number(sourceCatalogRow.total_mock_tests || 0),
+    pyq: Number(sourceCatalogRow.total_pyq_papers || 0),
+  };
+
+  const samacheerDirectAttempted = Number(smQa.attempted || 0) + Number(mcqQa.attempted || 0);
+  const samacheerDirectCorrect = Number(smQa.correct || 0) + Number(mcqQa.correct || 0);
+  const samacheerDirectIncorrect = Number(smQa.incorrect || 0) + Number(mcqQa.incorrect || 0);
+
+  const sourceBreakdown = sourceOrder.map((src) => {
+    const badge = formatSourceBadge(src);
+    const items = unifiedRows.filter((r) => r.sourceType === src);
+    const uniqueKeys = new Set(items.map((r) => r.testKey));
+    const uniqueDates = new Set(
+      items.map((r) => new Date(r.completedAt).toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' }))
+    );
+
+    const extraAttempted = src === 'samacheer' ? samacheerDirectAttempted : 0;
+    const extraCorrect = src === 'samacheer' ? samacheerDirectCorrect : 0;
+    const extraIncorrect = src === 'samacheer' ? samacheerDirectIncorrect : 0;
+
+    const questionsAttempted = items.reduce((s, r) => s + r.attempted, 0) + extraAttempted;
+    const correctAnswers = items.reduce((s, r) => s + r.correct, 0) + extraCorrect;
+    const incorrectAnswers = items.reduce((s, r) => s + r.incorrect, 0) + extraIncorrect;
+    const skippedOrECount = items.reduce((s, r) => s + r.skippedOrE, 0);
+    const droppedCount = items.reduce((s, r) => s + r.dropped, 0);
+    const multiAnswerCount = items.reduce((s, r) => s + r.multiAnswer, 0);
+    const accuracy = calculateSafePercentage(correctAnswers, questionsAttempted);
+    const averagePercentage =
+      items.length > 0
+        ? Math.round((items.reduce((s, r) => s + r.percentage, 0) / items.length) * 10) / 10
+        : accuracy;
+
+    const targetCatalog = sourceCatalogTargets[src];
+    const completedChaptersCount =
+      src === 'samacheer' ? standards.reduce((s, st) => s + st.completedChapters, 0) : 0;
+    const totalChaptersCount =
+      src === 'samacheer' ? standards.reduce((s, st) => s + st.totalChapters, 0) : 0;
+    const completionPct =
+      src === 'samacheer' && totalChaptersCount > 0
+        ? calculateSafePercentage(completedChaptersCount, totalChaptersCount)
+        : targetCatalog > 0
+          ? calculateSafePercentage(uniqueKeys.size, targetCatalog)
+          : items.length > 0
+            ? 100
+            : 0;
+
+    const trend = items
+      .slice(0, 12)
+      .reverse()
+      .map((r, idx) => ({
+        id: r.id,
+        index: idx + 1,
+        title: r.title,
+        percentage: r.percentage,
+        accuracy: calculateSafePercentage(r.correct, r.attempted),
+        date: r.completedAt,
+      }));
+
+    return {
+      sourceType: src,
+      label: badge.label,
+      shortLabel: badge.shortLabel,
+      attemptsCount: items.length,
+      uniqueTestsCount: uniqueKeys.size,
+      catalogTotal: src === 'samacheer' ? totalChaptersCount || targetCatalog : targetCatalog,
+      questionsAttempted,
+      correctAnswers,
+      incorrectAnswers,
+      skippedOrECount,
+      droppedCount,
+      multiAnswerCount,
+      accuracy,
+      averagePercentage,
+      completionPct,
+      streakDays: uniqueDates.size,
+      trend,
+      recentHistory: items.slice(0, 6).map((r) => ({
+        id: r.id,
+        title: r.title,
+        attempted: r.attempted,
+        correct: r.correct,
+        percentage: r.percentage,
+        score: r.score,
+        maxScore: r.maxScore,
+        date: r.completedAt,
+      })),
+    };
+  });
+
+  const accuracyTrends = unifiedRows
+    .slice(0, 20)
+    .reverse()
+    .map((r, idx) => ({
+      id: r.id,
+      index: idx + 1,
+      title: r.title,
+      sourceType: r.sourceType,
+      sourceShortLabel: formatSourceBadge(r.sourceType).shortLabel,
+      percentage: r.percentage,
+      accuracy: calculateSafePercentage(r.correct, r.attempted),
+      date: r.completedAt,
+    }));
+
+  const totalUnifiedQuestions = sourceBreakdown.reduce((s, b) => s + b.questionsAttempted, 0);
+  const totalUnifiedCorrect = sourceBreakdown.reduce((s, b) => s + b.correctAnswers, 0);
+
   return {
     metrics: dashboard.metrics,
     weeklyProgress: dashboard.weeklyProgress,
@@ -413,6 +689,18 @@ export async function getStudentProgressTrackerData(studentId: number) {
     units,
     categoryAccuracy,
     mcqPerformance,
+    sourceBreakdown,
+    accuracyTrends,
+    sourceTotals: {
+      totalAttempts: unifiedRows.length,
+      totalQuestionsAttempted: totalUnifiedQuestions,
+      overallAccuracy: calculateSafePercentage(totalUnifiedCorrect, totalUnifiedQuestions),
+      averagePercentage:
+        unifiedRows.length > 0
+          ? Math.round((unifiedRows.reduce((s, r) => s + r.percentage, 0) / unifiedRows.length) * 10) / 10
+          : 0,
+      activeSourcesCount: sourceBreakdown.filter((b) => b.attemptsCount > 0 || b.questionsAttempted > 0).length,
+    },
     studyCalendar,
     consistency: {
       weeklyConsistencyPct: calculateSafePercentage(activeDays7, 7),

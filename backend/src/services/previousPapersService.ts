@@ -497,13 +497,18 @@ export async function submitPaperSession(studentId: number, sessionId: number, a
     let correctAnswers = 0;
     let incorrectAnswers = 0;
     let unansweredQuestions = 0;
+    let unansweredECount = 0;
 
     const responses: any[] = [];
     for (const q of questionsRes.rows) {
       const sel = ansByQId.get(Number(q.id)) ?? null;
+      const isOptionE = sel === 4;
       const isAttempted = sel !== null && sel >= 0 && sel <= 3;
       const isCorrect = isAttempted && sel === Number(q.correct_answer);
-      if (!isAttempted) {
+      if (isOptionE) {
+        unansweredQuestions++;
+        unansweredECount++;
+      } else if (!isAttempted) {
         unansweredQuestions++;
       } else {
         attemptedQuestions++;
@@ -518,14 +523,17 @@ export async function submitPaperSession(studentId: number, sessionId: number, a
         options: [q.option_a, q.option_b, q.option_c, q.option_d],
         subject: q.subject,
         topic: q.topic || q.subject,
-        selectedOption: isAttempted ? sel : null,
+        selectedOption: isAttempted || isOptionE ? sel : null,
+        isOptionE,
         correctAnswer: Number(q.correct_answer),
+        keyStatus: 'valid',
         isCorrect,
         explanation: q.explanation || null,
       });
     }
 
-    const score = Math.max(0, Number((correctAnswers * marksPerQ - incorrectAnswers * negMark).toFixed(2)));
+    const negativeMarks = Number((incorrectAnswers * negMark).toFixed(2));
+    const score = Math.max(0, Number((correctAnswers * marksPerQ - negativeMarks).toFixed(2)));
     const maxScore = Number((totalQuestions * marksPerQ).toFixed(2));
     const timeSpentRes = await client.query(
       `SELECT GREATEST(1, FLOOR(EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP - started_at))))::int AS elapsed
@@ -547,12 +555,16 @@ export async function submitPaperSession(studentId: number, sessionId: number, a
     await client.query('COMMIT');
     committedResult = { paperId: session.paper_id, attemptId: null };
 
-    // Record in mock_test_attempts with assessment_type = 'previous_paper'
+    // Record in mock_test_attempts with assessment_type = 'previous_paper' and source_type = 'pyq'
     const attemptOutcome = await submitAssessmentAttempt(studentId, {
       testId: `pyp-${session.paper_id}`,
       testTitle: `${session.exam} (${session.year})`,
       category: session.category,
       assessmentType: 'previous_paper',
+      sourceType: 'pyq',
+      pyqYear: Number(session.year || 0) || null,
+      negativeMarks,
+      unansweredECount,
       submissionToken: `pyp_${sessionId}`,
       totalQuestions,
       attemptedQuestions,
@@ -688,5 +700,182 @@ export async function getSessionResult(studentId: number, sessionId: number) {
       timeSpentSeconds,
     },
     reviewQuestions,
+  };
+}
+
+/**
+ * Practice Mode payload for a published paper.
+ * Intentionally omits correct_answer and explanation so answers are never revealed
+ * before the student selects an option.
+ */
+export async function getPaperPracticeQuestions(paperId: number) {
+  await ensurePreviousPapersSeeded();
+
+  const paperRes = await pool.query(
+    `SELECT id, year, exam, category, subjects, medium,
+            total_questions, duration_minutes, marks_per_question::float AS marks_per_question
+     FROM previous_year_papers
+     WHERE id = $1 AND status = 'published' AND deleted_at IS NULL`,
+    [paperId]
+  );
+  if (paperRes.rows.length === 0) {
+    return null;
+  }
+  const paper = paperRes.rows[0];
+
+  const transReg = await pool.query(
+    `SELECT to_regclass('public.pyp_question_translations') AS tbl`
+  );
+  const hasTranslationsTable = Boolean(transReg.rows[0]?.tbl);
+
+  // Never select correct_answer or explanation/translated_explanation before selection.
+  // Pre-attach cached approved Tamil stem & options (when present) for ~0ms switching.
+  const questionsRes = await pool.query(
+    hasTranslationsTable
+      ? `SELECT q.id, q.question_number, q.subject, q.topic, q.question_text,
+                q.option_a, q.option_b, q.option_c, q.option_d,
+                pt.translated_question AS question_ta,
+                pt.translated_option_a AS option_ta_a,
+                pt.translated_option_b AS option_ta_b,
+                pt.translated_option_c AS option_ta_c,
+                pt.translated_option_d AS option_ta_d
+         FROM previous_year_paper_questions q
+         LEFT JOIN pyp_question_translations pt
+           ON pt.pyp_question_id = q.id
+          AND pt.translation_language = 'ta'
+          AND pt.translation_status = 'approved'
+         WHERE q.paper_id = $1
+         ORDER BY q.question_number ASC`
+      : `SELECT id, question_number, subject, topic, question_text,
+                option_a, option_b, option_c, option_d
+         FROM previous_year_paper_questions
+         WHERE paper_id = $1
+         ORDER BY question_number ASC`,
+    [paperId]
+  );
+
+  return {
+    paper: {
+      id: paper.id,
+      year: paper.year,
+      exam: paper.exam,
+      category: paper.category,
+      subjects: paper.subjects,
+      medium: paper.medium || 'English',
+      totalQuestions: questionsRes.rows.length,
+      durationMinutes: paper.duration_minutes,
+      marksPerQuestion: Number(paper.marks_per_question),
+      totalMarks: Math.round(questionsRes.rows.length * Number(paper.marks_per_question)),
+    },
+    questions: questionsRes.rows.map((q: any) => {
+      const hasTaStem = Boolean(q.question_ta);
+      const hasTaOpts = Boolean(q.option_ta_a && q.option_ta_b && q.option_ta_c && q.option_ta_d);
+      return {
+        id: q.id,
+        questionNumber: q.question_number,
+        subject: q.subject,
+        topic: q.topic,
+        questionText: q.question_text,
+        options: [q.option_a, q.option_b, q.option_c, q.option_d],
+        ...(hasTaStem ? { question_ta: String(q.question_ta) } : {}),
+        ...(hasTaOpts
+          ? {
+              options_ta: [
+                String(q.option_ta_a),
+                String(q.option_ta_b),
+                String(q.option_ta_c),
+                String(q.option_ta_d),
+              ],
+            }
+          : {}),
+        ...(hasTaStem || hasTaOpts
+          ? {
+              translations: {
+                ta: {
+                  ...(hasTaStem ? { question: String(q.question_ta) } : {}),
+                  ...(hasTaOpts
+                    ? {
+                        options: [
+                          String(q.option_ta_a),
+                          String(q.option_ta_b),
+                          String(q.option_ta_c),
+                          String(q.option_ta_d),
+                        ],
+                      }
+                    : {}),
+                },
+              },
+            }
+          : {}),
+      };
+    }),
+  };
+}
+
+/**
+ * Immediate per-question verification for Practice Mode.
+ * Does NOT write to student_test_sessions or mock_test_attempts so practice
+ * never pollutes exam history.
+ */
+export async function checkPaperPracticeAnswer(
+  paperId: number,
+  questionId: number,
+  selectedOption: number
+) {
+  await ensurePreviousPapersSeeded();
+
+  const transReg = await pool.query(
+    `SELECT to_regclass('public.pyp_question_translations') AS tbl`
+  );
+  const hasTranslationsTable = Boolean(transReg.rows[0]?.tbl);
+
+  const res = await pool.query(
+    hasTranslationsTable
+      ? `SELECT q.id, q.question_number, q.correct_answer, q.explanation,
+                COALESCE(q.explanation_source, 'none') AS explanation_source,
+                COALESCE(q.answer_status, 'verified_final') AS answer_status,
+                pt.translated_explanation AS explanation_ta
+         FROM previous_year_paper_questions q
+         JOIN previous_year_papers p ON p.id = q.paper_id
+         LEFT JOIN pyp_question_translations pt
+           ON pt.pyp_question_id = q.id
+          AND pt.translation_language = 'ta'
+          AND pt.translation_status = 'approved'
+         WHERE q.paper_id = $1
+           AND q.id = $2
+           AND p.status = 'published'
+           AND p.deleted_at IS NULL
+         LIMIT 1`
+      : `SELECT q.id, q.question_number, q.correct_answer, q.explanation,
+                COALESCE(q.explanation_source, 'none') AS explanation_source,
+                COALESCE(q.answer_status, 'verified_final') AS answer_status
+         FROM previous_year_paper_questions q
+         JOIN previous_year_papers p ON p.id = q.paper_id
+         WHERE q.paper_id = $1
+           AND q.id = $2
+           AND p.status = 'published'
+           AND p.deleted_at IS NULL
+         LIMIT 1`,
+    [paperId, questionId]
+  );
+
+  if (res.rows.length === 0) {
+    return null;
+  }
+
+  const row = res.rows[0];
+  const correctAnswer = Number(row.correct_answer);
+  const isCorrect = selectedOption === correctAnswer;
+
+  return {
+    questionId: Number(row.id),
+    questionNumber: Number(row.question_number),
+    selectedOption,
+    correctAnswer,
+    isCorrect,
+    explanation: row.explanation || null,
+    ...(row.explanation_ta ? { explanation_ta: String(row.explanation_ta) } : {}),
+    explanationSource: row.explanation_source || 'none',
+    answerStatus: row.answer_status || 'verified_final',
   };
 }

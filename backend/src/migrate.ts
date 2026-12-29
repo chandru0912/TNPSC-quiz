@@ -1116,6 +1116,14 @@ export async function runMigration() {
       ALTER TABLE mock_test_attempts ADD COLUMN IF NOT EXISTS attempt_uuid VARCHAR(64);
       ALTER TABLE mock_test_attempts ADD COLUMN IF NOT EXISTS award_type VARCHAR(20);
       ALTER TABLE mock_test_attempts ADD COLUMN IF NOT EXISTS award_threshold_snapshot JSONB;
+      ALTER TABLE mock_test_attempts ADD COLUMN IF NOT EXISTS source_type VARCHAR(40);
+      ALTER TABLE mock_test_attempts ADD COLUMN IF NOT EXISTS batch_id TEXT;
+      ALTER TABLE mock_test_attempts ADD COLUMN IF NOT EXISTS pyq_year INT;
+      ALTER TABLE mock_test_attempts ADD COLUMN IF NOT EXISTS negative_marks NUMERIC(8,2) NOT NULL DEFAULT 0;
+      ALTER TABLE mock_test_attempts ADD COLUMN IF NOT EXISTS unanswered_e_count INT NOT NULL DEFAULT 0;
+      ALTER TABLE mock_test_attempts ADD COLUMN IF NOT EXISTS dropped_count INT NOT NULL DEFAULT 0;
+      ALTER TABLE mock_test_attempts ADD COLUMN IF NOT EXISTS multi_answer_count INT NOT NULL DEFAULT 0;
+      CREATE INDEX IF NOT EXISTS idx_mock_attempts_source_type ON mock_test_attempts (student_id, source_type, completed_at DESC);
       CREATE INDEX IF NOT EXISTS idx_mock_attempts_syllabus ON mock_test_attempts (student_id, group_id, subject_id, standard_id, unit_id, lesson_id);
       CREATE INDEX IF NOT EXISTS idx_mock_attempts_format ON mock_test_attempts (student_id, mock_test_format, completed_at DESC);
       CREATE INDEX IF NOT EXISTS idx_mock_attempts_award ON mock_test_attempts (student_id, award_type);

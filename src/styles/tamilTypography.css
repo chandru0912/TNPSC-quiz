@@ -241,7 +241,6 @@
    across Dashboard, Study Materials, MCQ Practice, Mock Tests, PYQs & Admin.
    ========================================================================== */
 
-html[lang="ta"],
 html[lang="ta"] body,
 :lang(ta),
 .tamil-text {
@@ -252,21 +251,25 @@ html[lang="ta"] body,
   font-feature-settings: "kern" 1, "liga" 1, "calt" 1;
 }
 
-html[lang="ta"] * {
+html[lang="ta"] *:not(.notranslate):not(.notranslate *):not([data-no-translate="true"]):not([data-no-translate="true"] *):not([lang="en"]):not([lang="en"] *) {
   letter-spacing: normal !important;
 }
 
-html[lang="ta"] p,
-html[lang="ta"] li,
-html[lang="ta"] td,
-html[lang="ta"] th,
-html[lang="ta"] label,
-html[lang="ta"] button,
-html[lang="ta"] .btn,
+html[lang="ta"] p:not(.notranslate):not(.notranslate *):not([data-no-translate="true"]):not([data-no-translate="true"] *):not([lang="en"]):not([lang="en"] *),
+html[lang="ta"] li:not(.notranslate):not(.notranslate *):not([data-no-translate="true"]):not([data-no-translate="true"] *):not([lang="en"]):not([lang="en"] *),
+html[lang="ta"] td:not(.notranslate):not(.notranslate *):not([data-no-translate="true"]):not([data-no-translate="true"] *):not([lang="en"]):not([lang="en"] *),
+html[lang="ta"] th:not(.notranslate):not(.notranslate *):not([data-no-translate="true"]):not([data-no-translate="true"] *):not([lang="en"]):not([lang="en"] *),
+html[lang="ta"] label:not(.notranslate):not(.notranslate *):not([data-no-translate="true"]):not([data-no-translate="true"] *):not([lang="en"]):not([lang="en"] *),
+html[lang="ta"] button:not(.notranslate):not(.notranslate *):not([data-no-translate="true"]):not([data-no-translate="true"] *):not([lang="en"]):not([lang="en"] *),
+html[lang="ta"] .btn:not(.notranslate):not(.notranslate *):not([data-no-translate="true"]):not([data-no-translate="true"] *):not([lang="en"]):not([lang="en"] *),
 .tamil-text {
   line-height: 1.75;
   overflow-wrap: break-word;
   word-break: normal;
+}
+
+.locked-english-route {
+  font-variant-numeric: tabular-nums;
 }
 
 /* Admin & Student Inputs / Textareas / ContentEditable: protect Tamil diacritic shaping */

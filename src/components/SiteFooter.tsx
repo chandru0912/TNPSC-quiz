@@ -10,6 +10,7 @@ import {
   Target,
 } from 'lucide-react'
 import OrbitBrandLogo from './OrbitBrandLogo'
+import { LOCKED_ENGLISH_ROUTE_ATTRS } from './study/StudyMaterialsLanguageShell'
 import './SiteFooter.css'
 
 const STANDARDS = [6, 7, 8, 9, 10, 11, 12] as const
@@ -41,9 +42,13 @@ const TEST_SERIES_LINKS = [
   { label: 'Subject-wise Test Series', to: '/mock-tests?category=unit_wise' },
 ]
 
-export const SiteFooter: React.FC = () => {
+export const SiteFooter: React.FC<{ lockedEnglish?: boolean }> = ({ lockedEnglish = false }) => {
   return (
-    <footer className="site-footer glass" role="contentinfo">
+    <footer
+      className={`site-footer glass ${lockedEnglish ? 'locked-english-route notranslate' : ''}`.trim()}
+      role="contentinfo"
+      {...(lockedEnglish ? LOCKED_ENGLISH_ROUTE_ATTRS : {})}
+    >
       <div className="site-footer-inner">
         {/* Brand Identity Row */}
         <div className="site-footer-brand-bar">

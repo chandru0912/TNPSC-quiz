@@ -28,6 +28,29 @@ import { subscribeStudentSync } from '../utils/studentSync';
 import { useStudyTimeTracker } from '../hooks/useStudyTimeTracker';
 import './PerformanceAnalytics.css';
 
+type AssessmentSourceFilter = 'all' | 'samacheer' | 'mock_test' | 'current_affairs' | 'pyq' | 'test_batch';
+
+interface SourceComparisonRow {
+  sourceType: 'samacheer' | 'mock_test' | 'current_affairs' | 'pyq' | 'test_batch';
+  label: string;
+  shortLabel: string;
+  testsCount: number;
+  totalAttempts: number;
+  firstAttemptAverage: number;
+  bestAttemptAverage: number;
+  latestAttemptAverage: number;
+  averagePercentage: number;
+  bestPercentage: number;
+  latestPercentage: number;
+  accuracy: number;
+  improvement: number;
+  historicalAverage: number;
+  recentAverage: number;
+  recentDelta: number;
+  isOverlapping?: boolean;
+  overlapCount?: number;
+}
+
 interface TrendPoint {
   id: number;
   attemptNumber: number;
@@ -54,6 +77,8 @@ interface AttemptHistoryRow {
   testKey: string;
   testTitle: string;
   subject: string;
+  sourceType?: 'samacheer' | 'mock_test' | 'current_affairs' | 'pyq' | 'test_batch';
+  sourceShortLabel?: string;
   attemptNumber: number;
   totalQuestions: number;
   attemptedQuestions: number;
@@ -76,6 +101,9 @@ interface PerformanceAnalyticsData {
     totalAttempts: number;
     overallImprovement: number;
     distinctTestsCount: number;
+    recentAverage?: number;
+    historicalAverage?: number;
+    recentDelta?: number;
   };
   overallAccuracy: {
     percentage: number;
@@ -84,10 +112,19 @@ interface PerformanceAnalyticsData {
     questionsAttempted: number;
     unansweredQuestions: number;
   };
+  sourceComparison?: SourceComparisonRow[];
+  recentVsHistoricalDelta?: {
+    recentAverage: number;
+    historicalAverage: number;
+    delta: number;
+    direction: 'up' | 'down' | 'flat';
+  };
   selectedTest: {
     testKey: string;
     testTitle: string;
     subject: string;
+    sourceType?: 'samacheer' | 'mock_test' | 'current_affairs' | 'pyq' | 'test_batch';
+    sourceShortLabel?: string;
     firstAttempt: number;
     bestAttempt: number;
     latestAttempt: number;
@@ -98,8 +135,18 @@ interface PerformanceAnalyticsData {
   subjectPerformance: SubjectRow[];
   attemptHistory: AttemptHistoryRow[];
   weakTopics: { topic: string; total: number; correct: number; accuracy: number }[];
-  testsList: { testKey: string; testTitle: string; subject: string; totalAttempts: number; latestAttempt: number; bestAttempt: number }[];
+  testsList: {
+    testKey: string;
+    testTitle: string;
+    subject: string;
+    sourceType?: string;
+    sourceShortLabel?: string;
+    totalAttempts: number;
+    latestAttempt: number;
+    bestAttempt: number;
+  }[];
   availableSubjects: string[];
+  availableUnits?: number[];
 }
 
 interface AttemptReviewDetail {
@@ -147,6 +194,7 @@ const EMPTY_DATA: PerformanceAnalyticsData = {
   weakTopics: [],
   testsList: [],
   availableSubjects: [],
+  availableUnits: [],
 };
 
 function getSubjectIcon(subject: string) {
@@ -176,7 +224,9 @@ export const PerformanceAnalytics: React.FC = () => {
   const { student, token } = useStudentAuth();
 
   const [groupFilter, setGroupFilter] = useState<string>('all');
+  const [unitFilter, setUnitFilter] = useState<string>('all');
   const [subjectFilter, setSubjectFilter] = useState<string>('all');
+  const [sourceFilter, setSourceFilter] = useState<AssessmentSourceFilter>('all');
   const [rangeFilter, setRangeFilter] = useState<string>('30d');
   const [customFrom, setCustomFrom] = useState<string>('');
   const [customTo, setCustomTo] = useState<string>('');
@@ -198,7 +248,9 @@ export const PerformanceAnalytics: React.FC = () => {
       try {
         const params = new URLSearchParams({
           group: groupFilter,
+          unit: unitFilter,
           subject: subjectFilter,
+          source: sourceFilter,
           range: rangeFilter,
         });
         if (rangeFilter === 'custom' && customFrom) params.set('from', customFrom);
@@ -223,7 +275,7 @@ export const PerformanceAnalytics: React.FC = () => {
         if (!silent) setIsLoading(false);
       }
     },
-    [token, groupFilter, subjectFilter, rangeFilter, customFrom, customTo, selectedTestKey]
+    [token, groupFilter, unitFilter, subjectFilter, sourceFilter, rangeFilter, customFrom, customTo, selectedTestKey]
   );
 
   // Reset on student switch + SSE real-time updates + 10s polling fallback
@@ -374,6 +426,46 @@ export const PerformanceAnalytics: React.FC = () => {
 
           <select
             className="perf-select"
+            aria-label="Filter by source"
+            value={sourceFilter}
+            onChange={(e) => {
+              setSourceFilter(e.target.value as AssessmentSourceFilter);
+              setSelectedTestKey('');
+            }}
+          >
+            <option value="all">All Test Sources</option>
+            <option value="samacheer">MCQ Practice</option>
+            <option value="mock_test">Mock Test</option>
+            <option value="current_affairs">Current Affairs Test</option>
+            <option value="pyq">Previous Year Papers</option>
+            <option value="test_batch">Test Batch</option>
+          </select>
+
+          <select
+            className="perf-select"
+            aria-label="Filter by unit"
+            value={unitFilter}
+            onChange={(e) => {
+              setUnitFilter(e.target.value);
+              setSelectedTestKey('');
+            }}
+          >
+            <option value="all">All Units</option>
+            {(data.availableUnits && data.availableUnits.length > 0
+              ? data.availableUnits
+              : [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+            ).map((uNum) => {
+              const roman = ['I', 'II', 'III', 'IV', 'V', 'VI', 'VII', 'VIII', 'IX', 'X'][uNum - 1];
+              return (
+                <option key={uNum} value={String(uNum)}>
+                  {roman ? `Unit ${roman}` : `Unit ${uNum}`}
+                </option>
+              );
+            })}
+          </select>
+
+          <select
+            className="perf-select"
             aria-label="Filter by subject"
             value={subjectFilter}
             onChange={(e) => {
@@ -490,13 +582,93 @@ export const PerformanceAnalytics: React.FC = () => {
             <TrendingUp size={20} />
           </div>
           <div>
-            <div className="perf-kpi-label">Overall Improvement</div>
+            <div className="perf-kpi-label">Recent vs Historical Delta</div>
             <div className="perf-kpi-val perf-val-emerald">
-              {formatImprovement(data.summary.overallImprovement)}
+              {formatImprovement(data.recentVsHistoricalDelta?.delta ?? data.summary.overallImprovement)}
             </div>
           </div>
         </motion.div>
       </div>
+
+      {/* Source-Wise Average Comparison Table (All 5 Sources) */}
+      {data.sourceComparison && data.sourceComparison.length > 0 && (
+        <section className="perf-panel" style={{ marginBottom: '1.1rem' }}>
+          <div className="perf-panel-head" style={{ flexWrap: 'wrap', gap: '0.5rem' }}>
+            <h2 className="perf-panel-title">
+              <BarChart3 size={18} style={{ color: '#fbbf24' }} />
+              <span>Source-Wise Average Comparison</span>
+            </h2>
+            <span style={{ fontSize: '0.78rem', color: 'rgba(226,232,240,0.68)' }}>
+              MCQ Practice · Mock Test · Current Affairs Test · Previous Year Papers · Test Batch
+            </span>
+          </div>
+          <div className="perf-source-table-wrap">
+            <table className="perf-source-table">
+              <thead>
+                <tr>
+                  <th>Source</th>
+                  <th>First Attempt Avg %</th>
+                  <th>Best Attempt Avg %</th>
+                  <th>Latest Attempt Avg %</th>
+                  <th>Total Attempts</th>
+                  <th>Improvement %</th>
+                </tr>
+              </thead>
+              <tbody>
+                {data.sourceComparison.map((src) => {
+                  const isSelected = sourceFilter === src.sourceType;
+                  const impColor =
+                    src.improvement > 0 ? '#34d399' : src.improvement < 0 ? '#fb7185' : '#94a3b8';
+                  return (
+                    <tr
+                      key={src.sourceType}
+                      className={isSelected ? 'active-row' : ''}
+                      onClick={() => {
+                        setSourceFilter(isSelected ? 'all' : src.sourceType);
+                        setSelectedTestKey('');
+                      }}
+                      role="button"
+                      tabIndex={0}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          setSourceFilter(isSelected ? 'all' : src.sourceType);
+                          setSelectedTestKey('');
+                        }
+                      }}
+                    >
+                      <td className="perf-src-name-cell">
+                        <strong>{src.label}</strong>
+                        {src.isOverlapping && (
+                          <span
+                            className="perf-overlap-badge"
+                            title={`${src.overlapCount || 0} overlapping plan-covered attempt(s) — counted once in Overall totals`}
+                          >
+                            Overlapping ({src.overlapCount})
+                          </span>
+                        )}
+                      </td>
+                      <td>{src.firstAttemptAverage ?? 0}%</td>
+                      <td style={{ color: '#34d399', fontWeight: 700 }}>{src.bestAttemptAverage ?? src.bestPercentage}%</td>
+                      <td><strong>{src.latestAttemptAverage ?? src.latestPercentage}%</strong></td>
+                      <td>{src.totalAttempts}</td>
+                      <td style={{ color: impColor, fontWeight: 700 }}>
+                        {src.improvement > 0 ? '+' : ''}
+                        {src.improvement}%
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+          {data.sourceComparison.some((s) => s.isOverlapping) && (
+            <p className="perf-overlap-footnote">
+              Note: Test Batch includes plan-covered attempts from other modules as an overlapping view. Overall First/Best/Latest averages and Total Attempts count each attempt strictly once.
+            </p>
+          )}
+        </section>
+      )}
 
       {/* Row 2: Performance Trend Graph + Overall Accuracy */}
       <div className="perf-mid-grid">
@@ -830,7 +1002,12 @@ export const PerformanceAnalytics: React.FC = () => {
                       <div className="perf-attempt-left">
                         <Calendar size={16} style={{ color: 'rgba(226,232,240,0.55)' }} />
                         <div>
-                          <div className="perf-attempt-title">Attempt {att.attemptNumber}</div>
+                          <div className="perf-attempt-title">
+                            Attempt {att.attemptNumber}{' '}
+                            {att.sourceShortLabel && (
+                              <span className="perf-source-chip">{att.sourceShortLabel}</span>
+                            )}
+                          </div>
                           <div className="perf-attempt-date">
                             {new Date(att.completedAt).toLocaleString('en-IN', {
                               day: '2-digit',

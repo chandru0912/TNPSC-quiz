@@ -29,6 +29,7 @@ import {
 } from 'lucide-react';
 import DateCalendarPopover from '../components/DateCalendarPopover';
 import { apiFetch } from '../utils/api';
+import { notifyStudentSync } from '../utils/studentSync';
 import { useStudentAuth } from '../context/StudentAuthContext';
 import { useStudyMaterialsLanguage } from '../context/StudyMaterialsLanguageContext';
 import {
@@ -113,6 +114,7 @@ const CurrentAffairs = () => {
   const [attemptSaved, setAttemptSaved] = useState(false);
   const [activeSlide, setActiveSlide] = useState(0);
   const touchStartX = useRef<number | null>(null);
+  const quizStartedAtRef = useRef<number>(Date.now());
   const loadRequestIdRef = useRef(0);
   const lastLoadedDateRef = useRef<string | null>(null);
 
@@ -172,7 +174,6 @@ const CurrentAffairs = () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-<<<<<<< Updated upstream
   // Calendar week-view details reuse the archive days this page already
   // loads — no extra endpoint. Navigating the calendar to another month
   // loads that month through the same existing archive fetch.
@@ -200,8 +201,6 @@ const CurrentAffairs = () => {
     [loadArchive]
   );
 
-  const selectDate = (date: string) => {
-=======
   useEffect(() => {
     const urlDate = searchParams.get('date');
     if (urlDate && urlDate <= today && lastLoadedDateRef.current && urlDate !== lastLoadedDateRef.current) {
@@ -212,7 +211,6 @@ const CurrentAffairs = () => {
   }, [loadDate, searchParams, today]);
 
   const selectDate = (date: string, options?: { useTodayEndpoint?: boolean }) => {
->>>>>>> Stashed changes
     if (!date || date > today) return;
     lastLoadedDateRef.current = date;
     setSelectedDate(date);
@@ -295,19 +293,27 @@ const CurrentAffairs = () => {
   const submitQuiz = async () => {
     setSubmitted(true);
     if (!isAuthenticated || monthMode || !payload?.day) return;
+    const timeSpentSeconds = Math.max(1, Math.round((Date.now() - quizStartedAtRef.current) / 1000));
     try {
       await readJson(
         await apiFetch(`/api/current-affairs/days/${payload.date}/attempt`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ answers }),
+          body: JSON.stringify({ answers, timeSpentSeconds }),
         })
       );
       setAttemptSaved(true);
+      notifyStudentSync();
     } catch {
       setAttemptSaved(false);
     }
   };
+
+  useEffect(() => {
+    if (mode === 'quiz') {
+      quizStartedAtRef.current = Date.now();
+    }
+  }, [mode, selectedDate]);
 
   const isLocked = Boolean(payload?.access?.locked && !monthMode);
   const coverageDate = payload?.day?.coverageDate || shiftDate(selectedDate, -1);

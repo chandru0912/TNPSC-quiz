@@ -1501,6 +1501,12 @@ router.get('/mark-list', requireStudentAuth, async (req: StudentAuthenticatedReq
     const data = await getStudentMarkList(studentId, {
       type: typeof req.query.type === 'string' ? req.query.type : 'all',
       category: typeof req.query.category === 'string' ? req.query.category : undefined,
+      sourceType:
+        typeof req.query.sourceType === 'string'
+          ? req.query.sourceType
+          : typeof req.query.source === 'string'
+            ? req.query.source
+            : undefined,
       testCategory: typeof req.query.testCategory === 'string' ? req.query.testCategory : undefined,
       group: typeof req.query.group === 'string' ? req.query.group : undefined,
       subject: typeof req.query.subject === 'string' ? req.query.subject : undefined,
@@ -1534,7 +1540,7 @@ router.get('/mark-list/:attemptId', requireStudentAuth, async (req: StudentAuthe
   try {
     const studentId = req.studentUser!.studentId;
     const rawAttemptId = String(req.params.attemptId || '').trim();
-    if (!/^\d+$/.test(rawAttemptId)) {
+    if (!/^-?\d+$/.test(rawAttemptId)) {
       return res.status(400).json({
         status: 'error',
         message: 'Valid numeric assessment attempt ID is required.',
@@ -1542,7 +1548,7 @@ router.get('/mark-list/:attemptId', requireStudentAuth, async (req: StudentAuthe
       });
     }
     const attemptId = Number(rawAttemptId);
-    if (!Number.isSafeInteger(attemptId) || attemptId <= 0) {
+    if (!Number.isSafeInteger(attemptId) || attemptId === 0) {
       return res.status(400).json({
         status: 'error',
         message: 'Valid numeric assessment attempt ID is required.',
@@ -1574,7 +1580,14 @@ router.get('/performance-analytics', requireStudentAuth, async (req: StudentAuth
     const studentId = req.studentUser!.studentId;
     const data = await getStudentPerformanceAnalytics(studentId, {
       group: typeof req.query.group === 'string' ? req.query.group : 'all',
+      unit: typeof req.query.unit === 'string' ? req.query.unit : 'all',
       subject: typeof req.query.subject === 'string' ? req.query.subject : 'all',
+      source:
+        typeof req.query.source === 'string'
+          ? req.query.source
+          : typeof req.query.sourceType === 'string'
+            ? req.query.sourceType
+            : 'all',
       range: typeof req.query.range === 'string' ? req.query.range : '30d',
       from: typeof req.query.from === 'string' ? req.query.from : undefined,
       to: typeof req.query.to === 'string' ? req.query.to : undefined,
@@ -1590,7 +1603,10 @@ router.get('/performance-analytics', requireStudentAuth, async (req: StudentAuth
 router.get('/progress-tracker', requireStudentAuth, async (req: StudentAuthenticatedRequest, res: Response) => {
   try {
     const studentId = req.studentUser!.studentId;
-    const data = await getStudentProgressTrackerData(studentId);
+    const data = await getStudentProgressTrackerData(studentId, {
+      group: typeof req.query.group === 'string' ? req.query.group : 'all',
+      unit: typeof req.query.unit === 'string' ? req.query.unit : 'all',
+    });
     if (!data) {
       return res.status(404).json({ status: 'error', message: 'Student account not found.' });
     }

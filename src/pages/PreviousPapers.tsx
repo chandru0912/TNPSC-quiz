@@ -1,16 +1,23 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { motion, AnimatePresence } from 'framer-motion'
-import { FileText, Calendar, Play, Filter } from 'lucide-react'
+import { FileText, Calendar, Play, Filter, BookOpen, Trash2 } from 'lucide-react'
 import { useStudyTimeTracker } from '../hooks/useStudyTimeTracker'
 import { apiFetch } from '../utils/api'
 import { useStudentAuth } from '../context/StudentAuthContext'
 import { buildAuthRedirectUrl, savePostLoginRedirect } from '../utils/authRedirect'
 import { subscribeStudentSync } from '../utils/studentSync'
+import {
+  deleteCustomPaperSet,
+  loadCustomPaperSets,
+  loadSavedPypFilters,
+  savePypFilters,
+  type CustomPaperSet,
+} from '../utils/previousPaperRunnerUtils'
 import './PreviousPapers.css'
 
 interface PaperItem {
-  id: number
+  id: number | string
   year: number
   exam: string
   category: 'group1' | 'group2' | 'group2a' | 'group2_2a' | 'group4'
@@ -21,6 +28,7 @@ interface PaperItem {
   questions: number
   durationMinutes?: number
   totalMarks?: number
+  isCustom?: boolean
 }
 
 type CategoryFilter = 'all' | 'group1' | 'group2_2a' | 'group4'
@@ -29,14 +37,17 @@ const PreviousPapers = () => {
   useStudyTimeTracker()
   const navigate = useNavigate()
   const { isAuthenticated } = useStudentAuth()
+  const initialFilters = useMemo(() => loadSavedPypFilters(), [])
+
   const [isMobileView, setIsMobileView] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.matchMedia('(max-width: 768px)').matches : false
   )
-  const [selectedCategory, setSelectedCategory] = useState<CategoryFilter>(() =>
-    typeof window !== 'undefined' && window.matchMedia('(max-width: 768px)').matches
+  const [selectedCategory, setSelectedCategory] = useState<CategoryFilter>(() => {
+    if (initialFilters?.category) return initialFilters.category
+    return typeof window !== 'undefined' && window.matchMedia('(max-width: 768px)').matches
       ? 'group1'
       : 'all'
-  )
+  })
 
   useEffect(() => {
     if (typeof window === 'undefined') return
@@ -51,12 +62,23 @@ const PreviousPapers = () => {
     mq.addEventListener('change', onChange)
     return () => mq.removeEventListener('change', onChange)
   }, [])
-  const [selectedYear, setSelectedYear] = useState<string>('all')
-  const [selectedMedium, setSelectedMedium] = useState<string>('all')
-  const [subjectSearch, setSubjectSearch] = useState<string>('')
+
+  const [selectedYear, setSelectedYear] = useState<string>(() => initialFilters?.year || 'all')
+  const [selectedMedium, setSelectedMedium] = useState<string>(() => initialFilters?.medium || 'all')
+  const [subjectSearch, setSubjectSearch] = useState<string>(() => initialFilters?.search || '')
   const [papers, setPapers] = useState<PaperItem[]>([])
+  const [customSets, setCustomSets] = useState<CustomPaperSet[]>(() => loadCustomPaperSets())
   const [loading, setLoading] = useState<boolean>(true)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
+
+  useEffect(() => {
+    savePypFilters({
+      category: selectedCategory,
+      year: selectedYear,
+      medium: selectedMedium,
+      search: subjectSearch,
+    })
+  }, [selectedCategory, selectedYear, selectedMedium, subjectSearch])
 
   const fetchPublishedPapers = useCallback(async () => {
     setLoading(true)
@@ -83,6 +105,8 @@ const PreviousPapers = () => {
     })
   }, [fetchPublishedPapers])
 
+  const allPapers = useMemo<PaperItem[]>(() => [...customSets, ...papers], [customSets, papers])
+
   const categories: { id: CategoryFilter; name: string }[] = [
     { id: 'all', name: 'All Papers' },
     { id: 'group1', name: 'TNPSC Group 1' },
@@ -95,12 +119,12 @@ const PreviousPapers = () => {
     : categories
 
   const availableYears = useMemo(
-    () => Array.from(new Set(papers.map((p) => p.year))).sort((a, b) => b - a),
-    [papers]
+    () => Array.from(new Set(allPapers.map((p) => p.year))).sort((a, b) => b - a),
+    [allPapers]
   )
 
   const filteredPapers = useMemo(() => {
-    return papers.filter((paper) => {
+    return allPapers.filter((paper) => {
       if (selectedCategory !== 'all') {
         if (selectedCategory === 'group2_2a') {
           if (paper.category !== 'group2' && paper.category !== 'group2a' && paper.category !== 'group2_2a') {
@@ -122,7 +146,30 @@ const PreviousPapers = () => {
       }
       return true
     })
-  }, [papers, selectedCategory, selectedYear, selectedMedium, subjectSearch])
+  }, [allPapers, selectedCategory, selectedYear, selectedMedium, subjectSearch])
+
+  const handleStartExam = (paper: PaperItem) => {
+    if (paper.isCustom || String(paper.id).startsWith('custom-')) {
+      navigate(`/previous-papers/custom-exam/${paper.id}`)
+      return
+    }
+    const target = `/previous-papers/test/${paper.id}`
+    const studentToken = localStorage.getItem('tnpsc_student_token')
+    if (!isAuthenticated || !studentToken) {
+      savePostLoginRedirect(target)
+      navigate(buildAuthRedirectUrl('login', target), { state: { from: target } })
+      return
+    }
+    navigate(target)
+  }
+
+  const handleStartPractice = (paper: PaperItem) => {
+    navigate(`/previous-papers/practice/${paper.id}`)
+  }
+
+  const handleRemoveCustomSet = (id: string) => {
+    setCustomSets(deleteCustomPaperSet(id))
+  }
 
   return (
     <div className="papers">
@@ -159,18 +206,8 @@ const PreviousPapers = () => {
         </div>
 
         {/* Secondary Filters: Year, Medium, Subject */}
-        <div
-          className="glass"
-          style={{
-            padding: '0.85rem 1.1rem',
-            borderRadius: '14px',
-            display: 'grid',
-            gridTemplateColumns: 'repeat(auto-fit, minmax(175px, 1fr))',
-            gap: '0.75rem',
-            alignItems: 'center',
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', color: '#cbd5e1', fontSize: '0.86rem', fontWeight: 600 }}>
+        <div className="papers-filter-bar glass">
+          <div className="papers-filter-label">
             <Filter size={15} />
             <span>Filter Papers</span>
           </div>
@@ -178,14 +215,7 @@ const PreviousPapers = () => {
             value={selectedYear}
             onChange={(e) => setSelectedYear(e.target.value)}
             aria-label="Filter by Examination Year"
-            style={{
-              padding: '0.55rem 0.75rem',
-              borderRadius: '10px',
-              background: 'rgba(15, 23, 42, 0.75)',
-              border: '1px solid rgba(255, 255, 255, 0.14)',
-              color: '#f8fafc',
-              fontSize: '0.86rem',
-            }}
+            className="papers-filter-control"
           >
             <option value="all">All Years</option>
             {availableYears.map((yr) => (
@@ -198,14 +228,7 @@ const PreviousPapers = () => {
             value={selectedMedium}
             onChange={(e) => setSelectedMedium(e.target.value)}
             aria-label="Filter by Medium"
-            style={{
-              padding: '0.55rem 0.75rem',
-              borderRadius: '10px',
-              background: 'rgba(15, 23, 42, 0.75)',
-              border: '1px solid rgba(255, 255, 255, 0.14)',
-              color: '#f8fafc',
-              fontSize: '0.86rem',
-            }}
+            className="papers-filter-control"
           >
             <option value="all">All Mediums (Tamil &amp; English)</option>
             <option value="Tamil">Tamil Medium</option>
@@ -217,14 +240,7 @@ const PreviousPapers = () => {
             onChange={(e) => setSubjectSearch(e.target.value)}
             placeholder="Filter by subject or title..."
             aria-label="Filter by Subject"
-            style={{
-              padding: '0.55rem 0.75rem',
-              borderRadius: '10px',
-              background: 'rgba(15, 23, 42, 0.75)',
-              border: '1px solid rgba(255, 255, 255, 0.14)',
-              color: '#f8fafc',
-              fontSize: '0.86rem',
-            }}
+            className="papers-filter-control"
           />
         </div>
 
@@ -234,14 +250,16 @@ const PreviousPapers = () => {
             <div className="table-col">Exam Stream</div>
             <div className="table-col">Subjects &amp; Paper Details</div>
             <div className="table-col">Questions</div>
-            <div className="table-col">Actions</div>
+            <div className="table-col actions-header-col">
+              <span className="papers-actions-header-label">Actions</span>
+            </div>
           </div>
           <AnimatePresence mode="wait">
-            {loading ? (
+            {loading && allPapers.length === 0 ? (
               <div style={{ padding: '2rem', textAlign: 'center', color: '#94a3b8' }}>
                 Loading published previous year papers...
               </div>
-            ) : errorMsg ? (
+            ) : errorMsg && allPapers.length === 0 ? (
               <div style={{ padding: '2rem', textAlign: 'center', color: '#fca5a5' }}>
                 {errorMsg}
               </div>
@@ -257,7 +275,7 @@ const PreviousPapers = () => {
                   initial={{ opacity: 0, x: -15 }}
                   animate={{ opacity: 1, x: 0 }}
                   exit={{ opacity: 0, x: -15 }}
-                  transition={{ duration: 0.35, delay: index * 0.04 }}
+                  transition={{ duration: 0.35, delay: Math.min(index, 12) * 0.03 }}
                 >
                   <div className="table-col">
                     <div className="year-badge">
@@ -265,7 +283,10 @@ const PreviousPapers = () => {
                       <span>{paper.year}</span>
                     </div>
                   </div>
-                  <div className="table-col exam-name">{paper.exam}</div>
+                  <div className="table-col exam-name">
+                    <span>{paper.exam}</span>
+                    {paper.isCustom && <span className="papers-custom-badge">Custom JSON</span>}
+                  </div>
                   <div className="table-col" style={{ flexDirection: 'column', alignItems: 'flex-start', gap: '0.25rem' }}>
                     <span>{paper.subjects}</span>
                     <span style={{ fontSize: '0.76rem', color: '#94a3b8' }}>
@@ -280,21 +301,33 @@ const PreviousPapers = () => {
                       type="button"
                       className="papers-start-exam-btn"
                       disabled={paper.questions === 0}
-                      onClick={() => {
-                        const target = `/previous-papers/test/${paper.id}`
-                        const studentToken = localStorage.getItem('tnpsc_student_token')
-                        if (!isAuthenticated || !studentToken) {
-                          savePostLoginRedirect(target)
-                          navigate(buildAuthRedirectUrl('login', target), { state: { from: target } })
-                          return
-                        }
-                        navigate(target)
-                      }}
+                      onClick={() => handleStartExam(paper)}
                       title={`Start online examination for ${paper.exam} (${paper.year})`}
                     >
                       <Play size={14} fill="currentColor" />
                       <span>Start Exam</span>
                     </button>
+                    <button
+                      type="button"
+                      className="papers-practice-btn"
+                      disabled={paper.questions === 0}
+                      onClick={() => handleStartPractice(paper)}
+                      title={`Practice ${paper.exam} (${paper.year}) with instant answers & explanations`}
+                    >
+                      <BookOpen size={14} />
+                      <span>Practice</span>
+                    </button>
+                    {paper.isCustom && (
+                      <button
+                        type="button"
+                        className="papers-remove-custom-btn"
+                        onClick={() => handleRemoveCustomSet(String(paper.id))}
+                        aria-label={`Remove ${paper.subjects}`}
+                        title="Remove custom JSON set"
+                      >
+                        <Trash2 size={14} />
+                      </button>
+                    )}
                   </div>
                 </motion.div>
               ))

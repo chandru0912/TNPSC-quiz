@@ -32,6 +32,7 @@ import { isLocalOllamaEnvironmentAllowed } from './services/ai/providers/ollama/
 import driveRouter from './routes/drive';
 import studentRouter from './routes/student';
 import previousPapersRouter, { adminPreviousPapersRouter } from './routes/previousPapersRoutes';
+import testBatchRouter, { adminTestBatchRouter } from './routes/testBatchRoutes';
 import { getStudentDashboardData } from './services/studentDashboardService';
 import analyticsRouter from './routes/analyticsRoutes';
 import studyManagementRouter from './routes/studyMaterialsManagementRoutes';
@@ -520,6 +521,9 @@ const publicExamCatalogCache = responseCacheMiddleware({
 
 app.use(['/api/admin/previous-papers', '/admin/previous-papers', '/api/api/admin/previous-papers'], requireSchemaMiddleware, invalidateMcqCache, adminPreviousPapersRouter);
 app.use(['/api/previous-papers', '/previous-papers', '/api/api/previous-papers'], requireSchemaMiddleware, mcqPracticeLimiter, publicExamCatalogCache, previousPapersRouter);
+
+app.use(['/api/admin/test-batches', '/admin/test-batches', '/api/api/admin/test-batches'], requireSchemaMiddleware, invalidateMcqCache, adminTestBatchRouter);
+app.use(['/api/test-batches', '/test-batches', '/api/api/test-batches'], requireSchemaMiddleware, mcqPracticeLimiter, testBatchRouter);
 
 app.get(['/api/dashboard/performance', '/dashboard/performance'], requireSchemaMiddleware, generalStudentApiLimiter, requireStudentAuth, async (req: StudentAuthenticatedRequest, res: Response) => {
   try {

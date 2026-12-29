@@ -82,6 +82,7 @@ const CurrentAffairs = lazyWithRetry(() => import('./pages/CurrentAffairs'))
 const StudyMaterialsPractice = lazyWithRetry(() => import('./pages/StudyMaterialsPractice'))
 const StudyNotesPage = lazyWithRetry(() => import('./pages/StudyNotesPage'))
 const MockTests = lazyWithRetry(() => import('./pages/MockTests'))
+const TestBatch = lazyWithRetry(() => import('./pages/TestBatch'))
 const PreviousPapers = lazyWithRetry(() => import('./pages/PreviousPapers'))
 const PreviousPaperTest = lazyWithRetry(() => import('./pages/PreviousPaperTest'))
 const MarkList = lazyWithRetry(() => import('./pages/MarkList'))
@@ -169,6 +170,7 @@ function AppShell() {
       '/practice',
       '/current-affairs',
       '/mock-tests',
+      '/test-batch',
       '/previous-papers',
       '/mark-list',
       '/progress-tracker',
@@ -229,11 +231,7 @@ function AppShell() {
       <AiOfficeBackdrop />
 
       {!isPrivateOwnerRoute && <StudentPreviewBanner />}
-      {shouldShowGlobalNavbar && (
-        <WebsiteLanguageScope enabled={!isAdmin && !isPrivateOwnerRoute}>
-          <Navbar />
-        </WebsiteLanguageScope>
-      )}
+      {shouldShowGlobalNavbar && <Navbar forceLang="en" />}
 
       <main className={`main-content ${!shouldShowGlobalNavbar ? 'no-global-header' : ''} ${isAdmin ? 'admin-main-mode' : ''} ${isDashboardRoute ? 'student-dashboard-main-mode' : ''}`}>
         <ErrorBoundary
@@ -302,13 +300,18 @@ function AppShell() {
 
             {/* Protected Previous Papers & Mark List Routes */}
             <Route element={<RequireStudentAuthRoute />}>
-              <Route path="/previous-papers/test/:paperId" element={<PreviousPaperTest />} />
+              <Route path="/previous-papers/test/:paperId" element={<PreviousPaperTest mode="exam" />} />
               <Route path="/mark-list" element={<MarkList />} />
             </Route>
             <Route path="/practice" element={<MCQPractice />} />
             <Route path="/practice/*" element={<MCQPractice />} />
             <Route path="/mock-tests" element={<MockTests />} />
+            <Route path="/test-batch" element={<TestBatch />} />
+            <Route path="/test-batch/practice/:paperId" element={<PreviousPaperTest mode="practice" source="test-batch" />} />
+            <Route path="/test-batch/test/:paperId" element={<PreviousPaperTest mode="exam" source="test-batch" />} />
             <Route path="/previous-papers" element={<PreviousPapers />} />
+            <Route path="/previous-papers/practice/:paperId" element={<PreviousPaperTest mode="practice" />} />
+            <Route path="/previous-papers/custom-exam/:paperId" element={<PreviousPaperTest mode="exam" isCustom />} />
             <Route path="/progress-tracker" element={<ProgressTracker />} />
             <Route path="/performance-analytics" element={<PerformanceAnalytics />} />
           </Route>
@@ -327,8 +330,8 @@ function AppShell() {
       </main>
 
       {!isPrivateOwnerRoute && !isDashboardRoute && (
-        <WebsiteLanguageScope enabled={!isAdmin}>
-          <SiteFooter />
+        <WebsiteLanguageScope enabled={!isAdmin && !isHomePage}>
+          <SiteFooter lockedEnglish={isHomePage} />
         </WebsiteLanguageScope>
       )}
       <AppUpdateBanner />

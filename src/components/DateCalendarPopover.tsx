@@ -45,6 +45,8 @@ interface DateCalendarPopoverProps {
    * page can load that month's dateDetails with its existing fetch.
    */
   onVisibleMonthChange?: (month: string) => void
+  /** Lock calendar popover to English (used on locked Dashboard route). */
+  lockedEnglish?: boolean
 }
 
 const parseDateValue = (value?: string) => {
@@ -74,6 +76,7 @@ const DateCalendarPopover = ({
   solidBackground = false,
   dateDetails,
   onVisibleMonthChange,
+  lockedEnglish = false,
 }: DateCalendarPopoverProps = {}) => {
   const [today] = useState(() => new Date())
   const triggerRef = useRef<HTMLButtonElement>(null)
@@ -355,7 +358,16 @@ const DateCalendarPopover = ({
           {open && (
             <motion.div
               ref={popoverRef}
-              className={`date-pop${solidBackground ? ' date-pop--solid' : ''}`}
+              className={`date-pop${solidBackground ? ' date-pop--solid' : ''}${lockedEnglish ? ' locked-english-route notranslate' : ''}`}
+              {...(lockedEnglish
+                ? {
+                    lang: 'en',
+                    'data-locale': 'en',
+                    'data-route-locked': 'true',
+                    'data-no-translate': 'true',
+                    translate: 'no' as const,
+                  }
+                : {})}
               style={{ top: position.top, left: position.left, width: position.width }}
               initial={{ opacity: 0, y: -8, scale: 0.97 }}
               animate={{ opacity: 1, y: 0, scale: 1 }}

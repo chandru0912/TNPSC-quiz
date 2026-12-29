@@ -6,6 +6,7 @@
   width: 100%;
   max-width: 100%;
   min-height: var(--navbar-height, 60px);
+  font-variant-numeric: tabular-nums;
   margin: 0;
   z-index: 1000;
   display: flex;
@@ -242,6 +243,8 @@
   color: var(--text-secondary);
   font-size: 0.8125rem;
   font-weight: 550;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
   border-radius: 9999px;
   background: rgba(255, 255, 255, 0.05);
   backdrop-filter: blur(12px) saturate(160%);
