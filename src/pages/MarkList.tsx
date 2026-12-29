@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   Award,
   BookOpen,
@@ -7,15 +7,16 @@ import {
   ChevronDown,
   ChevronUp,
   Clock,
+  Download,
   Eye,
   FileText,
   Filter,
-  GraduationCap,
   History,
   Layers,
   Loader2,
   RefreshCw,
   RotateCcw,
+  Search,
   Target,
   Trophy,
   X,
@@ -25,8 +26,21 @@ import {
 import { apiFetch } from '../utils/api'
 import { subscribeStudentSync } from '../utils/studentSync'
 import { useStudyTimeTracker } from '../hooks/useStudyTimeTracker'
+import { useStudentAuth } from '../context/StudentAuthContext'
 import { AwardShieldLogo, type AchievementAwardResult, type AchievementAwardTier } from '../components/exam/AchievementAwards'
+import {
+  SourceComparisonBoxes,
+  SOURCE_ORDER,
+  SOURCE_META_MAP,
+  getCanonicalKeyFromBackend,
+  type CanonicalSourceKey,
+  type SourceComparisonBoxData,
+  type SourceComparisonKey,
+} from '../components/analytics/SourceComparisonBoxes'
 import './MarkList.css'
+
+type SourceTypeKey = 'samacheer' | 'current_affairs' | 'test_batch' | 'mock_test' | 'pyq'
+type MarkListChipKey = 'all' | CanonicalSourceKey
 
 interface AttemptItem {
   id: number
@@ -35,6 +49,15 @@ interface AttemptItem {
   testKey: string
   testTitle: string
   resultCategory: 'mcq_practice' | 'previous_paper' | 'mock_test'
+  sourceType?: SourceTypeKey
+  sourceLabel?: string
+  sourceShortLabel?: string
+  moduleSourceLabel?: string
+  subSourceLabel?: string | null
+  isTestBatch?: boolean
+  testBatchOrigin?: 'module' | 'subscription' | null
+  currentAffairsDate?: string | null
+  batchId?: string | null
   testCategory?: 'lesson_wise' | 'unit_wise' | 'full_length' | null
   testCategoryLabel?: string | null
   assessmentType: string
@@ -54,6 +77,9 @@ interface AttemptItem {
   correctAnswers: number
   incorrectAnswers: number
   unansweredQuestions: number
+  unansweredECount?: number
+  droppedCount?: number
+  multiAnswerCount?: number
   marksObtained: number
   maxMarks: number
   negativeMarks: number
@@ -74,6 +100,15 @@ interface GroupedTestResult {
   testId: string | null
   testTitle: string
   resultCategory: 'mcq_practice' | 'previous_paper' | 'mock_test'
+  sourceType?: SourceTypeKey
+  sourceLabel?: string
+  sourceShortLabel?: string
+  moduleSourceLabel?: string
+  subSourceLabel?: string | null
+  isTestBatch?: boolean
+  testBatchOrigin?: 'module' | 'subscription' | null
+  currentAffairsDate?: string | null
+  batchId?: string | null
   testCategory?: 'lesson_wise' | 'unit_wise' | 'full_length' | null
   testCategoryLabel?: string | null
   groupId: string
@@ -96,6 +131,31 @@ interface GroupedTestResult {
   attempts: AttemptItem[]
 }
 
+interface SourceComparisonRow extends SourceComparisonBoxData {
+  sourceType: SourceTypeKey
+  label: string
+  shortLabel: string
+  testsCount: number
+  totalAttempts: number
+  firstAttemptAverage: number
+  bestAttemptAverage: number
+  latestAttemptAverage: number
+  averagePercentage: number
+  bestPercentage: number
+  latestPercentage: number
+  accuracy: number
+  improvement: number
+  historicalAverage: number
+  recentAverage: number
+  recentDelta: number
+  isOverlapping: boolean
+  overlapCount: number
+  goldCount?: number
+  platinumCount?: number
+  silverCount?: number
+  totalAwards?: number
+}
+
 interface MarkListResponse {
   summary: {
     totalTestsCompleted: number
@@ -104,6 +164,10 @@ interface MarkListResponse {
     overallMarksObtained: number
     overallMaxMarks: number
     overallAccuracy: number
+    firstAttemptAverage?: number
+    bestAttemptAverage?: number
+    latestAttemptAverage?: number
+    overallImprovement?: number
     totalAwardsEarned: number
     goldCount: number
     platinumCount: number
@@ -111,12 +175,25 @@ interface MarkListResponse {
     mcqPracticeCount: number
     previousPapersCount: number
     mockTestsCount?: number
+    currentAffairsCount?: number
+    testBatchCount?: number
   }
+  sourceComparison?: SourceComparisonRow[]
   counts: {
     all: number
     mcq_practice: number
+    current_affairs?: number
     previous_paper: number
     mock_test: number
+    test_batch?: number
+  }
+  sourceCounts?: {
+    all: number
+    samacheer: number
+    current_affairs: number
+    test_batch: number
+    mock_test?: number
+    pyq: number
   }
   availableFilters: {
     groups: { id: string; label: string }[]
@@ -127,9 +204,12 @@ interface MarkListResponse {
     years: number[]
     testCategories?: { id: string; label: string }[]
   }
+  allResults?: GroupedTestResult[]
   mcqPracticeResults: GroupedTestResult[]
   previousPaperResults: GroupedTestResult[]
   mockTestResults?: GroupedTestResult[]
+  currentAffairsResults?: GroupedTestResult[]
+  testBatchResults?: GroupedTestResult[]
 }
 
 interface DetailedQuestionResponse {
@@ -139,9 +219,16 @@ interface DetailedQuestionResponse {
   options: string[]
   subject: string | null
   topic: string | null
+  explanation?: string | null
   selectedOption: number | null
+  selectedOptionLabel?: string
   correctAnswer: number | null
-  status: 'correct' | 'incorrect' | 'unanswered'
+  acceptedAnswers?: number[]
+  keyStatus?: 'valid' | 'dropped' | 'multi_answer'
+  isOptionE?: boolean
+  isDropped?: boolean
+  isMultiAnswer?: boolean
+  status: 'correct' | 'incorrect' | 'unanswered' | 'option_e' | 'dropped'
   isCorrect: boolean
   marksAwarded: number
 }
@@ -151,6 +238,9 @@ interface DetailedScorecard {
   testName: string
   attemptNumber: number
   resultCategory: 'mcq_practice' | 'previous_paper' | 'mock_test'
+  sourceType?: SourceTypeKey
+  sourceLabel?: string
+  batchId?: string | null
   testCategory?: 'lesson_wise' | 'unit_wise' | 'full_length' | null
   testCategoryLabel?: string | null
   negativeMarks?: number
@@ -173,9 +263,20 @@ interface DetailedScorecard {
   awardType: AchievementAwardResult
   grade: string | null
   rank: number | null
-  totalParticipants: number | null
-  percentile: number | null
+  totalParticipants?: number | null
+  percentile?: number | null
   date: string
+  breakdown?: {
+    totalQuestions: number
+    correct: number
+    wrong: number
+    skippedBlank: number
+    optionE: number
+    skippedOrE: number
+    dropped: number
+    multiAnswer: number
+    negativeMarks: number
+  }
   questionResponses: DetailedQuestionResponse[]
 }
 
@@ -206,14 +307,18 @@ function toRomanUnit(unitId: number): string {
 }
 
 function optionLetter(idx: number | null): string {
-  if (idx === null || idx < 0) return 'Not Answered'
+  if (idx === null || idx < 0) return 'Skipped'
+  if (idx === 4) return 'E (Answer not known)'
   return String.fromCharCode(65 + idx)
 }
 
 export const MarkList: React.FC = () => {
   useStudyTimeTracker()
+  const { isAuthenticated, token } = useStudentAuth()
 
-  const [activeCategory, setActiveCategory] = useState<'all' | 'mcq_practice' | 'previous_paper' | 'mock_test'>('all')
+  const [activeFilterChip, setActiveFilterChip] = useState<MarkListChipKey>('all')
+  const [searchQuery, setSearchQuery] = useState<string>('')
+  const [sortBy, setSortBy] = useState<'newest' | 'highest' | 'title'>('newest')
   const [selectedTestCategory, setSelectedTestCategory] = useState<string>('all')
   const [selectedGroup, setSelectedGroup] = useState<string>('all')
   const [selectedSubject, setSelectedSubject] = useState<string>('all')
@@ -235,11 +340,19 @@ export const MarkList: React.FC = () => {
   const [selectedDetail, setSelectedDetail] = useState<DetailedScorecard | null>(null)
 
   const fetchMarkList = useCallback(async () => {
+    if (!isAuthenticated || !token || token === 'preview_admin_token') {
+      setData(null)
+      setErrorMsg(null)
+      setIsLoading(false)
+      return
+    }
     setIsLoading(true)
     setErrorMsg(null)
     try {
       const params = new URLSearchParams()
-      if (activeCategory !== 'all') params.set('category', activeCategory)
+      if (activeFilterChip !== 'all') {
+        params.set('sourceType', SOURCE_META_MAP[activeFilterChip].apiFilterKey)
+      }
       if (selectedTestCategory !== 'all') params.set('testCategory', selectedTestCategory)
       if (selectedGroup !== 'all') params.set('group', selectedGroup)
       if (selectedSubject !== 'all') params.set('subject', selectedSubject)
@@ -263,7 +376,9 @@ export const MarkList: React.FC = () => {
       setIsLoading(false)
     }
   }, [
-    activeCategory,
+    isAuthenticated,
+    token,
+    activeFilterChip,
     selectedTestCategory,
     selectedGroup,
     selectedSubject,
@@ -310,7 +425,9 @@ export const MarkList: React.FC = () => {
   }
 
   const resetFilters = () => {
-    setActiveCategory('all')
+    setActiveFilterChip('all')
+    setSearchQuery('')
+    setSortBy('newest')
     setSelectedTestCategory('all')
     setSelectedGroup('all')
     setSelectedSubject('all')
@@ -323,7 +440,9 @@ export const MarkList: React.FC = () => {
   }
 
   const hasActiveFilters =
-    activeCategory !== 'all' ||
+    activeFilterChip !== 'all' ||
+    searchQuery.trim() !== '' ||
+    sortBy !== 'newest' ||
     selectedTestCategory !== 'all' ||
     selectedGroup !== 'all' ||
     selectedSubject !== 'all' ||
@@ -341,6 +460,10 @@ export const MarkList: React.FC = () => {
     overallMarksObtained: 0,
     overallMaxMarks: 0,
     overallAccuracy: 0,
+    firstAttemptAverage: 0,
+    bestAttemptAverage: 0,
+    latestAttemptAverage: 0,
+    overallImprovement: 0,
     totalAwardsEarned: 0,
     goldCount: 0,
     platinumCount: 0,
@@ -350,7 +473,30 @@ export const MarkList: React.FC = () => {
     mockTestsCount: 0,
   }
 
-  const counts = data?.counts || { all: 0, mcq_practice: 0, previous_paper: 0, mock_test: 0 }
+  const counts = data?.counts || {
+    all: 0,
+    mcq_practice: 0,
+    current_affairs: 0,
+    previous_paper: 0,
+    mock_test: 0,
+    test_batch: 0,
+  }
+  const sourceCounts = data?.sourceCounts || {
+    all: counts.all,
+    samacheer: counts.mcq_practice,
+    current_affairs: counts.current_affairs ?? 0,
+    test_batch: counts.test_batch ?? 0,
+    mock_test: counts.mock_test,
+    pyq: counts.previous_paper,
+  }
+  const chipCounts: Record<MarkListChipKey, number> = {
+    all: counts.all,
+    mcq_practice: sourceCounts.samacheer ?? counts.mcq_practice,
+    mock_test: sourceCounts.mock_test ?? counts.mock_test,
+    current_affairs: sourceCounts.current_affairs ?? counts.current_affairs ?? 0,
+    previous_year_paper: sourceCounts.pyq ?? counts.previous_paper,
+    test_batch: sourceCounts.test_batch ?? counts.test_batch ?? 0,
+  }
   const availableFilters = data?.availableFilters || {
     groups: [],
     subjects: [],
@@ -361,9 +507,81 @@ export const MarkList: React.FC = () => {
     testCategories: [],
   }
 
-  const mcqResults = data?.mcqPracticeResults || []
-  const pypResults = data?.previousPaperResults || []
-  const mockResults = data?.mockTestResults || []
+  const filterAndSort = useCallback(
+    (list: GroupedTestResult[]) => {
+      const q = searchQuery.trim().toLowerCase()
+      const filtered = q
+        ? list.filter(
+            (item) =>
+              item.testTitle.toLowerCase().includes(q) ||
+              item.subjectLabel.toLowerCase().includes(q) ||
+              (item.sourceLabel || '').toLowerCase().includes(q) ||
+              (item.subSourceLabel || '').toLowerCase().includes(q) ||
+              (item.lessonTitle || '').toLowerCase().includes(q)
+          )
+        : list
+      const copy = [...filtered]
+      if (sortBy === 'highest') {
+        copy.sort((a, b) => b.latestAttempt.percentage - a.latestAttempt.percentage)
+      } else if (sortBy === 'title') {
+        copy.sort((a, b) => a.testTitle.localeCompare(b.testTitle))
+      } else {
+        copy.sort(
+          (a, b) =>
+            new Date(b.latestAttempt.completedAt).getTime() - new Date(a.latestAttempt.completedAt).getTime() ||
+            b.latestAttempt.id - a.latestAttempt.id
+        )
+      }
+      return copy
+    },
+    [searchQuery, sortBy]
+  )
+
+  const unifiedResults = useMemo(() => {
+    if (data?.allResults) return filterAndSort(data.allResults)
+    const fallbackCombined = [
+      ...(data?.mcqPracticeResults || []),
+      ...(data?.previousPaperResults || []),
+      ...(data?.mockTestResults || []),
+      ...(data?.currentAffairsResults || []),
+      ...(data?.testBatchResults || []),
+    ]
+    return filterAndSort(fallbackCombined)
+  }, [data, filterAndSort])
+
+  const exportCsv = () => {
+    const rows = unifiedResults
+    const header = ['Source', 'Exam / Test Title', 'Date', 'Total Questions', 'Attempted', 'Correct', 'Wrong', 'Unanswered/Option E', 'Score', 'Max Marks', 'Percentage', 'Accuracy', 'Dropped', 'Multi-Answer']
+    const csvLines = [
+      header.join(','),
+      ...rows.map((r) => {
+        const a = r.latestAttempt
+        return [
+          `"${(r.sourceLabel || r.sourceShortLabel || r.resultCategory).replace(/"/g, '""')}"`,
+          `"${r.testTitle.replace(/"/g, '""')}"`,
+          `"${a.date}"`,
+          a.totalQuestions,
+          a.attemptedQuestions,
+          a.correctAnswers,
+          a.incorrectAnswers,
+          a.unansweredQuestions + (a.unansweredECount || 0),
+          a.marksObtained,
+          a.maxMarks,
+          `${a.percentage}%`,
+          `${a.accuracy}%`,
+          a.droppedCount || 0,
+          a.multiAnswerCount || 0,
+        ].join(',')
+      }),
+    ]
+    const blob = new Blob([csvLines.join('\n')], { type: 'text/csv;charset=utf-8;' })
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = `tnpsc-mark-list-${new Date().toISOString().slice(0, 10)}.csv`
+    link.click()
+    URL.revokeObjectURL(url)
+  }
 
   const renderAwardBadge = (awardType: AchievementAwardResult) => {
     if (!awardType || awardType === 'NONE') return null
@@ -385,21 +603,48 @@ export const MarkList: React.FC = () => {
   const renderResultCard = (item: GroupedTestResult) => {
     const latest = item.latestAttempt
     const best = item.bestAttempt
-    const isExpanded = Boolean(expandedTestKeys[`${item.resultCategory}::${item.testKey}`])
-    const expandKey = `${item.resultCategory}::${item.testKey}`
-    const isPreviousPaper = item.resultCategory === 'previous_paper'
-    const isMockTest = item.resultCategory === 'mock_test'
+    const expandKey = `${item.sourceType || item.resultCategory}::${item.testKey}`
+    const isExpanded = Boolean(expandedTestKeys[expandKey])
+    const isPreviousPaper = item.sourceType === 'pyq' || item.resultCategory === 'previous_paper'
+    const isCurrentAffairs = item.sourceType === 'current_affairs'
+    const isTestBatch = Boolean(item.isTestBatch || item.sourceType === 'test_batch')
+    const isMockTest = item.sourceType === 'mock_test' || (!isTestBatch && item.resultCategory === 'mock_test')
+    const sourceBadgeText =
+      item.sourceLabel ||
+      item.sourceShortLabel ||
+      (isTestBatch
+        ? 'Test Batch'
+        : isCurrentAffairs
+          ? 'Current Affairs'
+          : isPreviousPaper
+            ? 'Previous Year Paper'
+            : isMockTest
+              ? 'Mock Test'
+              : 'MCQ Practice')
+    const sourceClass = isTestBatch
+      ? 'cat-batch'
+      : isCurrentAffairs
+        ? 'cat-ca'
+        : isPreviousPaper
+          ? 'cat-pyp'
+          : isMockTest
+            ? 'cat-mock'
+            : 'cat-mcq'
 
-    const hierarchyParts: string[] = [item.groupLabel]
-    if (!isPreviousPaper) {
-      if (item.subjectLabel) hierarchyParts.push(item.subjectLabel)
-      if (item.standardId) hierarchyParts.push(`${item.standardId}th Standard`)
-      if (item.unitId) hierarchyParts.push(toRomanUnit(item.unitId))
-      if (item.lessonTitle) hierarchyParts.push(item.lessonTitle)
-    } else {
-      if (item.examName && item.examName !== item.groupLabel) hierarchyParts.push(item.examName)
-      if (item.examYear) hierarchyParts.push(`${item.examYear} Exam`)
-      if (item.subjectLabel) hierarchyParts.push(item.subjectLabel)
+    const hierarchyParts: string[] = isCurrentAffairs
+      ? ['Current Affairs', ...(item.currentAffairsDate ? [`Date: ${item.currentAffairsDate}`] : [])]
+      : [item.groupLabel]
+    if (!isCurrentAffairs) {
+      if (!isPreviousPaper) {
+        if (item.subjectLabel) hierarchyParts.push(item.subjectLabel)
+        if (item.standardId) hierarchyParts.push(`${item.standardId}th Standard`)
+        if (item.unitId) hierarchyParts.push(toRomanUnit(item.unitId))
+        if (item.lessonTitle && item.lessonTitle !== item.testTitle) hierarchyParts.push(item.lessonTitle)
+      } else {
+        if (item.examName && item.examName !== item.groupLabel) hierarchyParts.push(item.examName)
+        if (item.examYear) hierarchyParts.push(`${item.examYear} Exam`)
+        if (item.subjectLabel) hierarchyParts.push(item.subjectLabel)
+      }
     }
 
     return (
@@ -407,10 +652,13 @@ export const MarkList: React.FC = () => {
         <div className="ml-card-top">
           <div className="ml-card-header-left">
             <div className="ml-category-row">
-              <span className={`ml-cat-tag ${isPreviousPaper ? 'cat-pyp' : isMockTest ? 'cat-mock' : 'cat-mcq'}`}>
-                {isPreviousPaper ? 'Previous Year Paper' : isMockTest ? 'Mock Test' : 'MCQ Practice'}
+              <span className={`ml-cat-tag ${sourceClass}`}>
+                {sourceBadgeText}
               </span>
-              {isMockTest && item.testCategoryLabel && (
+              {item.subSourceLabel && (
+                <span className="ml-subcat-pill">{item.subSourceLabel}</span>
+              )}
+              {!item.subSourceLabel && item.testCategoryLabel && (
                 <span className="ml-subcat-pill">{item.testCategoryLabel}</span>
               )}
               {item.examYear && <span className="ml-year-pill">{item.examYear}</span>}
@@ -424,12 +672,13 @@ export const MarkList: React.FC = () => {
                   <span>{formatDuration(latest.timeSpentSeconds)}</span>
                 </span>
               )}
-              {item.totalAttempts > 1 && (
-                <span className="ml-attempts-pill">
-                  <History size={13} />
-                  <span>{item.totalAttempts} Attempts</span>
+              <span className="ml-attempts-pill">
+                <History size={13} />
+                <span>
+                  Attempt #{latest.attemptNumber}
+                  {item.totalAttempts > 1 ? ` · ${item.totalAttempts} Total` : ''}
                 </span>
-              )}
+              </span>
             </div>
 
             <div className="ml-hierarchy-trail" aria-label="Test hierarchy">
@@ -459,17 +708,25 @@ export const MarkList: React.FC = () => {
             <span className="ml-metric-label">Total Questions</span>
             <strong className="ml-metric-val">{latest.totalQuestions}</strong>
           </div>
+          <div className="ml-metric-box">
+            <span className="ml-metric-label">Attempted</span>
+            <strong className="ml-metric-val">{latest.attemptedQuestions}</strong>
+          </div>
           <div className="ml-metric-box metric-correct">
             <span className="ml-metric-label">Correct</span>
             <strong className="ml-metric-val">{latest.correctAnswers}</strong>
           </div>
           <div className="ml-metric-box metric-wrong">
-            <span className="ml-metric-label">Incorrect</span>
+            <span className="ml-metric-label">Wrong</span>
             <strong className="ml-metric-val">{latest.incorrectAnswers}</strong>
           </div>
           <div className="ml-metric-box metric-unanswered">
-            <span className="ml-metric-label">Unanswered</span>
-            <strong className="ml-metric-val">{latest.unansweredQuestions}</strong>
+            <span className="ml-metric-label">
+              {latest.unansweredECount ? `Skipped / E (${latest.unansweredECount})` : 'Unanswered'}
+            </span>
+            <strong className="ml-metric-val">
+              {latest.unansweredQuestions}
+            </strong>
           </div>
           <div className="ml-metric-box metric-marks">
             <span className="ml-metric-label">Marks Obtained</span>
@@ -584,18 +841,29 @@ export const MarkList: React.FC = () => {
               </span>
             </h1>
             <p className="marklist-subtitle">
-              Real-time examination results, marks, accuracy, awards, and attempt history across MCQ Practice, Previous Year Papers, and Mock Tests
+              All your test results sorted latest first across MCQ Practice, Mock Test, Current Affairs, Previous Year Paper, and Test Batch
             </p>
           </div>
-          <button
-            type="button"
-            className="ml-btn ml-btn-secondary"
-            onClick={() => void fetchMarkList()}
-            disabled={isLoading}
-          >
-            <RefreshCw size={15} className={isLoading ? 'ml-spin' : ''} />
-            <span>Refresh Results</span>
-          </button>
+          <div style={{ display: 'flex', gap: '0.6rem', flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              className="ml-btn ml-btn-secondary"
+              onClick={exportCsv}
+              disabled={unifiedResults.length === 0}
+            >
+              <Download size={15} />
+              <span>Export CSV</span>
+            </button>
+            <button
+              type="button"
+              className="ml-btn ml-btn-secondary"
+              onClick={() => void fetchMarkList()}
+              disabled={isLoading}
+            >
+              <RefreshCw size={15} className={isLoading ? 'ml-spin' : ''} />
+              <span>Refresh Results</span>
+            </button>
+          </div>
         </header>
 
         {/* Top Summary Statistics */}
@@ -643,6 +911,36 @@ export const MarkList: React.FC = () => {
           </div>
 
           <div className="ml-summary-card glass">
+            <div className="ml-summary-icon icon-purple">
+              <History size={20} />
+            </div>
+            <div>
+              <span className="ml-summary-label">First Attempt Avg</span>
+              <strong className="ml-summary-value">{summary.firstAttemptAverage ?? 0}%</strong>
+            </div>
+          </div>
+
+          <div className="ml-summary-card glass">
+            <div className="ml-summary-icon icon-gold">
+              <Trophy size={20} />
+            </div>
+            <div>
+              <span className="ml-summary-label">Best Attempt Avg</span>
+              <strong className="ml-summary-value text-green">{summary.bestAttemptAverage ?? 0}%</strong>
+            </div>
+          </div>
+
+          <div className="ml-summary-card glass">
+            <div className="ml-summary-icon icon-blue">
+              <Target size={20} />
+            </div>
+            <div>
+              <span className="ml-summary-label">Latest Attempt Avg</span>
+              <strong className="ml-summary-value">{summary.latestAttemptAverage ?? 0}%</strong>
+            </div>
+          </div>
+
+          <div className="ml-summary-card glass">
             <div className="ml-summary-icon icon-gold">
               <Award size={20} />
             </div>
@@ -679,44 +977,37 @@ export const MarkList: React.FC = () => {
           </div>
         </section>
 
-        {/* Result Category Tabs */}
-        <div className="ml-category-tabs glass" role="tablist" aria-label="Result categories">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeCategory === 'all'}
-            className={`ml-cat-tab ${activeCategory === 'all' ? 'active' : ''}`}
-            onClick={() => setActiveCategory('all')}
-          >
-            All Results <span className="ml-tab-count">{counts.all}</span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeCategory === 'mcq_practice'}
-            className={`ml-cat-tab ${activeCategory === 'mcq_practice' ? 'active' : ''}`}
-            onClick={() => setActiveCategory('mcq_practice')}
-          >
-            MCQ Practice Results <span className="ml-tab-count">{counts.mcq_practice}</span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeCategory === 'previous_paper'}
-            className={`ml-cat-tab ${activeCategory === 'previous_paper' ? 'active' : ''}`}
-            onClick={() => setActiveCategory('previous_paper')}
-          >
-            Previous Papers Results <span className="ml-tab-count">{counts.previous_paper}</span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeCategory === 'mock_test'}
-            className={`ml-cat-tab ${activeCategory === 'mock_test' ? 'active' : ''}`}
-            onClick={() => setActiveCategory('mock_test')}
-          >
-            Mock Test Results <span className="ml-tab-count">{counts.mock_test}</span>
-          </button>
+        {/* Source-wise Average Comparison Cards (All 5 Sources in canonical SOURCE_ORDER) */}
+        <SourceComparisonBoxes
+          boxes={data?.sourceComparison}
+          activeSource={activeFilterChip === 'all' ? 'all' : SOURCE_META_MAP[activeFilterChip].backendKey}
+          onSelectSource={(src: 'all' | SourceComparisonKey) => {
+            setActiveFilterChip(getCanonicalKeyFromBackend(src))
+          }}
+        />
+
+        {/* Single Unified Row of Source Filter Chips synced with SOURCE_ORDER */}
+        <div className="ml-filter-chips-bar glass" role="tablist" aria-label="Filter results by source">
+          {[
+            { id: 'all' as const, label: 'All', count: chipCounts.all },
+            ...SOURCE_ORDER.map((key) => ({
+              id: key,
+              label: SOURCE_META_MAP[key].label,
+              count: chipCounts[key],
+            })),
+          ].map((chip) => (
+            <button
+              key={chip.id}
+              type="button"
+              role="tab"
+              aria-selected={activeFilterChip === chip.id}
+              className={`ml-filter-chip ${activeFilterChip === chip.id ? 'active' : ''}`}
+              onClick={() => setActiveFilterChip(chip.id)}
+            >
+              <span>{chip.label}</span>
+              <span className="ml-tab-count">{chip.count}</span>
+            </button>
+          ))}
         </div>
 
         {/* Result Filter Bar */}
@@ -733,6 +1024,30 @@ export const MarkList: React.FC = () => {
           </div>
 
           <div className="ml-filters-grid">
+            <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
+              <Search size={14} style={{ position: 'absolute', left: '0.7rem', color: 'rgba(226,232,240,0.55)', pointerEvents: 'none' }} />
+              <input
+                type="text"
+                className="ml-filter-input"
+                style={{ paddingLeft: '2rem', width: '100%' }}
+                placeholder="Search title, subject, source..."
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                aria-label="Search mark list results"
+              />
+            </div>
+
+            <select
+              className="ml-filter-input"
+              value={sortBy}
+              onChange={(e) => setSortBy(e.target.value as 'newest' | 'highest' | 'title')}
+              aria-label="Sort mark list results"
+            >
+              <option value="newest">Sort: Newest First</option>
+              <option value="highest">Sort: Highest Score</option>
+              <option value="title">Sort: Exam / Title A–Z</option>
+            </select>
+
             <select
               className="ml-filter-input"
               value={selectedGroup}
@@ -859,68 +1174,31 @@ export const MarkList: React.FC = () => {
           </div>
         ) : (
           <div className="ml-sections-stack">
-            {/* Section 1: MCQ Practice Results */}
-            {(activeCategory === 'all' || activeCategory === 'mcq_practice') && (
-              <section className="ml-results-section">
-                <div className="ml-section-heading">
-                  <h2>
-                    <BookOpen size={20} />
-                    <span>MCQ Practice Results</span>
-                  </h2>
-                  <span className="ml-section-badge">{mcqResults.length} Tests</span>
+            <section className="ml-results-section" aria-label="All Results">
+              <div className="ml-section-heading">
+                <h2>
+                  <BookOpen size={20} />
+                  <span>
+                    {activeFilterChip === 'all'
+                      ? 'All Results'
+                      : `${SOURCE_META_MAP[activeFilterChip].label} Results`}
+                  </span>
+                </h2>
+                <span className="ml-section-badge">{unifiedResults.length} Results</span>
+              </div>
+
+              {unifiedResults.length > 0 ? (
+                <div className="ml-cards-list">{unifiedResults.map(renderResultCard)}</div>
+              ) : (
+                <div className="ml-empty-box glass">
+                  <p>
+                    {!isAuthenticated || !token || token === 'preview_admin_token'
+                      ? 'No submitted test results to display. Sign in and complete a test in MCQ Practice, Current Affairs, Previous Year Papers, Mock Tests, or Test Batch to see your real scorecards here.'
+                      : 'No completed test results match your current filter.'}
+                  </p>
                 </div>
-
-                {mcqResults.length > 0 ? (
-                  <div className="ml-cards-list">{mcqResults.map(renderResultCard)}</div>
-                ) : (
-                  <div className="ml-empty-box glass">
-                    <p>No completed MCQ Practice results match your current filter.</p>
-                  </div>
-                )}
-              </section>
-            )}
-
-            {/* Section 2: Previous Papers Results */}
-            {(activeCategory === 'all' || activeCategory === 'previous_paper') && (
-              <section className="ml-results-section">
-                <div className="ml-section-heading">
-                  <h2>
-                    <FileText size={20} />
-                    <span>Previous Papers Results</span>
-                  </h2>
-                  <span className="ml-section-badge">{pypResults.length} Papers</span>
-                </div>
-
-                {pypResults.length > 0 ? (
-                  <div className="ml-cards-list">{pypResults.map(renderResultCard)}</div>
-                ) : (
-                  <div className="ml-empty-box glass">
-                    <p>No completed Previous Year Paper results match your current filter.</p>
-                  </div>
-                )}
-              </section>
-            )}
-
-            {/* Section 3: Mock Test Results */}
-            {(activeCategory === 'all' || activeCategory === 'mock_test') && (
-              <section className="ml-results-section">
-                <div className="ml-section-heading">
-                  <h2>
-                    <GraduationCap size={20} />
-                    <span>Mock Test Results</span>
-                  </h2>
-                  <span className="ml-section-badge">{mockResults.length} Tests</span>
-                </div>
-
-                {mockResults.length > 0 ? (
-                  <div className="ml-cards-list">{mockResults.map(renderResultCard)}</div>
-                ) : (
-                  <div className="ml-empty-box glass">
-                    <p>No completed Mock Test results match your current filter.</p>
-                  </div>
-                )}
-              </section>
-            )}
+              )}
+            </section>
           </div>
         )}
       </div>
@@ -991,20 +1269,30 @@ export const MarkList: React.FC = () => {
                 <div className="ml-detail-stats-grid">
                   <div className="ml-metric-box">
                     <span className="ml-metric-label">Total Questions</span>
-                    <strong className="ml-metric-val">{selectedDetail.totalQuestions}</strong>
+                    <strong className="ml-metric-val">{selectedDetail.breakdown?.totalQuestions ?? selectedDetail.totalQuestions}</strong>
                   </div>
                   <div className="ml-metric-box metric-correct">
                     <span className="ml-metric-label">Correct</span>
-                    <strong className="ml-metric-val">{selectedDetail.correctAnswers}</strong>
+                    <strong className="ml-metric-val">{selectedDetail.breakdown?.correct ?? selectedDetail.correctAnswers}</strong>
                   </div>
                   <div className="ml-metric-box metric-wrong">
-                    <span className="ml-metric-label">Incorrect</span>
-                    <strong className="ml-metric-val">{selectedDetail.incorrectAnswers}</strong>
+                    <span className="ml-metric-label">Wrong</span>
+                    <strong className="ml-metric-val">{selectedDetail.breakdown?.wrong ?? selectedDetail.incorrectAnswers}</strong>
                   </div>
                   <div className="ml-metric-box metric-unanswered">
-                    <span className="ml-metric-label">Unanswered</span>
-                    <strong className="ml-metric-val">{selectedDetail.unansweredQuestions}</strong>
+                    <span className="ml-metric-label">
+                      Skipped / Option E {(selectedDetail.breakdown?.optionE ?? 0) > 0 ? `(E: ${selectedDetail.breakdown?.optionE})` : ''}
+                    </span>
+                    <strong className="ml-metric-val">{selectedDetail.breakdown?.skippedOrE ?? selectedDetail.unansweredQuestions}</strong>
                   </div>
+                  {((selectedDetail.breakdown?.dropped ?? 0) > 0 || (selectedDetail.breakdown?.multiAnswer ?? 0) > 0) && (
+                    <div className="ml-metric-box" style={{ borderColor: 'rgba(251, 191, 36, 0.35)' }}>
+                      <span className="ml-metric-label">Dropped / Multi-Key</span>
+                      <strong className="ml-metric-val">
+                        {selectedDetail.breakdown?.dropped ?? 0} / {selectedDetail.breakdown?.multiAnswer ?? 0}
+                      </strong>
+                    </div>
+                  )}
                   <div className="ml-metric-box metric-marks">
                     <span className="ml-metric-label">Marks Obtained</span>
                     <strong className="ml-metric-val">
@@ -1038,17 +1326,25 @@ export const MarkList: React.FC = () => {
                             <span className={`ml-review-status status-${qr.status}`}>
                               {qr.status === 'correct' && <CheckCircle2 size={14} />}
                               {qr.status === 'incorrect' && <XCircle size={14} />}
-                              {qr.status === 'unanswered' && <MinusCircle size={14} />}
+                              {(qr.status === 'unanswered' || qr.status === 'option_e') && <MinusCircle size={14} />}
+                              {qr.status === 'dropped' && <Award size={14} />}
                               <span>
                                 {qr.status === 'correct'
                                   ? 'Correct'
                                   : qr.status === 'incorrect'
                                     ? 'Incorrect'
-                                    : 'Unanswered'}
+                                    : qr.status === 'option_e'
+                                      ? 'Option E (Answer not known)'
+                                      : qr.status === 'dropped'
+                                        ? 'Dropped in Final Key'
+                                        : 'Unanswered'}
                               </span>
                             </span>
+                            {qr.isMultiAnswer && (
+                              <span className="ml-subcat-pill">Multi-Answer Key</span>
+                            )}
                             <span className="ml-review-marks">
-                              Marks: <strong>+{qr.marksAwarded}</strong>
+                              Marks: <strong>{qr.marksAwarded >= 0 ? `+${qr.marksAwarded}` : qr.marksAwarded}</strong>
                             </span>
                           </div>
 
@@ -1058,22 +1354,30 @@ export const MarkList: React.FC = () => {
                             <span>
                               Your Answer:{' '}
                               <strong>
-                                {qr.selectedOption !== null && qr.options[qr.selectedOption]
+                                {qr.selectedOption !== null && qr.selectedOption !== 4 && qr.options[qr.selectedOption]
                                   ? `${optionLetter(qr.selectedOption)}) ${qr.options[qr.selectedOption]}`
-                                  : optionLetter(qr.selectedOption)}
+                                  : qr.selectedOptionLabel || optionLetter(qr.selectedOption)}
                               </strong>
                             </span>
-                            {qr.correctAnswer !== null && (
+                            {qr.correctAnswer !== null && !qr.isDropped && (
                               <span className="text-green">
                                 Correct Answer:{' '}
                                 <strong>
-                                  {qr.options[qr.correctAnswer]
-                                    ? `${optionLetter(qr.correctAnswer)}) ${qr.options[qr.correctAnswer]}`
-                                    : optionLetter(qr.correctAnswer)}
+                                  {qr.isMultiAnswer && qr.acceptedAnswers && qr.acceptedAnswers.length > 1
+                                    ? qr.acceptedAnswers.map((ans) => optionLetter(ans)).join(' / ')
+                                    : qr.options[qr.correctAnswer]
+                                      ? `${optionLetter(qr.correctAnswer)}) ${qr.options[qr.correctAnswer]}`
+                                      : optionLetter(qr.correctAnswer)}
                                 </strong>
                               </span>
                             )}
                           </div>
+
+                          {qr.explanation && (
+                            <div className="ml-review-explanation">
+                              <strong>Explanation:</strong> {qr.explanation}
+                            </div>
+                          )}
                         </div>
                       ))}
                     </div>

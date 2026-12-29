@@ -108,7 +108,7 @@ html {
   scroll-behavior: auto;
   overflow-y: auto;
   overflow-x: hidden;
-  scrollbar-gutter: auto;
+  scrollbar-gutter: stable;
   scroll-padding-top: var(--navbar-height, 60px);
 }
 

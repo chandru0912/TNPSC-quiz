@@ -1,10 +1,21 @@
 import pool from '../db';
 import { calculateSafePercentage } from './studentDashboardService';
 import { inferCanonicalSubject, normalizeTestKey } from './markListService';
+import { getStudentSubscriptionStatus } from './subscriptionPlansService';
+import {
+  AssessmentSourceType,
+  buildFiveSourceComparison,
+  ensureUnifiedAnalyticsSchema,
+  fetchUnmirroredCurrentAffairsAttempts,
+  formatSourceBadge,
+  normalizeAssessmentSourceType,
+} from './unifiedAnalyticsModel';
 
 export interface PerformanceAnalyticsFilters {
   group?: string;
+  unit?: string;
   subject?: string;
+  source?: string; // 'all' | 'samacheer' | 'current_affairs' | 'test_batch' | 'pyq'
   range?: string; // '7d' | '30d' | '90d' | 'all'
   from?: string;
   to?: string;
@@ -17,12 +28,23 @@ export interface AttemptPoint {
   testTitle: string;
   subject: string;
   category: string;
+  unitId: number | null;
+  sourceType: AssessmentSourceType;
+  sourceLabel: string;
+  sourceShortLabel: string;
+  isTestBatch?: boolean;
+  batchId: string | null;
+  pyqYear: number | null;
   attemptNumber: number;
   totalQuestions: number;
   attemptedQuestions: number;
   correctAnswers: number;
   wrongAnswers: number;
   unansweredQuestions: number;
+  unansweredECount: number;
+  droppedCount: number;
+  multiAnswerCount: number;
+  negativeMarks: number;
   score: number;
   maxScore: number;
   percentage: number;
@@ -35,6 +57,9 @@ export interface ComputedTestSummary {
   testTitle: string;
   subject: string;
   category: string;
+  sourceType: AssessmentSourceType;
+  sourceLabel: string;
+  sourceShortLabel: string;
   firstAttempt: number;
   bestAttempt: number;
   latestAttempt: number;
@@ -58,6 +83,9 @@ export function computeTestAttemptMetrics(attemptsAsc: AttemptPoint[]): Computed
     testTitle: latest.testTitle,
     subject: latest.subject,
     category: latest.category,
+    sourceType: latest.sourceType,
+    sourceLabel: latest.sourceLabel,
+    sourceShortLabel: latest.sourceShortLabel,
     firstAttempt: Math.round(first.percentage * 10) / 10,
     bestAttempt: Math.round(best * 10) / 10,
     latestAttempt: Math.round(latest.percentage * 10) / 10,
@@ -65,6 +93,26 @@ export function computeTestAttemptMetrics(attemptsAsc: AttemptPoint[]): Computed
     improvement,
     attempts: sorted,
   };
+}
+
+function normalizeSyllabusSubjectLabel(rawSubject?: string, testTitle?: string, sourceType?: AssessmentSourceType): string {
+  const combined = `${rawSubject || ''} ${testTitle || ''}`.toLowerCase();
+  if (sourceType === 'current_affairs' || combined.includes('current affairs') || combined.includes('current events')) {
+    return 'Current Affairs';
+  }
+  if (combined.includes('aptitude') || combined.includes('mental ability') || combined.includes('reasoning') || combined.includes('maths')) {
+    return 'Aptitude & Mental Ability';
+  }
+  if (combined.includes('general english') || /\benglish\b/.test(combined)) {
+    return 'General English';
+  }
+  if (combined.includes('tamil') || combined.includes('pothu tamil') || combined.includes('thirukkural')) {
+    return 'General Tamil';
+  }
+  if (combined.includes('general studies')) {
+    return 'General Studies';
+  }
+  return inferCanonicalSubject(rawSubject, testTitle);
 }
 
 function buildDateRangeFilter(range?: string, from?: string, to?: string): { startIso: string | null; endIso: string | null } {
@@ -80,20 +128,54 @@ function buildDateRangeFilter(range?: string, from?: string, to?: string): { sta
 }
 
 export async function getStudentPerformanceAnalytics(studentId: number, filters: PerformanceAnalyticsFilters = {}) {
+  await ensureUnifiedAnalyticsSchema();
   const { startIso, endIso } = buildDateRangeFilter(filters.range, filters.from, filters.to);
   const groupFilter = String(filters.group || 'all').trim().toLowerCase();
+  const unitFilterRaw = filters.unit !== undefined && filters.unit !== null ? String(filters.unit).trim() : 'all';
+  const unitFilterNum =
+    unitFilterRaw && unitFilterRaw !== 'all' && /^\d+$/.test(unitFilterRaw) ? Number(unitFilterRaw) : null;
   const subjectFilter = String(filters.subject || 'all').trim();
+  const rawSourceFilter = String(filters.source || 'all').trim().toLowerCase();
+  const sourceFilter =
+    rawSourceFilter === 'mcq_practice' || rawSourceFilter === 'samacheer'
+      ? 'samacheer'
+      : rawSourceFilter === 'mock_tests' || rawSourceFilter === 'mock_test'
+        ? 'mock_test'
+        : rawSourceFilter === 'previous_year_paper' ||
+            rawSourceFilter === 'previous_paper' ||
+            rawSourceFilter === 'previous_papers' ||
+            rawSourceFilter === 'pyq'
+          ? 'pyq'
+          : rawSourceFilter === 'current_affairs'
+            ? 'current_affairs'
+            : rawSourceFilter === 'test_batch'
+              ? 'test_batch'
+              : 'all';
+
+  const resolveGroupAliases = (g: string): string[] | null => {
+    const clean = g.toLowerCase().trim();
+    if (!clean || clean === 'all') return null;
+    if (clean === 'group_1' || clean === 'group1' || clean === 'group 1') return ['group1', 'group_1', 'group 1'];
+    if (clean === 'group_2_2a' || clean === 'group2_2a' || clean === 'group2' || clean === 'group2a' || clean === 'group 2') {
+      return ['group2_2a', 'group_2_2a', 'group2', 'group2a', 'group 2', 'group 2 & 2a'];
+    }
+    if (clean === 'group_4' || clean === 'group4' || clean === 'group4_vao' || clean === 'group 4') {
+      return ['group4', 'group_4', 'group4_vao', 'group 4'];
+    }
+    return [clean];
+  };
+  const groupAliases = resolveGroupAliases(groupFilter);
 
   const attemptWhere: string[] = [
     'student_id = $1',
     "COALESCE(status, 'completed') = 'completed'",
-    'attempted_questions > 0',
+    '(attempted_questions > 0 OR COALESCE(dropped_count, 0) > 0 OR COALESCE(unanswered_e_count, 0) > 0)',
   ];
   const attemptParams: any[] = [studentId];
 
-  if (groupFilter && groupFilter !== 'all') {
-    attemptParams.push(groupFilter);
-    attemptWhere.push(`LOWER(COALESCE(category, '')) = $${attemptParams.length}`);
+  if (groupAliases) {
+    attemptParams.push(groupAliases);
+    attemptWhere.push(`LOWER(COALESCE(category, '')) = ANY($${attemptParams.length}::text[])`);
   }
   if (startIso) {
     attemptParams.push(startIso);
@@ -111,9 +193,9 @@ export async function getStudentPerformanceAnalytics(studentId: number, filters:
     'selected_option >= 0',
   ];
   const qaParams: any[] = [studentId];
-  if (groupFilter && groupFilter !== 'all') {
-    qaParams.push(groupFilter);
-    qaWhere.push(`LOWER(COALESCE(category, '')) = $${qaParams.length}`);
+  if (groupAliases) {
+    qaParams.push(groupAliases);
+    qaWhere.push(`LOWER(COALESCE(category, '')) = ANY($${qaParams.length}::text[])`);
   }
   if (startIso) {
     qaParams.push(startIso);
@@ -124,12 +206,17 @@ export async function getStudentPerformanceAnalytics(studentId: number, filters:
     qaWhere.push(`attempted_at <= $${qaParams.length}::timestamptz`);
   }
 
-  const [attemptsRes, qaRes] = await Promise.all([
+  const [attemptsRes, qaRes, legacyCaRows, migratedMockKeysRes, subscriptionStatus] = await Promise.all([
     pool.query(
       `SELECT
-         id, test_id, test_key, test_title, category, subject,
+         id, test_id, test_key, test_title, category, subject, unit_id,
+         assessment_type, source_type, batch_id, pyq_year, mock_test_format,
          attempt_number, total_questions, attempted_questions,
          correct_answers, incorrect_answers, unanswered_questions,
+         COALESCE(negative_marks, 0)::numeric(8,2) AS negative_marks,
+         COALESCE(unanswered_e_count, 0)::int AS unanswered_e_count,
+         COALESCE(dropped_count, 0)::int AS dropped_count,
+         COALESCE(multi_answer_count, 0)::int AS multi_answer_count,
          score, max_score, percentage, time_spent_seconds,
          subject_breakdown, topic_breakdown, completed_at
        FROM mock_test_attempts
@@ -145,33 +232,135 @@ export async function getStudentPerformanceAnalytics(studentId: number, filters:
        WHERE ${qaWhere.join(' AND ')}`,
       qaParams
     ),
+    fetchUnmirroredCurrentAffairsAttempts(studentId),
+    pool
+      .query(
+        `SELECT legacy_mock_test_id::text AS id_str, legacy_mock_test_slug AS slug
+         FROM test_batch_tests
+         WHERE legacy_mock_test_id IS NOT NULL OR legacy_mock_test_slug IS NOT NULL`
+      )
+      .catch(() => ({ rows: [] as Array<{ id_str: string | null; slug: string | null }> })),
+    getStudentSubscriptionStatus(studentId).catch(() => null),
   ]);
 
-  // Normalize rows and apply optional subject filter
-  const allPoints: (AttemptPoint & { subjectBreakdown: any[]; topicBreakdown: any[] })[] = attemptsRes.rows
-    .map((r) => {
+  const migratedMockKeySet = new Set<string>();
+  for (const mk of migratedMockKeysRes.rows) {
+    if (mk.id_str) migratedMockKeySet.add(String(mk.id_str).trim().toLowerCase());
+    if (mk.slug) migratedMockKeySet.add(String(mk.slug).trim().toLowerCase());
+  }
+
+  const hasTestBatchPlan = Boolean(subscriptionStatus?.activePlanIds?.includes('test_batch'));
+  const entSources = subscriptionStatus?.entitlementSources || {};
+  const testBatchModules = {
+    samacheer: entSources.mcq_practice?.planId === 'test_batch' || hasTestBatchPlan,
+    mock_test: entSources.mock_test?.planId === 'test_batch' || hasTestBatchPlan,
+    pyq: entSources.previous_papers?.planId === 'test_batch' || hasTestBatchPlan,
+  };
+
+  const legacyFiltered = legacyCaRows.filter((ca) => {
+    if (groupAliases && !groupAliases.includes(String(ca.category || '').toLowerCase())) {
+      // Allow current affairs when group is 'all'; skip only if explicit exam group differs
+      return false;
+    }
+    const ts = new Date(ca.completedAt).getTime();
+    if (startIso && ts < new Date(startIso).getTime()) return false;
+    if (endIso && ts > new Date(endIso).getTime()) return false;
+    return true;
+  });
+
+  const combinedRows = [
+    ...attemptsRes.rows,
+    ...legacyFiltered.map((ca) => ({
+      id: ca.id,
+      test_id: ca.testId,
+      test_key: ca.testKey,
+      test_title: ca.testTitle,
+      category: ca.category,
+      subject: ca.subject,
+      unit_id: null,
+      assessment_type: ca.assessmentType,
+      source_type: ca.sourceType,
+      batch_id: null,
+      pyq_year: null,
+      mock_test_format: 'mcq_practice',
+      attempt_number: 1,
+      total_questions: ca.totalQuestions,
+      attempted_questions: ca.attemptedQuestions,
+      correct_answers: ca.correctAnswers,
+      incorrect_answers: ca.incorrectAnswers,
+      unanswered_questions: ca.unansweredQuestions,
+      negative_marks: 0,
+      unanswered_e_count: 0,
+      dropped_count: 0,
+      multi_answer_count: 0,
+      score: ca.score,
+      max_score: ca.maxScore,
+      percentage: ca.percentage,
+      time_spent_seconds: ca.timeSpentSeconds,
+      subject_breakdown: ca.subjectBreakdown,
+      topic_breakdown: ca.topicBreakdown,
+      completed_at: ca.completedAt,
+    })),
+  ].sort(
+    (a, b) =>
+      new Date(a.completed_at || 0).getTime() - new Date(b.completed_at || 0).getTime() ||
+      Number(a.id) - Number(b.id)
+  );
+
+  // Normalize rows before applying source & subject filters so sourceComparison remains informative
+  const normalizedPointsAll: (AttemptPoint & { subjectBreakdown: any[]; topicBreakdown: any[] })[] = combinedRows.map(
+    (r) => {
+      const normalizedTestId = String(r.test_id || '').trim().toLowerCase();
+      const isMigratedBatchTest = Boolean(normalizedTestId && migratedMockKeySet.has(normalizedTestId));
+      const sourceType = normalizeAssessmentSourceType({
+        sourceType: r.source_type,
+        assessmentType: r.assessment_type,
+        testId: r.test_id,
+        batchId: r.batch_id,
+        pyqYear: r.pyq_year,
+        category: r.category,
+        testTitle: r.test_title,
+        mockTestFormat: r.mock_test_format,
+        isMigratedBatchTest,
+      });
+      const isTestBatch =
+        sourceType === 'test_batch' ||
+        (sourceType !== 'current_affairs' &&
+          ((sourceType === 'samacheer' && testBatchModules.samacheer) ||
+            (sourceType === 'mock_test' && testBatchModules.mock_test) ||
+            (sourceType === 'pyq' && testBatchModules.pyq)));
+      const sourceBadge = formatSourceBadge(sourceType);
       const tKey = r.test_key || normalizeTestKey(r.test_id, r.test_title);
-      const subj = inferCanonicalSubject(
-        r.subject || (Array.isArray(r.subject_breakdown) ? r.subject_breakdown[0]?.name : undefined),
-        r.test_title
-      );
+      const rawSubj = r.subject || (Array.isArray(r.subject_breakdown) ? r.subject_breakdown[0]?.name : undefined);
+      const subj = normalizeSyllabusSubjectLabel(rawSubj, r.test_title, sourceType);
       const totalQ = Number(r.total_questions || 0);
       const attemptedQ = Number(r.attempted_questions || 0);
       const correctA = Number(r.correct_answers || 0);
       const wrongA = Number(r.incorrect_answers ?? Math.max(0, attemptedQ - correctA));
       const unansweredQ = Number(r.unanswered_questions ?? Math.max(0, totalQ - attemptedQ));
       return {
-        id: r.id,
+        id: Number(r.id),
         testKey: tKey,
         testTitle: r.test_title,
         subject: subj,
         category: r.category || 'group1',
+        unitId: r.unit_id != null && !Number.isNaN(Number(r.unit_id)) ? Number(r.unit_id) : null,
+        sourceType,
+        sourceLabel: sourceBadge.label,
+        sourceShortLabel: sourceBadge.shortLabel,
+        isTestBatch,
+        batchId: r.batch_id || null,
+        pyqYear: r.pyq_year != null ? Number(r.pyq_year) : null,
         attemptNumber: Number(r.attempt_number || 1),
         totalQuestions: totalQ,
         attemptedQuestions: attemptedQ,
         correctAnswers: correctA,
         wrongAnswers: wrongA,
         unansweredQuestions: unansweredQ,
+        unansweredECount: Number(r.unanswered_e_count || 0),
+        droppedCount: Number(r.dropped_count || 0),
+        multiAnswerCount: Number(r.multi_answer_count || 0),
+        negativeMarks: parseFloat(r.negative_marks ?? 0),
         score: parseFloat(r.score ?? 0),
         maxScore: parseFloat(r.max_score ?? totalQ),
         percentage: Math.round(parseFloat(r.percentage ?? 0) * 10) / 10,
@@ -180,16 +369,34 @@ export async function getStudentPerformanceAnalytics(studentId: number, filters:
         subjectBreakdown: Array.isArray(r.subject_breakdown) ? r.subject_breakdown : [],
         topicBreakdown: Array.isArray(r.topic_breakdown) ? r.topic_breakdown : [],
       };
-    })
-    .filter((pt) => subjectFilter === 'all' || pt.subject.toLowerCase() === subjectFilter.toLowerCase());
+    }
+  );
 
-  // Group attempts by distinct testKey
+  // Explicit 5-source comparison table: MCQ Practice, Mock Test, Current Affairs Test, Previous Year Papers, Test Batch
+  // (Overall totals below operate strictly on deduplicated allPoints — zero double-counting.)
+  const sourceComparison = buildFiveSourceComparison(normalizedPointsAll);
+
+  const allPoints = normalizedPointsAll.filter((pt) => {
+    if (sourceFilter && sourceFilter !== 'all') {
+      if (sourceFilter === 'test_batch') {
+        if (!pt.isTestBatch) return false;
+      } else if (pt.sourceType !== sourceFilter) {
+        return false;
+      }
+    }
+    if (subjectFilter !== 'all' && pt.subject.toLowerCase() !== subjectFilter.toLowerCase()) return false;
+    if (unitFilterNum !== null && pt.unitId !== unitFilterNum) return false;
+    return true;
+  });
+
+  // Group attempts by distinct (sourceType, testKey)
   const byTestMap = new Map<string, typeof allPoints>();
   for (const pt of allPoints) {
-    const arr = byTestMap.get(pt.testKey) || [];
+    const groupKey = `${pt.sourceType}::${pt.testKey}`;
+    const arr = byTestMap.get(groupKey) || [];
     // Ensure sequential attemptNumber even for legacy rows created before attempt_number column
     arr.push({ ...pt, attemptNumber: arr.length + 1 });
-    byTestMap.set(pt.testKey, arr);
+    byTestMap.set(groupKey, arr);
   }
 
   const testSummaries: ComputedTestSummary[] = [];
@@ -252,8 +459,8 @@ export async function getStudentPerformanceAnalytics(studentId: number, filters:
   const testWrongSum = allPoints.reduce((s, p) => s + p.wrongAnswers, 0);
   const testUnansweredSum = allPoints.reduce((s, p) => s + p.unansweredQuestions, 0);
 
-  const qaAttempted = subjectFilter === 'all' ? Number(qaRes.rows[0]?.total_attempted || 0) : 0;
-  const qaCorrect = subjectFilter === 'all' ? Number(qaRes.rows[0]?.total_correct || 0) : 0;
+  const qaAttempted = subjectFilter === 'all' && (sourceFilter === 'all' || sourceFilter === 'samacheer') ? Number(qaRes.rows[0]?.total_attempted || 0) : 0;
+  const qaCorrect = subjectFilter === 'all' && (sourceFilter === 'all' || sourceFilter === 'samacheer') ? Number(qaRes.rows[0]?.total_correct || 0) : 0;
   const qaWrong = Math.max(0, qaAttempted - qaCorrect);
 
   const totalQuestionsAttempted = testAttemptedSum + qaAttempted;
@@ -305,18 +512,23 @@ export async function getStudentPerformanceAnalytics(studentId: number, filters:
     : [];
 
   const topicAgg = new Map<string, { topic: string; total: number; correct: number }>();
-  if (selectedTest) {
-    for (const a of selectedTest.attempts) {
-      const fullPoint = allPoints.find((p) => p.id === a.id);
-      const topics = fullPoint?.topicBreakdown || [];
-      for (const tb of topics) {
-        const name = String(tb.name || '').trim();
-        if (!name) continue;
-        const cur = topicAgg.get(name) || { topic: name, total: 0, correct: 0 };
-        cur.total += Number(tb.total || 0);
-        cur.correct += Number(tb.correct || 0);
-        topicAgg.set(name, cur);
-      }
+  const topicSourcePoints =
+    selectedTest && selectedTest.attempts.some((a) => {
+      const fp = allPoints.find((p) => p.id === a.id);
+      return fp && Array.isArray(fp.topicBreakdown) && fp.topicBreakdown.length > 0;
+    })
+      ? allPoints.filter((p) => selectedTest.attempts.some((a) => a.id === p.id))
+      : allPoints;
+
+  for (const fullPoint of topicSourcePoints) {
+    const topics = fullPoint.topicBreakdown || [];
+    for (const tb of topics) {
+      const name = String(tb.name || '').trim();
+      if (!name) continue;
+      const cur = topicAgg.get(name) || { topic: name, total: 0, correct: 0 };
+      cur.total += Number(tb.total || 0);
+      cur.correct += Number(tb.correct || 0);
+      topicAgg.set(name, cur);
     }
   }
   const weakTopics = Array.from(topicAgg.values())
@@ -329,7 +541,23 @@ export async function getStudentPerformanceAnalytics(studentId: number, filters:
     .filter((t) => t.accuracy < 75)
     .sort((a, b) => a.accuracy - b.accuracy);
 
-  const availableSubjects = Array.from(new Set(testSummaries.map((t) => t.subject))).sort();
+  const midpointAll = Math.floor(allPoints.length / 2);
+  const histAll = midpointAll > 0 ? allPoints.slice(0, midpointAll) : allPoints;
+  const recAll = midpointAll > 0 ? allPoints.slice(midpointAll) : allPoints;
+  const historicalAverageAll =
+    histAll.length > 0
+      ? Math.round((histAll.reduce((s, p) => s + p.percentage, 0) / histAll.length) * 10) / 10
+      : 0;
+  const recentAverageAll =
+    recAll.length > 0
+      ? Math.round((recAll.reduce((s, p) => s + p.percentage, 0) / recAll.length) * 10) / 10
+      : 0;
+  const recentDeltaVal = allPoints.length > 1 ? Math.round((recentAverageAll - historicalAverageAll) * 10) / 10 : 0;
+
+  const availableSubjects = Array.from(new Set(normalizedPointsAll.map((t) => t.subject))).sort();
+  const availableUnits = Array.from(
+    new Set(normalizedPointsAll.map((t) => t.unitId).filter((u): u is number => u !== null && u > 0))
+  ).sort((a, b) => a - b);
 
   return {
     summary: {
@@ -339,6 +567,9 @@ export async function getStudentPerformanceAnalytics(studentId: number, filters:
       totalAttempts,
       overallImprovement,
       distinctTestsCount: distinctCount,
+      recentAverage: recentAverageAll,
+      historicalAverage: historicalAverageAll,
+      recentDelta: recentDeltaVal,
     },
     overallAccuracy: {
       percentage: overallAccuracy,
@@ -347,11 +578,21 @@ export async function getStudentPerformanceAnalytics(studentId: number, filters:
       questionsAttempted: totalQuestionsAttempted,
       unansweredQuestions: testUnansweredSum,
     },
+    sourceComparison,
+    recentVsHistoricalDelta: {
+      recentAverage: recentAverageAll,
+      historicalAverage: historicalAverageAll,
+      delta: recentDeltaVal,
+      direction: recentDeltaVal > 0.5 ? 'up' : recentDeltaVal < -0.5 ? 'down' : 'flat',
+    },
     selectedTest: selectedTest
       ? {
           testKey: selectedTest.testKey,
           testTitle: selectedTest.testTitle,
           subject: selectedTest.subject,
+          sourceType: selectedTest.sourceType,
+          sourceLabel: selectedTest.sourceLabel,
+          sourceShortLabel: selectedTest.sourceShortLabel,
           firstAttempt: selectedTest.firstAttempt,
           bestAttempt: selectedTest.bestAttempt,
           latestAttempt: selectedTest.latestAttempt,
@@ -367,10 +608,14 @@ export async function getStudentPerformanceAnalytics(studentId: number, filters:
       testKey: t.testKey,
       testTitle: t.testTitle,
       subject: t.subject,
+      sourceType: t.sourceType,
+      sourceLabel: t.sourceLabel,
+      sourceShortLabel: t.sourceShortLabel,
       totalAttempts: t.totalAttempts,
       latestAttempt: t.latestAttempt,
       bestAttempt: t.bestAttempt,
     })),
     availableSubjects,
+    availableUnits,
   };
 }

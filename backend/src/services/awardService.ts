@@ -1,4 +1,8 @@
 import pool from '../db';
+import {
+  ensureUnifiedAnalyticsSchema,
+  fetchUnmirroredCurrentAffairsAttempts,
+} from './unifiedAnalyticsModel';
 
 export type AwardType = 'GOLD' | 'PLATINUM' | 'SILVER' | 'NONE';
 
@@ -125,7 +129,10 @@ export async function calculateAttemptAward(percentage: number): Promise<{
   };
 }
 
-export function computeAwardCountersFromRows(rows: Array<{ award_type?: string | null; percentage?: number | string | null }>): AwardCounters {
+export function computeAwardCountersFromRows(
+  rows: Array<{ award_type?: string | null; percentage?: number | string | null }>,
+  settings: AwardSettings = DEFAULT_AWARD_SETTINGS
+): AwardCounters {
   let goldCount = 0;
   let platinumCount = 0;
   let silverCount = 0;
@@ -135,7 +142,7 @@ export function computeAwardCountersFromRows(rows: Array<{ award_type?: string |
     const resolved: AwardType =
       stored === 'GOLD' || stored === 'PLATINUM' || stored === 'SILVER' || stored === 'NONE'
         ? (stored as AwardType)
-        : resolveAwardForPercentage(Number(r.percentage || 0), DEFAULT_AWARD_SETTINGS);
+        : resolveAwardForPercentage(Number(r.percentage || 0), settings);
 
     if (resolved === 'GOLD') goldCount++;
     else if (resolved === 'PLATINUM') platinumCount++;
@@ -252,16 +259,33 @@ export async function getStudentAwardsDashboardSummary(studentId: number): Promi
   lessonsCompleted: number;
   mockTestsCompleted: number;
 }> {
-  const res = await pool.query(
-    `SELECT award_type, percentage, assessment_type, mock_test_format, lesson_id, lesson_title, test_id, test_title
-     FROM mock_test_attempts
-     WHERE student_id = $1
-       AND COALESCE(status, 'completed') = 'completed'
-       AND attempted_questions > 0`,
-    [studentId]
-  );
+  await ensureUnifiedAnalyticsSchema();
+  const [settings, res, legacyCaRows] = await Promise.all([
+    getAwardSettings(),
+    pool.query(
+      `SELECT award_type, percentage, assessment_type, source_type, mock_test_format, lesson_id, lesson_title, test_id, test_title
+       FROM mock_test_attempts
+       WHERE student_id = $1
+         AND COALESCE(status, 'completed') = 'completed'
+         AND (attempted_questions > 0 OR COALESCE(dropped_count, 0) > 0 OR COALESCE(unanswered_e_count, 0) > 0)
+         AND (
+           assessment_type IN ('lesson_quiz', 'study_material_quiz', 'subject_drill', 'previous_paper', 'mock_test', 'current_affairs', 'test_batch')
+           OR COALESCE(source_type, '') IN ('samacheer', 'current_affairs', 'test_batch', 'mock_test', 'pyq')
+           OR COALESCE(mock_test_format, '') IN ('mcq_practice', 'lesson_wise', 'unit_wise', 'full_length')
+         )`,
+      [studentId]
+    ),
+    fetchUnmirroredCurrentAffairsAttempts(studentId),
+  ]);
 
-  const counters = computeAwardCountersFromRows(res.rows);
+  // Combine unified attempts + unmirrored legacy Current Affairs attempts strictly once each
+  // (zero double-counting for Test Batch plan-covered attempts).
+  const combinedAwardRows: Array<{ award_type?: string | null; percentage?: number | string | null }> = [
+    ...res.rows,
+    ...legacyCaRows.map((ca) => ({ award_type: null, percentage: ca.percentage })),
+  ];
+
+  const counters = computeAwardCountersFromRows(combinedAwardRows, settings);
   const highestAchievement: 'GOLD' | 'PLATINUM' | 'SILVER' | 'None Yet' =
     counters.goldCount > 0
       ? 'GOLD'
@@ -407,7 +431,7 @@ export async function getAdminAwardHistory(filters?: {
   ]);
 
   const settings = await getAwardSettings();
-  const counters = computeAwardCountersFromRows(aggRes.rows);
+  const counters = computeAwardCountersFromRows(aggRes.rows, settings);
 
   const items = rowsRes.rows.map((r) => {
     const pct = Math.round(Number(r.percentage || 0) * 100) / 100;

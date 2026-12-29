@@ -66,6 +66,9 @@ export const StudentDashboardLayout: React.FC = () => {
     if (p.startsWith('/mock-tests')) {
       return { title: 'Mock Tests', category: 'Full Exam Simulations' };
     }
+    if (p.startsWith('/test-batch')) {
+      return { title: 'Test Batch', category: 'Batch Exams & Practice' };
+    }
     if (p.startsWith('/previous-papers')) {
       return { title: 'Previous Year Papers', category: 'Past Solved Papers' };
     }
@@ -92,6 +95,7 @@ export const StudentDashboardLayout: React.FC = () => {
       <StudentSidebar
         isOpenMobile={mobileSidebarOpen}
         onCloseMobile={() => setMobileSidebarOpen(false)}
+        forceLang="en"
       />
 
       {/* Right-Side Main Content Viewport (Strictly Independent Scroll Container) */}
@@ -101,7 +105,12 @@ export const StudentDashboardLayout: React.FC = () => {
         id="student-main-scroll-viewport"
       >
         {/* Mobile Top Header (Displayed on <= 1024px screens) */}
-        <header className="student-mobile-header glass">
+        <header
+          className="student-mobile-header glass notranslate"
+          translate="no"
+          data-no-translate="true"
+          lang="en"
+        >
           <div className="student-mobile-header-left">
             <button
               type="button"

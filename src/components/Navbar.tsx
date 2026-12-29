@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react'
+import { memo, useState, useEffect } from 'react'
 import { Link, useLocation } from 'react-router-dom'
 import { Menu, X, GraduationCap, Home, BookOpen, FileText, BarChart3, Newspaper, User, UserPlus, LogOut } from 'lucide-react'
 import MobileAuthSlide, { type AuthSlideType } from './MobileAuthSlide'
@@ -12,7 +12,11 @@ import {
 } from '../utils/studentProfile'
 import './Navbar.css'
 
-const Navbar = () => {
+interface NavbarProps {
+  forceLang?: 'en'
+}
+
+const NavbarComponent = ({ forceLang = 'en' }: NavbarProps) => {
   const { student, isAuthenticated, isPreviewMode, exitStudentPreview } = useStudentAuth()
   const [avatarFailed, setAvatarFailed] = useState(false)
   const [isOpen, setIsOpen] = useState(false)
@@ -135,9 +139,21 @@ const Navbar = () => {
   }, [mobileStudentAvatar])
 
   return (
-    <nav className="navbar glass">
+    <nav
+      className="navbar glass notranslate"
+      translate="no"
+      data-no-translate="true"
+      lang={forceLang}
+    >
       <div className={`nav-container ${!hasDesktopRightActions ? 'nav-container--centered' : ''}`}>
-        <Link to="/" className="nav-logo" aria-label="TNPSC Aspirant Orbit home" onClick={closeMenu}>
+        <Link
+          to="/"
+          className="nav-logo notranslate"
+          translate="no"
+          data-no-translate="true"
+          aria-label="TNPSC Aspirant Orbit home"
+          onClick={closeMenu}
+        >
           <span className="nav-logo-icon-3d">
             <OrbitBrandLogo className="nav-logo-icon" size={24} />
           </span>
@@ -154,7 +170,12 @@ const Navbar = () => {
           aria-hidden="true"
         />
 
-        <ul id="primary-navigation" className={`nav-menu ${isOpen ? 'active' : ''}`}>
+        <ul
+          id="primary-navigation"
+          className={`nav-menu notranslate ${isOpen ? 'active' : ''}`}
+          translate="no"
+          data-no-translate="true"
+        >
           {navLinks.map((link) => {
             const Icon = link.icon
             const isActive = isNavLinkActive(link.path)
@@ -275,5 +296,7 @@ const Navbar = () => {
     </nav>
   )
 }
+
+const Navbar = memo(NavbarComponent)
 
 export default Navbar

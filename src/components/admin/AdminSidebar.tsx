@@ -44,6 +44,7 @@ export type AdminSectionType =
   | 'lesson-mappings'
   | 'mock-tests'
   | 'mock-test-generator'
+  | 'test-batches'
   | 'previous-year-papers'
   | 'current-affairs'
   | 'help-center'
@@ -436,6 +437,18 @@ export const AdminSidebar: React.FC<AdminSidebarProps> = ({
                   <Award size={17} className="btn-lead-icon" />
                   <span className="btn-label-text">Mock Test MCQ Generator</span>
                   <span className="btn-tag cyan">New</span>
+                </button>
+              </li>
+              <li>
+                <button
+                  type="button"
+                  className={`nav-tree-btn ${isItemActive('/admin/test-batches') ? 'active' : ''}`}
+                  onClick={() => handleNavClick('/admin/test-batches')}
+                  title="Test Batch Management (Create, Import JSON & Publish Test Batches)"
+                >
+                  <Layers size={17} className="btn-lead-icon" />
+                  <span className="btn-label-text">Test Batch</span>
+                  <span className="btn-tag cyan">Batch</span>
                 </button>
               </li>
               <li>

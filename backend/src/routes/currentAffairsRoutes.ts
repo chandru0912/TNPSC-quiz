@@ -86,7 +86,8 @@ router.post(
       const data = await recordCurrentAffairsAttempt(
         req.params.date,
         req.studentUser!.studentId,
-        req.body?.answers
+        req.body?.answers,
+        req.body?.timeSpentSeconds
       );
       return res.status(201).json({ status: 'success', data });
     } catch (error: any) {

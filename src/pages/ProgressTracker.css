@@ -433,6 +433,12 @@
   gap: 1rem;
 }
 
+.tracker-sources-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(205px, 1fr));
+  gap: 0.9rem;
+}
+
 .tracker-std-item {
   padding: 1rem 1.15rem;
   border-radius: 14px;
@@ -687,3 +693,99 @@
   }
 }
 
+
+/* Unified 4-Source Progress Pills & Trend Bars */
+.tracker-source-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+  align-items: center;
+}
+
+.tracker-source-pill {
+  padding: 0.36rem 0.78rem;
+  border-radius: 9999px;
+  border: 1px solid rgba(148, 163, 184, 0.24);
+  background: rgba(15, 23, 42, 0.55);
+  color: rgba(226, 232, 240, 0.8);
+  font-size: 0.76rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.2s ease;
+}
+
+.tracker-source-pill:hover {
+  border-color: rgba(255, 215, 0, 0.45);
+  color: #fff;
+}
+
+.tracker-source-pill.active {
+  background: linear-gradient(135deg, rgba(255, 215, 0, 0.22), rgba(245, 158, 11, 0.22));
+  border-color: rgba(255, 215, 0, 0.65);
+  color: #fde68a;
+}
+
+.tracker-trend-strip {
+  margin-top: 0.65rem;
+  padding: 0.85rem 1rem;
+  border-radius: 12px;
+  background: rgba(15, 23, 42, 0.5);
+  border: 1px solid rgba(148, 163, 184, 0.16);
+}
+
+.tracker-trend-strip-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: rgba(226, 232, 240, 0.8);
+  margin-bottom: 0.7rem;
+  text-transform: capitalize;
+}
+
+.tracker-trend-bars {
+  display: flex;
+  align-items: flex-end;
+  gap: 0.55rem;
+  overflow-x: auto;
+  padding-bottom: 0.25rem;
+}
+
+.tracker-trend-bar-col {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.28rem;
+  min-width: 44px;
+  flex: 1 0 44px;
+}
+
+.tracker-trend-bar-val {
+  font-size: 0.68rem;
+  font-weight: 700;
+  color: #34d399;
+}
+
+.tracker-trend-bar-track {
+  width: 18px;
+  height: 58px;
+  border-radius: 9999px;
+  background: rgba(255, 255, 255, 0.06);
+  display: flex;
+  align-items: flex-end;
+  overflow: hidden;
+}
+
+.tracker-trend-bar-fill {
+  width: 100%;
+  border-radius: 9999px;
+  background: linear-gradient(to top, #6366f1, #38bdf8);
+  transition: height 0.35s ease;
+}
+
+.tracker-trend-bar-lbl {
+  font-size: 0.66rem;
+  color: rgba(226, 232, 240, 0.68);
+  white-space: nowrap;
+}

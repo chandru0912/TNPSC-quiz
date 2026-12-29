@@ -26,7 +26,37 @@ import { useStudentAuth } from '../context/StudentAuthContext';
 import { apiFetch, getApiUrl } from '../utils/api';
 import { subscribeStudentSync } from '../utils/studentSync';
 import { useStudyTimeTracker } from '../hooks/useStudyTimeTracker';
+import {
+  SourceComparisonBoxes,
+  SOURCE_ORDER,
+  SOURCE_META_MAP,
+  type SourceComparisonBoxData,
+  type SourceComparisonKey,
+} from '../components/analytics/SourceComparisonBoxes';
 import './PerformanceAnalytics.css';
+
+type AssessmentSourceFilter = 'all' | SourceComparisonKey;
+
+interface SourceComparisonRow extends SourceComparisonBoxData {
+  sourceType: SourceComparisonKey;
+  label: string;
+  shortLabel: string;
+  testsCount: number;
+  totalAttempts: number;
+  firstAttemptAverage: number;
+  bestAttemptAverage: number;
+  latestAttemptAverage: number;
+  averagePercentage: number;
+  bestPercentage: number;
+  latestPercentage: number;
+  accuracy: number;
+  improvement: number;
+  historicalAverage: number;
+  recentAverage: number;
+  recentDelta: number;
+  isOverlapping?: boolean;
+  overlapCount?: number;
+}
 
 interface TrendPoint {
   id: number;
@@ -54,6 +84,8 @@ interface AttemptHistoryRow {
   testKey: string;
   testTitle: string;
   subject: string;
+  sourceType?: 'samacheer' | 'mock_test' | 'current_affairs' | 'pyq' | 'test_batch';
+  sourceShortLabel?: string;
   attemptNumber: number;
   totalQuestions: number;
   attemptedQuestions: number;
@@ -76,6 +108,9 @@ interface PerformanceAnalyticsData {
     totalAttempts: number;
     overallImprovement: number;
     distinctTestsCount: number;
+    recentAverage?: number;
+    historicalAverage?: number;
+    recentDelta?: number;
   };
   overallAccuracy: {
     percentage: number;
@@ -84,10 +119,19 @@ interface PerformanceAnalyticsData {
     questionsAttempted: number;
     unansweredQuestions: number;
   };
+  sourceComparison?: SourceComparisonRow[];
+  recentVsHistoricalDelta?: {
+    recentAverage: number;
+    historicalAverage: number;
+    delta: number;
+    direction: 'up' | 'down' | 'flat';
+  };
   selectedTest: {
     testKey: string;
     testTitle: string;
     subject: string;
+    sourceType?: 'samacheer' | 'mock_test' | 'current_affairs' | 'pyq' | 'test_batch';
+    sourceShortLabel?: string;
     firstAttempt: number;
     bestAttempt: number;
     latestAttempt: number;
@@ -98,8 +142,18 @@ interface PerformanceAnalyticsData {
   subjectPerformance: SubjectRow[];
   attemptHistory: AttemptHistoryRow[];
   weakTopics: { topic: string; total: number; correct: number; accuracy: number }[];
-  testsList: { testKey: string; testTitle: string; subject: string; totalAttempts: number; latestAttempt: number; bestAttempt: number }[];
+  testsList: {
+    testKey: string;
+    testTitle: string;
+    subject: string;
+    sourceType?: string;
+    sourceShortLabel?: string;
+    totalAttempts: number;
+    latestAttempt: number;
+    bestAttempt: number;
+  }[];
   availableSubjects: string[];
+  availableUnits?: number[];
 }
 
 interface AttemptReviewDetail {
@@ -147,6 +201,7 @@ const EMPTY_DATA: PerformanceAnalyticsData = {
   weakTopics: [],
   testsList: [],
   availableSubjects: [],
+  availableUnits: [],
 };
 
 function getSubjectIcon(subject: string) {
@@ -176,7 +231,9 @@ export const PerformanceAnalytics: React.FC = () => {
   const { student, token } = useStudentAuth();
 
   const [groupFilter, setGroupFilter] = useState<string>('all');
+  const [unitFilter, setUnitFilter] = useState<string>('all');
   const [subjectFilter, setSubjectFilter] = useState<string>('all');
+  const [sourceFilter, setSourceFilter] = useState<AssessmentSourceFilter>('all');
   const [rangeFilter, setRangeFilter] = useState<string>('30d');
   const [customFrom, setCustomFrom] = useState<string>('');
   const [customTo, setCustomTo] = useState<string>('');
@@ -198,7 +255,9 @@ export const PerformanceAnalytics: React.FC = () => {
       try {
         const params = new URLSearchParams({
           group: groupFilter,
+          unit: unitFilter,
           subject: subjectFilter,
+          source: sourceFilter,
           range: rangeFilter,
         });
         if (rangeFilter === 'custom' && customFrom) params.set('from', customFrom);
@@ -223,7 +282,7 @@ export const PerformanceAnalytics: React.FC = () => {
         if (!silent) setIsLoading(false);
       }
     },
-    [token, groupFilter, subjectFilter, rangeFilter, customFrom, customTo, selectedTestKey]
+    [token, groupFilter, unitFilter, subjectFilter, sourceFilter, rangeFilter, customFrom, customTo, selectedTestKey]
   );
 
   // Reset on student switch + SSE real-time updates + 10s polling fallback
@@ -374,6 +433,46 @@ export const PerformanceAnalytics: React.FC = () => {
 
           <select
             className="perf-select"
+            aria-label="Filter by source"
+            value={sourceFilter}
+            onChange={(e) => {
+              setSourceFilter(e.target.value as AssessmentSourceFilter);
+              setSelectedTestKey('');
+            }}
+          >
+            <option value="all">All Test Sources</option>
+            {SOURCE_ORDER.map((key) => (
+              <option key={key} value={SOURCE_META_MAP[key].backendKey}>
+                {SOURCE_META_MAP[key].label}
+              </option>
+            ))}
+          </select>
+
+          <select
+            className="perf-select"
+            aria-label="Filter by unit"
+            value={unitFilter}
+            onChange={(e) => {
+              setUnitFilter(e.target.value);
+              setSelectedTestKey('');
+            }}
+          >
+            <option value="all">All Units</option>
+            {(data.availableUnits && data.availableUnits.length > 0
+              ? data.availableUnits
+              : [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+            ).map((uNum) => {
+              const roman = ['I', 'II', 'III', 'IV', 'V', 'VI', 'VII', 'VIII', 'IX', 'X'][uNum - 1];
+              return (
+                <option key={uNum} value={String(uNum)}>
+                  {roman ? `Unit ${roman}` : `Unit ${uNum}`}
+                </option>
+              );
+            })}
+          </select>
+
+          <select
+            className="perf-select"
             aria-label="Filter by subject"
             value={subjectFilter}
             onChange={(e) => {
@@ -490,12 +589,24 @@ export const PerformanceAnalytics: React.FC = () => {
             <TrendingUp size={20} />
           </div>
           <div>
-            <div className="perf-kpi-label">Overall Improvement</div>
+            <div className="perf-kpi-label">Recent vs Historical Delta</div>
             <div className="perf-kpi-val perf-val-emerald">
-              {formatImprovement(data.summary.overallImprovement)}
+              {formatImprovement(data.recentVsHistoricalDelta?.delta ?? data.summary.overallImprovement)}
             </div>
           </div>
         </motion.div>
+      </div>
+
+      {/* Source-Wise Average Comparison Cards (All 5 Sources) */}
+      <div style={{ marginBottom: '1.1rem' }}>
+        <SourceComparisonBoxes
+          boxes={data.sourceComparison}
+          activeSource={sourceFilter}
+          onSelectSource={(src) => {
+            setSourceFilter(src);
+            setSelectedTestKey('');
+          }}
+        />
       </div>
 
       {/* Row 2: Performance Trend Graph + Overall Accuracy */}
@@ -830,7 +941,12 @@ export const PerformanceAnalytics: React.FC = () => {
                       <div className="perf-attempt-left">
                         <Calendar size={16} style={{ color: 'rgba(226,232,240,0.55)' }} />
                         <div>
-                          <div className="perf-attempt-title">Attempt {att.attemptNumber}</div>
+                          <div className="perf-attempt-title">
+                            Attempt {att.attemptNumber}{' '}
+                            {att.sourceShortLabel && (
+                              <span className="perf-source-chip">{att.sourceShortLabel}</span>
+                            )}
+                          </div>
                           <div className="perf-attempt-date">
                             {new Date(att.completedAt).toLocaleString('en-IN', {
                               day: '2-digit',
