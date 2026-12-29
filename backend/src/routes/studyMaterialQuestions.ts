@@ -200,6 +200,7 @@ router.get('/admin', requireAdminAuth, async (req: Request, res: Response) => {
       lesson,
       language,
       status,
+      verificationStatus,
       difficulty,
       limit = '50',
       offset = '0',
@@ -285,6 +286,14 @@ router.get('/admin', requireAdminAuth, async (req: Request, res: Response) => {
     if (difficulty && typeof difficulty === 'string' && difficulty !== 'all') {
       queryConditions.push(`difficulty = $${paramIndex++}`);
       values.push(difficulty);
+    }
+
+    // Pending Review matches the admin metric: needs_review or legacy NULL.
+    if (verificationStatus === 'needs_review') {
+      queryConditions.push(`(verification_status = 'needs_review' OR verification_status IS NULL)`);
+    } else if (verificationStatus === 'verified' || verificationStatus === 'rejected') {
+      queryConditions.push(`verification_status = $${paramIndex++}`);
+      values.push(verificationStatus);
     }
 
     // Search query
