@@ -1087,6 +1087,7 @@ const Admin = () => {
   const [searchQuery, setSearchQuery] = useState('')
   const [debouncedSearchQuery, setDebouncedSearchQuery] = useState('')
   const [statusFilter, setStatusFilter] = useState('all')
+  const [verificationFilter, setVerificationFilter] = useState('all')
   const [difficultyFilter, setDifficultyFilter] = useState('all')
   const [page, setPage] = useState(1)
   const pageSize = 100
@@ -1634,6 +1635,7 @@ const Admin = () => {
         }
       }
       if (statusFilter !== 'all') params.set('status', statusFilter)
+      if (verificationFilter !== 'all') params.set('verificationStatus', verificationFilter)
       if (difficultyFilter !== 'all') params.set('difficulty', difficultyFilter)
       params.set('limit', pageSize.toString())
       params.set('offset', ((page - 1) * pageSize).toString())
@@ -1705,6 +1707,12 @@ const Admin = () => {
           if (statusFilter !== 'all' && q.status !== statusFilter) {
             return false
           }
+          if (verificationFilter === 'needs_review' && q.verificationStatus && q.verificationStatus !== 'needs_review') {
+            return false
+          }
+          if ((verificationFilter === 'verified' || verificationFilter === 'rejected') && q.verificationStatus !== verificationFilter) {
+            return false
+          }
           if (difficultyFilter !== 'all' && q.difficulty !== difficultyFilter) {
             return false
           }
@@ -1747,6 +1755,7 @@ const Admin = () => {
     lessonFilter,
     qbLessonId,
     statusFilter,
+    verificationFilter,
     difficultyFilter,
     targetSystemFilter,
     page,
@@ -5180,7 +5189,16 @@ const Admin = () => {
               </div>
             </div>
 
-            <div className="admin-metric-card glass">
+            <button
+              type="button"
+              className="admin-metric-card glass"
+              onClick={() => {
+                setVerificationFilter('needs_review')
+                setPage(1)
+              }}
+              title="Show pending review questions only"
+              style={{ cursor: 'pointer', textAlign: 'left', font: 'inherit', color: 'inherit' }}
+            >
               <div className="metric-icon-box metric-icon-cyan">
                 <AlertCircle size={24} />
               </div>
@@ -5188,7 +5206,7 @@ const Admin = () => {
                 <span className="metric-value">{metrics.pendingReviewCount ?? 0}</span>
                 <span className="metric-label">Pending Review</span>
               </div>
-            </div>
+            </button>
           </div>
         )}
 
@@ -5899,6 +5917,24 @@ const Admin = () => {
                   </div>
 
                   <div className="ai-field">
+                    <label>Review</label>
+                    <select
+                      className="ai-select qb-syllabus-select"
+                      aria-label="Review status"
+                      value={verificationFilter}
+                      onChange={(e) => {
+                        setVerificationFilter(e.target.value)
+                        setPage(1)
+                      }}
+                    >
+                      <option value="all">All Review Statuses</option>
+                      <option value="needs_review">Pending Review Only</option>
+                      <option value="verified">Verified Only</option>
+                      <option value="rejected">Rejected Only</option>
+                    </select>
+                  </div>
+
+                  <div className="ai-field">
                     <label>Difficulty</label>
                     <select
                       className="ai-select qb-syllabus-select"
@@ -5930,6 +5966,7 @@ const Admin = () => {
                   unitFilter !== 'all' ||
                   lessonFilter !== 'all' ||
                   statusFilter !== 'all' ||
+                  verificationFilter !== 'all' ||
                   difficultyFilter !== 'all' ||
                   searchQuery.trim() !== '') && (
                   <button
@@ -5937,6 +5974,7 @@ const Admin = () => {
                     onClick={() => {
                       qbSyllabusCascade.resetFilters()
                       setStatusFilter('all')
+                      setVerificationFilter('all')
                       setDifficultyFilter('all')
                       setSearchQuery('')
                       setDebouncedSearchQuery('')

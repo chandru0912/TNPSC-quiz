@@ -172,7 +172,6 @@ const CurrentAffairs = () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-<<<<<<< Updated upstream
   // Calendar week-view details reuse the archive days this page already
   // loads — no extra endpoint. Navigating the calendar to another month
   // loads that month through the same existing archive fetch.
@@ -200,8 +199,6 @@ const CurrentAffairs = () => {
     [loadArchive]
   );
 
-  const selectDate = (date: string) => {
-=======
   useEffect(() => {
     const urlDate = searchParams.get('date');
     if (urlDate && urlDate <= today && lastLoadedDateRef.current && urlDate !== lastLoadedDateRef.current) {
@@ -212,7 +209,6 @@ const CurrentAffairs = () => {
   }, [loadDate, searchParams, today]);
 
   const selectDate = (date: string, options?: { useTodayEndpoint?: boolean }) => {
->>>>>>> Stashed changes
     if (!date || date > today) return;
     lastLoadedDateRef.current = date;
     setSelectedDate(date);
