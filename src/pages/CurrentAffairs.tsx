@@ -113,6 +113,8 @@ const CurrentAffairs = () => {
   const [attemptSaved, setAttemptSaved] = useState(false);
   const [activeSlide, setActiveSlide] = useState(0);
   const touchStartX = useRef<number | null>(null);
+  const loadRequestIdRef = useRef(0);
+  const lastLoadedDateRef = useRef<string | null>(null);
 
   const loadArchive = useCallback(async (monthToLoad: string) => {
     const data = await readJson(
@@ -124,7 +126,9 @@ const CurrentAffairs = () => {
   }, []);
 
   const loadDate = useCallback(
-    async (date: string, useTodayEndpoint = false) => {
+    async (date: string, useTodayEndpoint = false, syncUrlOnResolve = false) => {
+      const requestId = ++loadRequestIdRef.current;
+      lastLoadedDateRef.current = date;
       setLoading(true);
       setError(null);
       setSubmitted(false);
@@ -136,27 +140,39 @@ const CurrentAffairs = () => {
         const data = await readJson(
           await apiFetch(useTodayEndpoint ? '/api/current-affairs/today' : `/api/current-affairs/days/${date}`)
         );
+        if (requestId !== loadRequestIdRef.current) return;
         setPayload(data);
         const actualDate = data.date || date;
+        lastLoadedDateRef.current = actualDate;
         setSelectedDate(actualDate);
         setMonth(actualDate.slice(0, 7));
+        if (syncUrlOnResolve && actualDate !== date) {
+          setSearchParams({ date: actualDate }, { replace: true });
+        }
         await loadArchive(actualDate.slice(0, 7));
       } catch (loadError: any) {
+        if (requestId !== loadRequestIdRef.current) return;
         setError(loadError.message || 'Unable to load Current Affairs.');
       } finally {
-        setLoading(false);
+        if (requestId === loadRequestIdRef.current) {
+          setLoading(false);
+        }
       }
     },
-    [loadArchive]
+    [loadArchive, setSearchParams]
   );
 
   useEffect(() => {
     const requestedDate = searchParams.get('date');
-    void loadDate(requestedDate || today, !requestedDate);
-    // Load once on entry. Later date changes are explicit user actions.
+    const safeInitialDate = requestedDate && requestedDate <= today ? requestedDate : today;
+    setSelectedDate(safeInitialDate);
+    setMonth(safeInitialDate.slice(0, 7));
+    void loadDate(safeInitialDate, !requestedDate, !requestedDate);
+    // Load once on entry; external URL history changes are handled below.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+<<<<<<< Updated upstream
   // Calendar week-view details reuse the archive days this page already
   // loads — no extra endpoint. Navigating the calendar to another month
   // loads that month through the same existing archive fetch.
@@ -185,9 +201,24 @@ const CurrentAffairs = () => {
   );
 
   const selectDate = (date: string) => {
+=======
+  useEffect(() => {
+    const urlDate = searchParams.get('date');
+    if (urlDate && urlDate <= today && lastLoadedDateRef.current && urlDate !== lastLoadedDateRef.current) {
+      setSelectedDate(urlDate);
+      setMonth(urlDate.slice(0, 7));
+      void loadDate(urlDate, false, false);
+    }
+  }, [loadDate, searchParams, today]);
+
+  const selectDate = (date: string, options?: { useTodayEndpoint?: boolean }) => {
+>>>>>>> Stashed changes
     if (!date || date > today) return;
+    lastLoadedDateRef.current = date;
+    setSelectedDate(date);
+    setMonth(date.slice(0, 7));
     setSearchParams({ date });
-    void loadDate(date, date === today);
+    void loadDate(date, Boolean(options?.useTodayEndpoint), Boolean(options?.useTodayEndpoint));
   };
 
 
@@ -279,6 +310,7 @@ const CurrentAffairs = () => {
   };
 
   const isLocked = Boolean(payload?.access?.locked && !monthMode);
+  const coverageDate = payload?.day?.coverageDate || shiftDate(selectedDate, -1);
   const displayTitle = monthMode
     ? `${new Intl.DateTimeFormat('en-IN', { month: 'long', year: 'numeric', timeZone: 'UTC' }).format(
         new Date(`${month}-01T00:00:00.000Z`)
@@ -289,8 +321,24 @@ const CurrentAffairs = () => {
     <main className="ca-student">
       <section className="ca-student-hero">
         <div>
-          <span className="ca-student-kicker"><Newspaper size={16} /> TNPSC Daily Current Affairs</span>
-          <h1>{displayTitle}</h1>
+          <h1 className="ca-student-title">
+            <Newspaper size={32} />
+            <span>
+              TNPSC Daily <span className="gradient-text">Current Affairs</span>
+            </span>
+          </h1>
+          <div className="ca-hero-meta-row">
+            <div className="ca-hero-date-box">
+              <CalendarDays size={15} />
+              <span>{displayTitle}</span>
+            </div>
+            {!monthMode && (
+              <div className="ca-hero-coverage-pill">
+                <Sparkles size={14} />
+                <span>Covers {formatCurrentAffairsDate(coverageDate)} update (D-1)</span>
+              </div>
+            )}
+          </div>
           <p>
             Date-wise TNPSC facts and MCQs across Tamil Nadu schemes, polity, economy,
             science, environment, awards, sports and exam updates.
@@ -338,13 +386,17 @@ const CurrentAffairs = () => {
         </div>
 
         <div className="ca-control-actions">
-          <button type="button" className="ca-open-today-button" onClick={() => selectDate(today)}>
+          <button
+            type="button"
+            className="ca-open-today-button"
+            onClick={() => selectDate(today, { useTodayEndpoint: true })}
+          >
             Open today
           </button>
           <button
             type="button"
             className="ca-refresh-button"
-            onClick={() => void loadDate(selectedDate, selectedDate === today)}
+            onClick={() => void loadDate(selectedDate, false)}
             aria-label="Refresh"
           >
             <RefreshCw size={16} className={loading ? 'ca-spin' : ''} />
@@ -420,7 +472,7 @@ const CurrentAffairs = () => {
                   ? 'Today’s verified set will appear here after publishing.'
                   : 'Choose another archive date or open today’s set.'}
               </p>
-              <button type="button" onClick={() => selectDate(today)}>Open today</button>
+              <button type="button" onClick={() => selectDate(today, { useTodayEndpoint: true })}>Open today</button>
             </div>
           ) : (
             <>

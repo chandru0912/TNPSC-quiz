@@ -57,7 +57,7 @@ const emptyForm = (date: string): ItemForm => ({
   explanation: '',
   sourceName: '',
   sourceUrl: '',
-  eventDate: date,
+  eventDate: shiftDate(date, -1),
   difficulty: 'Medium',
   displayOrder: 0,
   status: 'staging',
@@ -157,6 +157,41 @@ export const CurrentAffairsManager: React.FC<CurrentAffairsManagerProps> = ({ to
     await refresh(date, date.slice(0, 7));
   };
 
+  const copyPreviousDay = async (publishNow = false, scheduleSixAm = false) => {
+    setSaving(true);
+    setMessage(null);
+    const previousDate = shiftDate(selectedDate, -1);
+    const publishAt = scheduleSixAm ? `${selectedDate}T06:00:00+05:30` : undefined;
+    try {
+      const data = await readJson(
+        await apiFetch(`/api/admin/current-affairs/days/${selectedDate}/copy-previous`, {
+          method: 'POST',
+          headers: headers(),
+          body: JSON.stringify({
+            sourceDate: previousDate,
+            publish: publishNow,
+            publishAt,
+          }),
+        })
+      );
+      setDay(data.day);
+      setItems(data.items || []);
+      setTitle(data.day?.title || '');
+      setSummary(data.day?.summary || '');
+      await loadOverview(month);
+      setMessage({
+        type: 'success',
+        text: publishNow
+          ? `Copied ${data.total} item(s) from ${formatCurrentAffairsDate(previousDate)} and published for ${formatCurrentAffairsDate(selectedDate)}${scheduleSixAm ? ' (6:00 AM IST)' : ''}.`
+          : `Copied ${data.total} item(s) from ${formatCurrentAffairsDate(previousDate)} into ${formatCurrentAffairsDate(selectedDate)}.`,
+      });
+    } catch (error: any) {
+      setMessage({ type: 'error', text: error.message || 'Failed to copy previous day update.' });
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const saveDayMeta = async () => {
     setSaving(true);
     setMessage(null);
@@ -179,7 +214,7 @@ export const CurrentAffairsManager: React.FC<CurrentAffairsManagerProps> = ({ to
     }
   };
 
-  const setPublished = async (publish: boolean) => {
+  const setPublished = async (publish: boolean, publishAt: string | null = null) => {
     setSaving(true);
     setMessage(null);
     try {
@@ -187,7 +222,7 @@ export const CurrentAffairsManager: React.FC<CurrentAffairsManagerProps> = ({ to
         await apiFetch(`/api/admin/current-affairs/days/${selectedDate}/${publish ? 'publish' : 'unpublish'}`, {
           method: 'POST',
           headers: headers(),
-          body: JSON.stringify({}),
+          body: JSON.stringify({ publishAt }),
         })
       );
       setDay(data.day);
@@ -196,7 +231,7 @@ export const CurrentAffairsManager: React.FC<CurrentAffairsManagerProps> = ({ to
       setMessage({
         type: 'success',
         text: publish
-          ? `${formatCurrentAffairsDate(selectedDate)} Current Affairs published to students.`
+          ? `${formatCurrentAffairsDate(selectedDate)} Current Affairs ${publishAt ? 'scheduled for 6:00 AM IST' : 'published to students'}.`
           : `${formatCurrentAffairsDate(selectedDate)} moved back to staging.`,
       });
     } catch (error: any) {
@@ -322,11 +357,12 @@ export const CurrentAffairsManager: React.FC<CurrentAffairsManagerProps> = ({ to
     <section className="ca-admin">
       <div className="ca-admin-toolbar">
         <div>
-          <span className="ca-admin-kicker"><Newspaper size={15} /> Date-wise archive</span>
+          <span className="ca-admin-kicker"><Newspaper size={15} /> Date-wise archive · D-1 Update Model</span>
           <h2>{formatCurrentAffairsDate(selectedDate)}</h2>
           <p>
-            Today is automatically selected in India time. Tomorrow gets a new date set;
-            previous dates stay stored in the archive.
+            Edition <strong>{formatCurrentAffairsDate(selectedDate)}</strong> carries previous day’s
+            (<strong>{formatCurrentAffairsDate(shiftDate(selectedDate, -1))}</strong>) update.
+            Tomorrow gets a new date set; previous dates stay in the archive.
           </p>
         </div>
         <div className="ca-admin-date-controls">
@@ -339,6 +375,14 @@ export const CurrentAffairsManager: React.FC<CurrentAffairsManagerProps> = ({ to
           </button>
           <button type="button" className="ca-admin-today-btn" onClick={() => void selectDate(today)}>
             Today
+          </button>
+          <button
+            type="button"
+            onClick={() => void copyPreviousDay(true, false)}
+            disabled={saving}
+            title={`Upload ${formatCurrentAffairsDate(shiftDate(selectedDate, -1))} update into ${formatCurrentAffairsDate(selectedDate)}`}
+          >
+            <Upload size={16} /> Upload {shiftDate(selectedDate, -1).slice(8)}→{selectedDate.slice(8)} (D-1)
           </button>
           <button type="button" onClick={() => void refresh()} aria-label="Refresh">
             <RefreshCw size={17} className={loading ? 'ca-spin' : ''} />
@@ -383,9 +427,14 @@ export const CurrentAffairsManager: React.FC<CurrentAffairsManagerProps> = ({ to
                 {day?.status === 'published' ? (
                   <button type="button" onClick={() => void setPublished(false)} disabled={saving}>Unpublish</button>
                 ) : (
-                  <button type="button" className="primary" onClick={() => void setPublished(true)} disabled={saving || items.length === 0}>
-                    Publish date
-                  </button>
+                  <>
+                    <button type="button" onClick={() => void setPublished(true, `${selectedDate}T06:00:00+05:30`)} disabled={saving || items.length === 0}>
+                      Schedule 6:00 AM IST
+                    </button>
+                    <button type="button" className="primary" onClick={() => void setPublished(true)} disabled={saving || items.length === 0}>
+                      Publish date
+                    </button>
+                  </>
                 )}
               </div>
             </div>

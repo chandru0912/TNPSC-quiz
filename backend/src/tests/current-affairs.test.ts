@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import {
   CURRENT_AFFAIRS_TOPICS,
+  formatPgDate,
   getTodayInIndia,
   normalizeDate,
   normalizeMonth,
+  shiftDate,
   validateCurrentAffairsItem,
 } from '../services/currentAffairsService';
 
@@ -15,6 +17,15 @@ function runTests() {
   // 19:00 UTC is already the next calendar day in Asia/Kolkata.
   assert.equal(getTodayInIndia(new Date('2026-12-26T19:00:00.000Z')), '2026-12-27');
   assert.equal(getTodayInIndia(new Date('2026-12-26T18:29:59.000Z')), '2026-12-26');
+
+  // Local midnight Date objects (matching node-pg DATE parsing) must preserve the local calendar date.
+  const localMidnightDec26 = new Date(2026, 11, 26, 0, 0, 0);
+  assert.equal(formatPgDate(localMidnightDec26), '2026-12-26');
+  assert.equal(formatPgDate('2026-12-28'), '2026-12-28');
+
+  // Previous day (before 1 day) date shifting
+  assert.equal(shiftDate('2026-12-28', -1), '2026-12-27');
+  assert.equal(shiftDate('2026-12-27', 1), '2026-12-28');
 
   assert.equal(normalizeDate('2026-12-26'), '2026-12-26');
   assert.equal(normalizeMonth('2026-12'), '2026-12');

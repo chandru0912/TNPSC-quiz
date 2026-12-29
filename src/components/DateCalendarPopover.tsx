@@ -93,7 +93,10 @@ const DateCalendarPopover = ({
   })
 
   useEffect(() => {
-    if (controlledDate) setSelectedDate(controlledDate)
+    if (controlledDate) {
+      setSelectedDate(controlledDate)
+      setViewDate(new Date(controlledDate.getFullYear(), controlledDate.getMonth(), 1))
+    }
     // controlledDate is derived from the value string on each render.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [value])

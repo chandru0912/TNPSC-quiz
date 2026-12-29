@@ -234,10 +234,27 @@ export function normalizeMonth(value: unknown): string {
   return raw;
 }
 
-function addDays(date: string, days: number): string {
+export function shiftDate(date: string, days: number): string {
   const parsed = new Date(`${date}T00:00:00.000Z`);
   parsed.setUTCDate(parsed.getUTCDate() + days);
   return parsed.toISOString().slice(0, 10);
+}
+
+const addDays = shiftDate;
+
+/**
+ * Format PostgreSQL DATE values without UTC off-by-one shift.
+ * node-pg materializes DATE columns using local midnight (`new Date(y, m - 1, d)`),
+ * so calling `.toISOString().slice(0, 10)` in IST (+05:30) shifts the date backward by 1 day.
+ */
+export function formatPgDate(value: unknown): string {
+  if (value instanceof Date) {
+    const year = value.getFullYear();
+    const month = String(value.getMonth() + 1).padStart(2, '0');
+    const day = String(value.getDate()).padStart(2, '0');
+    return `${year}-${month}-${day}`;
+  }
+  return String(value ?? '').slice(0, 10);
 }
 
 function formatDateLabel(date: string): string {
@@ -351,12 +368,11 @@ function contentHash(item: CurrentAffairsItemInput): string {
 }
 
 function mapDay(row: any, itemCount = 0, publishedItemCount = 0) {
-  const date = row.affairs_date instanceof Date
-    ? row.affairs_date.toISOString().slice(0, 10)
-    : String(row.affairs_date).slice(0, 10);
+  const date = formatPgDate(row.affairs_date);
   return {
     id: Number(row.id),
     date,
+    coverageDate: addDays(date, -1),
     title: String(row.title || defaultDayTitle(date)),
     summary: String(row.summary || ''),
     status: String(row.status),
@@ -385,11 +401,7 @@ function mapItem(row: any) {
     explanation: String(row.explanation),
     sourceName: String(row.source_name),
     sourceUrl: String(row.source_url),
-    eventDate: row.event_date
-      ? row.event_date instanceof Date
-        ? row.event_date.toISOString().slice(0, 10)
-        : String(row.event_date).slice(0, 10)
-      : null,
+    eventDate: row.event_date ? formatPgDate(row.event_date) : null,
     difficulty: String(row.difficulty || 'Medium'),
     displayOrder: Number(row.display_order || 0),
     status: String(row.status),
@@ -644,6 +656,87 @@ export async function importCurrentAffairsItems(
   return { inserted, updated, total: validated.length, ...refreshed };
 }
 
+/**
+ * Copy the previous day's (D-1) Current Affairs items into target edition date.
+ * Used when morning Current Affairs launches (e.g., 28th edition carries 27th's updates).
+ */
+export async function copyPreviousCurrentAffairsDay(
+  targetDateInput: unknown,
+  options: {
+    sourceDate?: unknown;
+    publish?: boolean;
+    publishAt?: string | null;
+    title?: string;
+    summary?: string;
+  } = {},
+  createdBy?: string | null
+) {
+  const targetDate = normalizeDate(targetDateInput, 'date');
+  const sourceDate = options.sourceDate
+    ? normalizeDate(options.sourceDate, 'sourceDate')
+    : addDays(targetDate, -1);
+
+  if (sourceDate >= targetDate) {
+    throw httpError('sourceDate must be earlier than the target Current Affairs date.');
+  }
+
+  const sourceRow = await getDayRow(sourceDate);
+  if (!sourceRow) {
+    throw httpError(`No Current Affairs set found for ${formatDateLabel(sourceDate)}.`, 404);
+  }
+  const sourceItems = await listItemsForDay(Number(sourceRow.id));
+  if (sourceItems.length === 0) {
+    throw httpError(`No Current Affairs items found for ${formatDateLabel(sourceDate)} to copy.`, 404);
+  }
+
+  const targetDay = await ensureCurrentAffairsDay(targetDate, createdBy);
+  let inserted = 0;
+  let updated = 0;
+
+  for (let i = 0; i < sourceItems.length; i += 1) {
+    const src = sourceItems[i];
+    const saved = await upsertItem(targetDay.id, {
+      topicKey: src.topicKey,
+      headline: src.headline,
+      note: src.note,
+      questionText: src.questionText,
+      options: src.options,
+      correctAnswer: src.correctAnswer,
+      explanation: src.explanation,
+      sourceName: src.sourceName,
+      sourceUrl: src.sourceUrl,
+      eventDate: src.eventDate || sourceDate,
+      difficulty: (src.difficulty as 'Easy' | 'Medium' | 'Hard') || 'Medium',
+      displayOrder: src.displayOrder || i + 1,
+      status: options.publish ? 'published' : (src.status as CurrentAffairsStatus),
+    });
+    if (saved.inserted) inserted += 1;
+    else updated += 1;
+  }
+
+  const defaultSummary = `Covers ${formatDateLabel(sourceDate)} TNPSC Current Affairs updates.`;
+  await updateCurrentAffairsDay(
+    targetDate,
+    {
+      title: options.title || defaultDayTitle(targetDate),
+      summary: options.summary !== undefined ? options.summary : defaultSummary,
+      status: options.publish ? 'published' : undefined,
+      publishAt: options.publishAt !== undefined ? options.publishAt : undefined,
+    },
+    createdBy
+  );
+
+  const refreshed = await getAdminCurrentAffairsDay(targetDate, createdBy);
+  return {
+    sourceDate,
+    targetDate,
+    inserted,
+    updated,
+    total: sourceItems.length,
+    ...refreshed,
+  };
+}
+
 export async function updateCurrentAffairsItem(itemIdInput: unknown, raw: any) {
   await ensureCurrentAffairsSchema();
   const itemId = Number(itemIdInput);
@@ -768,11 +861,7 @@ export async function getStudentCurrentAffairsToday(studentId?: number | null) {
       LIMIT 1`,
     [today]
   );
-  const latestDate = latest.rows[0]
-    ? latest.rows[0].affairs_date instanceof Date
-      ? latest.rows[0].affairs_date.toISOString().slice(0, 10)
-      : String(latest.rows[0].affairs_date).slice(0, 10)
-    : null;
+  const latestDate = latest.rows[0] ? formatPgDate(latest.rows[0].affairs_date) : null;
 
   if (!latestDate) return { ...payload, isToday: true, latestAvailableDate: null };
   const latestPayload = await studentDayPayload(latestDate, studentId);

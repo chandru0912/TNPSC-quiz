@@ -9,6 +9,7 @@ import {
 import {
   CURRENT_AFFAIRS_TOPICS,
   addCurrentAffairsItem,
+  copyPreviousCurrentAffairsDay,
   deleteCurrentAffairsItem,
   getAdminCurrentAffairsDay,
   getAdminCurrentAffairsOverview,
@@ -176,6 +177,26 @@ adminCurrentAffairsRouter.post('/days/:date/unpublish', async (req: Authenticate
     return res.status(200).json({ status: 'success', data });
   } catch (error: any) {
     return sendError(res, error, 'Failed to unpublish Current Affairs day.');
+  }
+});
+
+adminCurrentAffairsRouter.post('/days/:date/copy-previous', async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const body = req.body || {};
+    const data = await copyPreviousCurrentAffairsDay(
+      req.params.date,
+      {
+        sourceDate: body.sourceDate,
+        publish: Boolean(body.publish),
+        publishAt: body.publishAt,
+        title: body.title ? String(body.title) : undefined,
+        summary: body.summary !== undefined ? String(body.summary) : undefined,
+      },
+      req.adminUser?.username
+    );
+    return res.status(200).json({ status: 'success', data });
+  } catch (error: any) {
+    return sendError(res, error, 'Failed to copy previous day Current Affairs update.');
   }
 });
 

@@ -10,6 +10,7 @@ export interface CurrentAffairsTopic {
 export interface CurrentAffairsDay {
   id: number;
   date: string;
+  coverageDate?: string;
   title: string;
   summary: string;
   status: 'staging' | 'published' | 'archived';
