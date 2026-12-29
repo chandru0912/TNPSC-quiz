@@ -28,6 +28,13 @@ export interface SourceComparisonBoxData {
   overlapCount?: number;
 }
 
+export function toSafeNumeric(value: unknown, decimals = 1): number {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return 0;
+  const factor = Math.pow(10, decimals);
+  return Math.round(num * factor) / factor;
+}
+
 export const FIVE_DEFAULT_SOURCE_BOXES: SourceComparisonBoxData[] = [
   {
     sourceType: 'samacheer',
@@ -36,9 +43,9 @@ export const FIVE_DEFAULT_SOURCE_BOXES: SourceComparisonBoxData[] = [
     testsCount: 0,
     totalAttempts: 0,
     overallPercentage: 0,
-    firstAttemptScore: null,
-    bestAttemptScore: null,
-    lastAttemptScore: null,
+    firstAttemptScore: 0,
+    bestAttemptScore: 0,
+    lastAttemptScore: 0,
     avgMarksObtained: 0,
     avgMaxMarks: 0,
   },
@@ -49,9 +56,9 @@ export const FIVE_DEFAULT_SOURCE_BOXES: SourceComparisonBoxData[] = [
     testsCount: 0,
     totalAttempts: 0,
     overallPercentage: 0,
-    firstAttemptScore: null,
-    bestAttemptScore: null,
-    lastAttemptScore: null,
+    firstAttemptScore: 0,
+    bestAttemptScore: 0,
+    lastAttemptScore: 0,
     avgMarksObtained: 0,
     avgMaxMarks: 0,
   },
@@ -62,9 +69,9 @@ export const FIVE_DEFAULT_SOURCE_BOXES: SourceComparisonBoxData[] = [
     testsCount: 0,
     totalAttempts: 0,
     overallPercentage: 0,
-    firstAttemptScore: null,
-    bestAttemptScore: null,
-    lastAttemptScore: null,
+    firstAttemptScore: 0,
+    bestAttemptScore: 0,
+    lastAttemptScore: 0,
     avgMarksObtained: 0,
     avgMaxMarks: 0,
   },
@@ -75,9 +82,9 @@ export const FIVE_DEFAULT_SOURCE_BOXES: SourceComparisonBoxData[] = [
     testsCount: 0,
     totalAttempts: 0,
     overallPercentage: 0,
-    firstAttemptScore: null,
-    bestAttemptScore: null,
-    lastAttemptScore: null,
+    firstAttemptScore: 0,
+    bestAttemptScore: 0,
+    lastAttemptScore: 0,
     avgMarksObtained: 0,
     avgMaxMarks: 0,
   },
@@ -88,9 +95,9 @@ export const FIVE_DEFAULT_SOURCE_BOXES: SourceComparisonBoxData[] = [
     testsCount: 0,
     totalAttempts: 0,
     overallPercentage: 0,
-    firstAttemptScore: null,
-    bestAttemptScore: null,
-    lastAttemptScore: null,
+    firstAttemptScore: 0,
+    bestAttemptScore: 0,
+    lastAttemptScore: 0,
     avgMarksObtained: 0,
     avgMaxMarks: 0,
   },
@@ -152,33 +159,22 @@ export const SourceComparisonBoxes: React.FC<SourceComparisonBoxesProps> = ({
       <div className="src-boxes-grid">
         {normalized.map((box) => {
           const isSelected = activeSource === box.sourceType;
-          const attempts = Number(box.totalAttempts || 0);
+          const attempts = Math.max(0, Math.trunc(toSafeNumeric(box.totalAttempts, 0)));
           const hasAttempts = attempts > 0;
-          const overallPct = Math.round(
-            Number(box.overallPercentage ?? box.averagePercentage ?? box.latestAttemptAverage ?? 0) * 10
-          ) / 10;
-          const firstVal =
-            hasAttempts && box.firstAttemptScore !== undefined && box.firstAttemptScore !== null
-              ? `${box.firstAttemptScore}%`
-              : hasAttempts && (box.firstAttemptAverage ?? 0) > 0
-                ? `${box.firstAttemptAverage}%`
-                : '—';
-          const bestVal =
-            hasAttempts && box.bestAttemptScore !== undefined && box.bestAttemptScore !== null
-              ? `${box.bestAttemptScore}%`
-              : hasAttempts && (box.bestAttemptAverage ?? box.bestPercentage ?? 0) > 0
-                ? `${box.bestAttemptAverage ?? box.bestPercentage}%`
-                : '—';
-          const lastVal =
-            hasAttempts && box.lastAttemptScore !== undefined && box.lastAttemptScore !== null
-              ? `${box.lastAttemptScore}%`
-              : hasAttempts && (box.latestAttemptAverage ?? box.latestPercentage ?? 0) > 0
-                ? `${box.latestAttemptAverage ?? box.latestPercentage}%`
-                : '—';
-          const avgMarksLabel =
-            hasAttempts && (box.avgMaxMarks ?? 0) > 0
-              ? `${box.avgMarksObtained ?? 0} / ${box.avgMaxMarks}`
-              : '—';
+          const overallPct = hasAttempts
+            ? toSafeNumeric(box.overallPercentage ?? box.averagePercentage ?? box.latestAttemptAverage, 1)
+            : 0;
+          const firstPct = hasAttempts
+            ? toSafeNumeric(box.firstAttemptScore ?? box.firstAttemptAverage, 1)
+            : 0;
+          const bestPct = hasAttempts
+            ? toSafeNumeric(box.bestAttemptScore ?? box.bestAttemptAverage ?? box.bestPercentage, 1)
+            : 0;
+          const lastPct = hasAttempts
+            ? toSafeNumeric(box.lastAttemptScore ?? box.latestAttemptAverage ?? box.latestPercentage, 1)
+            : 0;
+          const avgMarks = hasAttempts ? toSafeNumeric(box.avgMarksObtained, 1) : 0;
+          const avgMax = hasAttempts ? toSafeNumeric(box.avgMaxMarks, 1) : 0;
 
           return (
             <button
@@ -194,37 +190,37 @@ export const SourceComparisonBoxes: React.FC<SourceComparisonBoxesProps> = ({
                   {box.isOverlapping && (
                     <span
                       className="src-box-overlap-pill"
-                      title={`${box.overlapCount || 0} plan-covered attempt(s)`}
+                      title={`${toSafeNumeric(box.overlapCount, 0)} plan-covered attempt(s)`}
                     >
-                      Bundled ({box.overlapCount})
+                      Bundled ({toSafeNumeric(box.overlapCount, 0)})
                     </span>
                   )}
                 </div>
                 <div className="src-box-overall-wrap">
-                  <span className="src-box-overall-lbl">Overall</span>
-                  <span className="src-box-overall-val">{hasAttempts ? `${overallPct}%` : '0%'}</span>
+                  <span className="src-box-overall-lbl">Overall %</span>
+                  <span className="src-box-overall-val">{overallPct}%</span>
                 </div>
               </div>
 
               <div className="src-box-bar-bg">
                 <div
                   className="src-box-bar-fill"
-                  style={{ width: `${hasAttempts ? Math.min(100, Math.max(0, overallPct)) : 0}%` }}
+                  style={{ width: `${Math.min(100, Math.max(0, overallPct))}%` }}
                 />
               </div>
 
               <div className="src-box-metrics-row">
                 <div className="src-box-metric">
                   <span className="src-box-metric-lbl">First Attempt</span>
-                  <strong className="src-box-metric-val">{firstVal}</strong>
+                  <strong className="src-box-metric-val">{firstPct}%</strong>
                 </div>
                 <div className="src-box-metric">
                   <span className="src-box-metric-lbl">Best Attempt</span>
-                  <strong className="src-box-metric-val best">{bestVal}</strong>
+                  <strong className="src-box-metric-val best">{bestPct}%</strong>
                 </div>
                 <div className="src-box-metric">
                   <span className="src-box-metric-lbl">Last Attempt</span>
-                  <strong className="src-box-metric-val">{lastVal}</strong>
+                  <strong className="src-box-metric-val">{lastPct}%</strong>
                 </div>
               </div>
 
@@ -232,7 +228,9 @@ export const SourceComparisonBoxes: React.FC<SourceComparisonBoxesProps> = ({
                 <span>
                   {attempts} {attempts === 1 ? 'attempt' : 'attempts'}
                 </span>
-                <span>Avg Marks: {avgMarksLabel}</span>
+                <span>
+                  Avg Marks: {avgMarks} / {avgMax}
+                </span>
               </div>
             </button>
           );

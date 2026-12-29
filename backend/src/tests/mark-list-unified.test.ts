@@ -416,13 +416,25 @@ async function runMarkListUnifiedTests() {
     assert.equal(multiStats.overallPercentage, 75);
     assert.equal(multiStats.avgMarksObtained, 10);
 
-    // Empty category safe fallback check
+    // Empty category explicit 0/0% default check (no null/NaN)
     const emptyBoxes = buildFiveSourceComparison([]);
     assert.equal(emptyBoxes.length, 5);
+    assert.equal(emptyBoxes[0].totalAttempts, 0);
     assert.equal(emptyBoxes[0].overallPercentage, 0);
-    assert.equal(emptyBoxes[0].firstAttemptScore, null);
-    assert.equal(emptyBoxes[0].bestAttemptScore, null);
-    assert.equal(emptyBoxes[0].lastAttemptScore, null);
+    assert.equal(emptyBoxes[0].firstAttemptScore, 0);
+    assert.equal(emptyBoxes[0].bestAttemptScore, 0);
+    assert.equal(emptyBoxes[0].lastAttemptScore, 0);
+    assert.equal(emptyBoxes[0].avgMarksObtained, 0);
+    assert.equal(emptyBoxes[0].avgMaxMarks, 0);
+
+    // Coerce NaN/undefined inputs to numeric 0
+    const nanCoerced = computeGroupedAttemptAverages([
+      { id: 9, testKey: 't-nan', sourceType: 'pyq', percentage: Number.NaN, attemptedQuestions: 0, correctAnswers: 0, completedAt: '2026-12-20T10:00:00Z' },
+    ]);
+    assert.equal(nanCoerced.overallPercentage, 0);
+    assert.equal(nanCoerced.firstAttemptScore, 0);
+    assert.equal(nanCoerced.bestAttemptScore, 0);
+    assert.equal(nanCoerced.lastAttemptScore, 0);
 
     // PerformanceAnalytics returns matching 5-source comparison boxes & deduplicated Test Batch
     mockEntitlements = [];

@@ -485,13 +485,18 @@ export interface GroupableAttemptPoint {
   awardType?: 'GOLD' | 'PLATINUM' | 'SILVER' | 'NONE';
 }
 
+function safeZeroNum(value: unknown): number {
+  const num = Number(value);
+  return Number.isFinite(num) ? Math.round(num * 10) / 10 : 0;
+}
+
 export interface GroupedAttemptAverages {
   distinctTestsCount: number;
   totalAttempts: number;
   overallPercentage: number;
-  firstAttemptScore: number | null;
-  bestAttemptScore: number | null;
-  lastAttemptScore: number | null;
+  firstAttemptScore: number;
+  bestAttemptScore: number;
+  lastAttemptScore: number;
   avgMarksObtained: number;
   avgMaxMarks: number;
   firstAttemptAverage: number;
@@ -511,9 +516,9 @@ export interface SourceComparisonRow {
   testsCount: number;
   totalAttempts: number;
   overallPercentage: number;
-  firstAttemptScore: number | null;
-  bestAttemptScore: number | null;
-  lastAttemptScore: number | null;
+  firstAttemptScore: number;
+  bestAttemptScore: number;
+  lastAttemptScore: number;
   avgMarksObtained: number;
   avgMaxMarks: number;
   firstAttemptAverage: number;
@@ -549,9 +554,9 @@ export function computeGroupedAttemptAverages(points: GroupableAttemptPoint[]): 
       distinctTestsCount: 0,
       totalAttempts: 0,
       overallPercentage: 0,
-      firstAttemptScore: null,
-      bestAttemptScore: null,
-      lastAttemptScore: null,
+      firstAttemptScore: 0,
+      bestAttemptScore: 0,
+      lastAttemptScore: 0,
       avgMarksObtained: 0,
       avgMaxMarks: 0,
       firstAttemptAverage: 0,
@@ -572,8 +577,8 @@ export function computeGroupedAttemptAverages(points: GroupableAttemptPoint[]): 
   );
 
   // Category-level earliest, highest, latest, overall average %, and average marks
-  const firstAttemptScore = Math.round(Number(chronological[0].percentage || 0) * 10) / 10;
-  const lastAttemptScore = Math.round(Number(chronological[chronological.length - 1].percentage || 0) * 10) / 10;
+  const firstAttemptScore = safeZeroNum(chronological[0].percentage);
+  const lastAttemptScore = safeZeroNum(chronological[chronological.length - 1].percentage);
   let bestAttemptScore = firstAttemptScore;
   let pctSum = 0;
   let scoreSum = 0;
@@ -581,12 +586,12 @@ export function computeGroupedAttemptAverages(points: GroupableAttemptPoint[]): 
   let marksEntries = 0;
 
   for (const pt of chronological) {
-    const pct = Math.round(Number(pt.percentage || 0) * 10) / 10;
+    const pct = safeZeroNum(pt.percentage);
     pctSum += pct;
     if (pct > bestAttemptScore) bestAttemptScore = pct;
     if (pt.score !== undefined && pt.maxScore !== undefined && Number(pt.maxScore) > 0) {
-      scoreSum += Number(pt.score || 0);
-      maxScoreSum += Number(pt.maxScore || 0);
+      scoreSum += safeZeroNum(pt.score);
+      maxScoreSum += safeZeroNum(pt.maxScore);
       marksEntries += 1;
     }
   }
