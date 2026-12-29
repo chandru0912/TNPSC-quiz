@@ -28,6 +28,11 @@ import { subscribeStudentSync } from '../utils/studentSync'
 import { useStudyTimeTracker } from '../hooks/useStudyTimeTracker'
 import { useStudentAuth } from '../context/StudentAuthContext'
 import { AwardShieldLogo, type AchievementAwardResult, type AchievementAwardTier } from '../components/exam/AchievementAwards'
+import {
+  SourceComparisonBoxes,
+  type SourceComparisonBoxData,
+  type SourceComparisonKey,
+} from '../components/analytics/SourceComparisonBoxes'
 import './MarkList.css'
 
 type SourceTypeKey = 'samacheer' | 'current_affairs' | 'test_batch' | 'mock_test' | 'pyq'
@@ -122,7 +127,7 @@ interface GroupedTestResult {
   attempts: AttemptItem[]
 }
 
-interface SourceComparisonRow {
+interface SourceComparisonRow extends SourceComparisonBoxData {
   sourceType: SourceTypeKey
   label: string
   shortLabel: string
@@ -141,6 +146,10 @@ interface SourceComparisonRow {
   recentDelta: number
   isOverlapping: boolean
   overlapCount: number
+  goldCount?: number
+  platinumCount?: number
+  silverCount?: number
+  totalAwards?: number
 }
 
 interface MarkListResponse {
@@ -962,87 +971,34 @@ export const MarkList: React.FC = () => {
           </div>
         </section>
 
-        {/* Source-wise Average Comparison Table (All 5 Sources) */}
-        {data?.sourceComparison && data.sourceComparison.length > 0 && (
-          <section className="ml-source-table-card glass" aria-label="Source-wise average comparison">
-            <div className="ml-source-table-head">
-              <div>
-                <h2 className="ml-source-table-title">Source-wise Average Comparison</h2>
-                <p className="ml-source-table-sub">
-                  First, Best, and Latest attempt averages across all 5 sources. Overall totals count each attempt strictly once.
-                </p>
-              </div>
-              {data.sourceComparison.some((s) => s.isOverlapping) && (
-                <span className="ml-overlap-note">
-                  Test Batch includes plan-covered attempts (overlapping view — never double-counted in Overall)
-                </span>
-              )}
-            </div>
-            <div className="ml-source-table-wrap">
-              <table className="ml-source-table">
-                <thead>
-                  <tr>
-                    <th>Source</th>
-                    <th>First Attempt Avg %</th>
-                    <th>Best Attempt Avg %</th>
-                    <th>Latest Attempt Avg %</th>
-                    <th>Total Attempts</th>
-                    <th>Improvement %</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {data.sourceComparison.map((row) => {
-                    const chipMap: Record<SourceTypeKey, MarkListChipKey> = {
-                      samacheer: 'mcq_practice',
-                      mock_test: 'mock_test',
-                      current_affairs: 'current_affairs',
-                      pyq: 'previous_paper',
-                      test_batch: 'test_batch',
-                    }
-                    const targetChip = chipMap[row.sourceType]
-                    const isActive = activeFilterChip === targetChip
-                    const impClass =
-                      row.improvement > 0 ? 'imp-pos' : row.improvement < 0 ? 'imp-neg' : 'imp-flat'
-                    return (
-                      <tr
-                        key={row.sourceType}
-                        className={isActive ? 'active-row' : ''}
-                        onClick={() => setActiveFilterChip(isActive ? 'all' : targetChip)}
-                        role="button"
-                        tabIndex={0}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter' || e.key === ' ') {
-                            e.preventDefault()
-                            setActiveFilterChip(isActive ? 'all' : targetChip)
-                          }
-                        }}
-                      >
-                        <td className="src-name-cell">
-                          <strong>{row.label}</strong>
-                          {row.isOverlapping && (
-                            <span className="ml-overlap-badge" title={`${row.overlapCount} overlapping plan-covered attempt(s)`}>
-                              Overlapping ({row.overlapCount})
-                            </span>
-                          )}
-                        </td>
-                        <td>{row.firstAttemptAverage}%</td>
-                        <td className="text-green"><strong>{row.bestAttemptAverage}%</strong></td>
-                        <td><strong>{row.latestAttemptAverage}%</strong></td>
-                        <td>{row.totalAttempts}</td>
-                        <td>
-                          <span className={`ml-imp-pill ${impClass}`}>
-                            {row.improvement > 0 ? '+' : ''}
-                            {row.improvement}%
-                          </span>
-                        </td>
-                      </tr>
-                    )
-                  })}
-                </tbody>
-              </table>
-            </div>
-          </section>
-        )}
+        {/* Source-wise Average Comparison Cards (All 5 Sources) */}
+        <SourceComparisonBoxes
+          boxes={data?.sourceComparison}
+          activeSource={
+            activeFilterChip === 'mcq_practice'
+              ? 'samacheer'
+              : activeFilterChip === 'mock_test'
+                ? 'mock_test'
+                : activeFilterChip === 'current_affairs'
+                  ? 'current_affairs'
+                  : activeFilterChip === 'previous_paper'
+                    ? 'pyq'
+                    : activeFilterChip === 'test_batch'
+                      ? 'test_batch'
+                      : 'all'
+          }
+          onSelectSource={(src: 'all' | SourceComparisonKey) => {
+            const chipBySource: Record<'all' | SourceComparisonKey, MarkListChipKey> = {
+              all: 'all',
+              samacheer: 'mcq_practice',
+              mock_test: 'mock_test',
+              current_affairs: 'current_affairs',
+              pyq: 'previous_paper',
+              test_batch: 'test_batch',
+            }
+            setActiveFilterChip(chipBySource[src])
+          }}
+        />
 
         {/* Single Unified Row of Source Filter Chips */}
         <div className="ml-filter-chips-bar glass" role="tablist" aria-label="Filter results by source">

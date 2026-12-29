@@ -476,15 +476,24 @@ export interface GroupableAttemptPoint {
   testKey: string;
   sourceType: AssessmentSourceType;
   percentage: number;
+  score?: number;
+  maxScore?: number;
   attemptedQuestions: number;
   correctAnswers: number;
   completedAt: string;
   isTestBatch?: boolean;
+  awardType?: 'GOLD' | 'PLATINUM' | 'SILVER' | 'NONE';
 }
 
 export interface GroupedAttemptAverages {
   distinctTestsCount: number;
   totalAttempts: number;
+  overallPercentage: number;
+  firstAttemptScore: number | null;
+  bestAttemptScore: number | null;
+  lastAttemptScore: number | null;
+  avgMarksObtained: number;
+  avgMaxMarks: number;
   firstAttemptAverage: number;
   bestAttemptAverage: number;
   latestAttemptAverage: number;
@@ -501,6 +510,12 @@ export interface SourceComparisonRow {
   shortLabel: string;
   testsCount: number;
   totalAttempts: number;
+  overallPercentage: number;
+  firstAttemptScore: number | null;
+  bestAttemptScore: number | null;
+  lastAttemptScore: number | null;
+  avgMarksObtained: number;
+  avgMaxMarks: number;
   firstAttemptAverage: number;
   bestAttemptAverage: number;
   latestAttemptAverage: number;
@@ -514,13 +529,17 @@ export interface SourceComparisonRow {
   recentDelta: number;
   isOverlapping: boolean;
   overlapCount: number;
+  goldCount: number;
+  platinumCount: number;
+  silverCount: number;
+  totalAwards: number;
 }
 
 const FIVE_SOURCE_DEFS: Array<{ sourceType: AssessmentSourceType; label: string; shortLabel: string }> = [
   { sourceType: 'samacheer', label: 'MCQ Practice', shortLabel: 'MCQ Practice' },
   { sourceType: 'mock_test', label: 'Mock Test', shortLabel: 'Mock Test' },
-  { sourceType: 'current_affairs', label: 'Current Affairs Test', shortLabel: 'Current Affairs' },
-  { sourceType: 'pyq', label: 'Previous Year Papers', shortLabel: 'Previous Year' },
+  { sourceType: 'current_affairs', label: 'Current Affairs', shortLabel: 'Current Affairs' },
+  { sourceType: 'pyq', label: 'Previous Year Paper', shortLabel: 'Previous Year' },
   { sourceType: 'test_batch', label: 'Test Batch', shortLabel: 'Test Batch' },
 ];
 
@@ -529,6 +548,12 @@ export function computeGroupedAttemptAverages(points: GroupableAttemptPoint[]): 
     return {
       distinctTestsCount: 0,
       totalAttempts: 0,
+      overallPercentage: 0,
+      firstAttemptScore: null,
+      bestAttemptScore: null,
+      lastAttemptScore: null,
+      avgMarksObtained: 0,
+      avgMaxMarks: 0,
       firstAttemptAverage: 0,
       bestAttemptAverage: 0,
       latestAttemptAverage: 0,
@@ -545,6 +570,30 @@ export function computeGroupedAttemptAverages(points: GroupableAttemptPoint[]): 
       new Date(a.completedAt || 0).getTime() - new Date(b.completedAt || 0).getTime() ||
       Number(a.id) - Number(b.id)
   );
+
+  // Category-level earliest, highest, latest, overall average %, and average marks
+  const firstAttemptScore = Math.round(Number(chronological[0].percentage || 0) * 10) / 10;
+  const lastAttemptScore = Math.round(Number(chronological[chronological.length - 1].percentage || 0) * 10) / 10;
+  let bestAttemptScore = firstAttemptScore;
+  let pctSum = 0;
+  let scoreSum = 0;
+  let maxScoreSum = 0;
+  let marksEntries = 0;
+
+  for (const pt of chronological) {
+    const pct = Math.round(Number(pt.percentage || 0) * 10) / 10;
+    pctSum += pct;
+    if (pct > bestAttemptScore) bestAttemptScore = pct;
+    if (pt.score !== undefined && pt.maxScore !== undefined && Number(pt.maxScore) > 0) {
+      scoreSum += Number(pt.score || 0);
+      maxScoreSum += Number(pt.maxScore || 0);
+      marksEntries += 1;
+    }
+  }
+
+  const overallPercentage = Math.round((pctSum / chronological.length) * 10) / 10;
+  const avgMarksObtained = marksEntries > 0 ? Math.round((scoreSum / marksEntries) * 10) / 10 : 0;
+  const avgMaxMarks = marksEntries > 0 ? Math.round((maxScoreSum / marksEntries) * 10) / 10 : 0;
 
   // Group strictly by (sourceType, testKey) so repeated attempts on the same test/date
   // (including repeated Current Affairs quizzes) yield exact First/Best/Latest values.
@@ -600,6 +649,12 @@ export function computeGroupedAttemptAverages(points: GroupableAttemptPoint[]): 
   return {
     distinctTestsCount,
     totalAttempts: chronological.length,
+    overallPercentage,
+    firstAttemptScore,
+    bestAttemptScore,
+    lastAttemptScore,
+    avgMarksObtained,
+    avgMaxMarks,
     firstAttemptAverage,
     bestAttemptAverage,
     latestAttemptAverage,
@@ -633,18 +688,44 @@ export function buildFiveSourceComparison(points: GroupableAttemptPoint[]): Sour
 
     const stats = computeGroupedAttemptAverages(matched);
 
+    let goldCount = 0;
+    let platinumCount = 0;
+    let silverCount = 0;
+    for (const pt of matched) {
+      const a = pt.awardType;
+      const resolved =
+        a === 'GOLD' || a === 'PLATINUM' || a === 'SILVER' || a === 'NONE'
+          ? a
+          : pt.percentage >= 90
+            ? 'GOLD'
+            : pt.percentage >= 75
+              ? 'PLATINUM'
+              : pt.percentage >= 60
+                ? 'SILVER'
+                : 'NONE';
+      if (resolved === 'GOLD') goldCount += 1;
+      else if (resolved === 'PLATINUM') platinumCount += 1;
+      else if (resolved === 'SILVER') silverCount += 1;
+    }
+
     return {
       sourceType: def.sourceType,
       label: def.label,
       shortLabel: def.shortLabel,
       testsCount: stats.distinctTestsCount,
       totalAttempts: stats.totalAttempts,
+      overallPercentage: stats.overallPercentage,
+      firstAttemptScore: stats.firstAttemptScore,
+      bestAttemptScore: stats.bestAttemptScore,
+      lastAttemptScore: stats.lastAttemptScore,
+      avgMarksObtained: stats.avgMarksObtained,
+      avgMaxMarks: stats.avgMaxMarks,
       firstAttemptAverage: stats.firstAttemptAverage,
       bestAttemptAverage: stats.bestAttemptAverage,
       latestAttemptAverage: stats.latestAttemptAverage,
-      averagePercentage: stats.latestAttemptAverage,
-      bestPercentage: stats.bestAttemptAverage,
-      latestPercentage: stats.latestAttemptAverage,
+      averagePercentage: stats.overallPercentage,
+      bestPercentage: stats.bestAttemptScore ?? 0,
+      latestPercentage: stats.lastAttemptScore ?? 0,
       accuracy: stats.accuracy,
       improvement: stats.improvement,
       historicalAverage: stats.historicalAverage,
@@ -652,6 +733,10 @@ export function buildFiveSourceComparison(points: GroupableAttemptPoint[]): Sour
       recentDelta: stats.recentDelta,
       isOverlapping: overlapCount > 0,
       overlapCount,
+      goldCount,
+      platinumCount,
+      silverCount,
+      totalAwards: goldCount + platinumCount + silverCount,
     };
   });
 }

@@ -1,6 +1,8 @@
 import assert from 'assert';
 import pool from '../db';
 import { getStudentMarkList, getStudentScorecardDetail } from '../services/markListService';
+import { getStudentPerformanceAnalytics } from '../services/performanceAnalyticsService';
+import { computeGroupedAttemptAverages, buildFiveSourceComparison } from '../services/unifiedAnalyticsModel';
 
 async function runMarkListUnifiedTests() {
   const originalQuery = (pool as any).query.bind(pool);
@@ -106,8 +108,8 @@ async function runMarkListUnifiedTests() {
       };
     }
 
-    // Main mock_test_attempts query
-    if (/FROM\s+mock_test_attempts\s+a/i.test(sql)) {
+    // Main mock_test_attempts query (MarkList uses alias 'a', PerformanceAnalytics queries directly)
+    if (/FROM\s+mock_test_attempts\b/i.test(sql)) {
       assert.equal(params?.[0], 1);
       return {
         rows: [
@@ -388,7 +390,50 @@ async function runMarkListUnifiedTests() {
       'Bundled attempts under active Test Batch subscription show Test Batch label'
     );
 
-    console.log('MARK_LIST_UNIFIED_TESTS_PASSED=true (9 assertions groups verified)');
+    // 6. Verify First, Best, Last & Overall % source comparison boxes across MarkList & PerformanceAnalytics
+    assert.ok(Array.isArray(allRes.sourceComparison) && allRes.sourceComparison.length === 5);
+    assert.deepEqual(
+      allRes.sourceComparison.map((s) => s.sourceType),
+      ['samacheer', 'mock_test', 'current_affairs', 'pyq', 'test_batch']
+    );
+    const caBox = allRes.sourceComparison.find((s) => s.sourceType === 'current_affairs')!;
+    assert.equal(caBox.overallPercentage, 33.3);
+    assert.equal(caBox.firstAttemptScore, 33.3);
+    assert.equal(caBox.bestAttemptScore, 33.3);
+    assert.equal(caBox.lastAttemptScore, 33.3);
+    assert.equal(caBox.avgMarksObtained, 1);
+    assert.equal(caBox.avgMaxMarks, 3);
+
+    // Shared multi-attempt calculator check (chronological First -> Best -> Last + Overall %)
+    const multiStats = computeGroupedAttemptAverages([
+      { id: 1, testKey: 't1', sourceType: 'mock_test', percentage: 60, score: 6, maxScore: 10, attemptedQuestions: 10, correctAnswers: 6, completedAt: '2026-12-20T10:00:00Z' },
+      { id: 2, testKey: 't1', sourceType: 'mock_test', percentage: 90, score: 9, maxScore: 10, attemptedQuestions: 10, correctAnswers: 9, completedAt: '2026-12-21T10:00:00Z' },
+      { id: 3, testKey: 't2', sourceType: 'mock_test', percentage: 75, score: 15, maxScore: 20, attemptedQuestions: 20, correctAnswers: 15, completedAt: '2026-12-22T10:00:00Z' },
+    ]);
+    assert.equal(multiStats.firstAttemptScore, 60);
+    assert.equal(multiStats.bestAttemptScore, 90);
+    assert.equal(multiStats.lastAttemptScore, 75);
+    assert.equal(multiStats.overallPercentage, 75);
+    assert.equal(multiStats.avgMarksObtained, 10);
+
+    // Empty category safe fallback check
+    const emptyBoxes = buildFiveSourceComparison([]);
+    assert.equal(emptyBoxes.length, 5);
+    assert.equal(emptyBoxes[0].overallPercentage, 0);
+    assert.equal(emptyBoxes[0].firstAttemptScore, null);
+    assert.equal(emptyBoxes[0].bestAttemptScore, null);
+    assert.equal(emptyBoxes[0].lastAttemptScore, null);
+
+    // PerformanceAnalytics returns matching 5-source comparison boxes & deduplicated Test Batch
+    mockEntitlements = [];
+    const pa = await getStudentPerformanceAnalytics(1, { range: 'all', source: 'all' });
+    assert.ok(Array.isArray(pa.sourceComparison) && pa.sourceComparison.length === 5);
+    assert.deepEqual(
+      pa.sourceComparison.map((s) => s.sourceType),
+      ['samacheer', 'mock_test', 'current_affairs', 'pyq', 'test_batch']
+    );
+
+    console.log('MARK_LIST_UNIFIED_TESTS_PASSED=true (MarkList + PerformanceAnalytics 5-source boxes verified)');
   } finally {
     (pool as any).query = originalQuery;
   }

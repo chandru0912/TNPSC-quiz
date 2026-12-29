@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import pool from '../db';
 import { getStudentSubscriptionStatus } from './subscriptionPlansService';
 import { submitAssessmentAttempt } from './markListService';
+import { calculateAttemptAward, type AwardType } from './awardService';
 
 export const CURRENT_AFFAIRS_TIME_ZONE = 'Asia/Kolkata';
 export const CURRENT_AFFAIRS_FREE_DAYS = 7;
@@ -992,7 +993,9 @@ export async function recordCurrentAffairsAttempt(
   );
 
   const caAttemptId = Number(result.rows[0].id);
+  const percentage = payload.items.length > 0 ? Math.round((score / payload.items.length) * 1000) / 10 : 0;
   let unifiedAttemptId: number | null = null;
+  let awardType: AwardType = 'NONE';
   if (payload.items.length > 0 && attemptedQuestions > 0) {
     try {
       const outcome = await submitAssessmentAttempt(studentId, {
@@ -1018,9 +1021,14 @@ export async function recordCurrentAffairsAttempt(
         mockTestFormat: 'mcq_practice',
       });
       if (outcome.attemptId) unifiedAttemptId = outcome.attemptId;
+      if (outcome.awardType) awardType = outcome.awardType;
     } catch (syncErr) {
       console.error('[CurrentAffairs] Mirror to unified attempts notice:', syncErr);
     }
+  }
+  if (awardType === 'NONE' && percentage > 0) {
+    const derived = await calculateAttemptAward(percentage);
+    awardType = derived.awardType;
   }
 
   return {
@@ -1029,6 +1037,8 @@ export async function recordCurrentAffairsAttempt(
     date,
     score,
     totalQuestions: payload.items.length,
+    percentage,
+    awardType,
     completedAt: new Date(result.rows[0].completed_at).toISOString(),
   };
 }

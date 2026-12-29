@@ -26,12 +26,17 @@ import { useStudentAuth } from '../context/StudentAuthContext';
 import { apiFetch, getApiUrl } from '../utils/api';
 import { subscribeStudentSync } from '../utils/studentSync';
 import { useStudyTimeTracker } from '../hooks/useStudyTimeTracker';
+import {
+  SourceComparisonBoxes,
+  type SourceComparisonBoxData,
+  type SourceComparisonKey,
+} from '../components/analytics/SourceComparisonBoxes';
 import './PerformanceAnalytics.css';
 
-type AssessmentSourceFilter = 'all' | 'samacheer' | 'mock_test' | 'current_affairs' | 'pyq' | 'test_batch';
+type AssessmentSourceFilter = 'all' | SourceComparisonKey;
 
-interface SourceComparisonRow {
-  sourceType: 'samacheer' | 'mock_test' | 'current_affairs' | 'pyq' | 'test_batch';
+interface SourceComparisonRow extends SourceComparisonBoxData {
+  sourceType: SourceComparisonKey;
   label: string;
   shortLabel: string;
   testsCount: number;
@@ -590,85 +595,17 @@ export const PerformanceAnalytics: React.FC = () => {
         </motion.div>
       </div>
 
-      {/* Source-Wise Average Comparison Table (All 5 Sources) */}
-      {data.sourceComparison && data.sourceComparison.length > 0 && (
-        <section className="perf-panel" style={{ marginBottom: '1.1rem' }}>
-          <div className="perf-panel-head" style={{ flexWrap: 'wrap', gap: '0.5rem' }}>
-            <h2 className="perf-panel-title">
-              <BarChart3 size={18} style={{ color: '#fbbf24' }} />
-              <span>Source-Wise Average Comparison</span>
-            </h2>
-            <span style={{ fontSize: '0.78rem', color: 'rgba(226,232,240,0.68)' }}>
-              MCQ Practice · Mock Test · Current Affairs Test · Previous Year Papers · Test Batch
-            </span>
-          </div>
-          <div className="perf-source-table-wrap">
-            <table className="perf-source-table">
-              <thead>
-                <tr>
-                  <th>Source</th>
-                  <th>First Attempt Avg %</th>
-                  <th>Best Attempt Avg %</th>
-                  <th>Latest Attempt Avg %</th>
-                  <th>Total Attempts</th>
-                  <th>Improvement %</th>
-                </tr>
-              </thead>
-              <tbody>
-                {data.sourceComparison.map((src) => {
-                  const isSelected = sourceFilter === src.sourceType;
-                  const impColor =
-                    src.improvement > 0 ? '#34d399' : src.improvement < 0 ? '#fb7185' : '#94a3b8';
-                  return (
-                    <tr
-                      key={src.sourceType}
-                      className={isSelected ? 'active-row' : ''}
-                      onClick={() => {
-                        setSourceFilter(isSelected ? 'all' : src.sourceType);
-                        setSelectedTestKey('');
-                      }}
-                      role="button"
-                      tabIndex={0}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' || e.key === ' ') {
-                          e.preventDefault();
-                          setSourceFilter(isSelected ? 'all' : src.sourceType);
-                          setSelectedTestKey('');
-                        }
-                      }}
-                    >
-                      <td className="perf-src-name-cell">
-                        <strong>{src.label}</strong>
-                        {src.isOverlapping && (
-                          <span
-                            className="perf-overlap-badge"
-                            title={`${src.overlapCount || 0} overlapping plan-covered attempt(s) — counted once in Overall totals`}
-                          >
-                            Overlapping ({src.overlapCount})
-                          </span>
-                        )}
-                      </td>
-                      <td>{src.firstAttemptAverage ?? 0}%</td>
-                      <td style={{ color: '#34d399', fontWeight: 700 }}>{src.bestAttemptAverage ?? src.bestPercentage}%</td>
-                      <td><strong>{src.latestAttemptAverage ?? src.latestPercentage}%</strong></td>
-                      <td>{src.totalAttempts}</td>
-                      <td style={{ color: impColor, fontWeight: 700 }}>
-                        {src.improvement > 0 ? '+' : ''}
-                        {src.improvement}%
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-          {data.sourceComparison.some((s) => s.isOverlapping) && (
-            <p className="perf-overlap-footnote">
-              Note: Test Batch includes plan-covered attempts from other modules as an overlapping view. Overall First/Best/Latest averages and Total Attempts count each attempt strictly once.
-            </p>
-          )}
-        </section>
-      )}
+      {/* Source-Wise Average Comparison Cards (All 5 Sources) */}
+      <div style={{ marginBottom: '1.1rem' }}>
+        <SourceComparisonBoxes
+          boxes={data.sourceComparison}
+          activeSource={sourceFilter}
+          onSelectSource={(src) => {
+            setSourceFilter(src);
+            setSelectedTestKey('');
+          }}
+        />
+      </div>
 
       {/* Row 2: Performance Trend Graph + Overall Accuracy */}
       <div className="perf-mid-grid">

@@ -1,5 +1,6 @@
 import pool from '../db';
 import { submitAssessmentAttempt } from './markListService';
+import { calculateAttemptAward, type AwardType } from './awardService';
 import { normalizeKeyStatus, type QuestionKeyStatus } from './unifiedAnalyticsModel';
 
 export type ExamGroup = 'group_1' | 'group_2_2a' | 'group_4' | 'all';
@@ -1411,6 +1412,7 @@ export async function submitTestBatchExam(
         : parseUnitNumber(row.unit_code || row.batch_unit_code || row.batch_title);
 
   let attemptId: number | null = null;
+  let awardType: AwardType = 'NONE';
   if (studentId && Number.isFinite(studentId) && (attemptedQuestions > 0 || unansweredECount > 0 || droppedCount > 0)) {
     try {
       const outcome = await submitAssessmentAttempt(studentId, {
@@ -1452,9 +1454,14 @@ export async function submitTestBatchExam(
         })),
       });
       if (outcome.attemptId) attemptId = outcome.attemptId;
+      if (outcome.awardType) awardType = outcome.awardType;
     } catch (syncErr) {
       console.error('[TestBatch] Record unified attempt notice:', syncErr);
     }
+  }
+  if (awardType === 'NONE' && percentage > 0) {
+    const derived = await calculateAttemptAward(percentage);
+    awardType = derived.awardType;
   }
 
   return {
@@ -1487,6 +1494,7 @@ export async function submitTestBatchExam(
       maxScore,
       percentage,
       accuracy,
+      awardType,
       timeSpentSeconds: safeDuration,
     },
     reviewQuestions,

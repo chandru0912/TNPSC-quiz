@@ -1,5 +1,6 @@
 import pool from '../db';
 import { submitAssessmentAttempt } from './markListService';
+import { calculateAttemptAward, type AwardType } from './awardService';
 import { ensurePreviousPapersAdminSchema } from './previousPapersAdminService';
 
 const DEFAULT_PAPERS = [
@@ -676,6 +677,26 @@ export async function getSessionResult(studentId: number, sessionId: number) {
       ? Math.max(1, Math.floor((new Date(session.submitted_at).getTime() - new Date(session.started_at).getTime()) / 1000))
       : 0;
 
+  let awardType: AwardType = 'NONE';
+  if (session.attempt_id) {
+    try {
+      const awardRes = await pool.query(
+        `SELECT award_type FROM mock_test_attempts WHERE id = $1`,
+        [session.attempt_id]
+      );
+      const stored = String(awardRes.rows[0]?.award_type || '').toUpperCase().trim();
+      if (stored === 'GOLD' || stored === 'PLATINUM' || stored === 'SILVER' || stored === 'NONE') {
+        awardType = stored as AwardType;
+      }
+    } catch {
+      // Fallback to live settings derivation below
+    }
+  }
+  if (awardType === 'NONE' && percentage > 0) {
+    const derived = await calculateAttemptAward(percentage);
+    awardType = derived.awardType;
+  }
+
   return {
     sessionId: session.id,
     status: session.status,
@@ -697,6 +718,7 @@ export async function getSessionResult(studentId: number, sessionId: number) {
       maxScore,
       percentage,
       accuracy,
+      awardType,
       timeSpentSeconds,
     },
     reviewQuestions,

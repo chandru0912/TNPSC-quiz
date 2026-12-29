@@ -30,6 +30,11 @@ import { notifyStudentSync } from '../utils/studentSync'
 import { buildAuthRedirectUrl, savePostLoginRedirect } from '../utils/authRedirect'
 import { QuestionPalette, type QuestionPaletteStatus } from '../components/exam/QuestionPalette'
 import {
+  AwardCelebrationModal,
+  AwardShieldLogo,
+  type AchievementAwardResult,
+} from '../components/exam/AchievementAwards'
+import {
   clearCustomExamProgress,
   clearPracticeProgress,
   computeExamGrade,
@@ -122,6 +127,7 @@ interface SessionResultData {
     maxScore: number
     percentage: number
     accuracy: number
+    awardType?: AchievementAwardResult
     timeSpentSeconds: number
   }
   reviewQuestions: {
@@ -229,6 +235,11 @@ const PreviousPaperTest = ({
   const [showLeaveModal, setShowLeaveModal] = useState(false)
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [resultData, setResultData] = useState<SessionResultData | null>(null)
+  const [celebrationState, setCelebrationState] = useState<{
+    awardType: AchievementAwardResult
+    percentage: number
+    title?: string
+  } | null>(null)
   const [showReviewAll, setShowReviewAll] = useState(false)
   const [examAttemptNonce, setExamAttemptNonce] = useState(0)
 
@@ -995,6 +1006,8 @@ const PreviousPaperTest = ({
     const maxScore = Number((qs.length * meta.marksPerQuestion).toFixed(2))
     const percentage = maxScore > 0 ? Math.round((score / maxScore) * 100) : 0
     const accuracy = attemptedQuestions > 0 ? Math.round((correctAnswers / attemptedQuestions) * 100) : 0
+    const awardType: AchievementAwardResult =
+      percentage >= 90 ? 'GOLD' : percentage >= 75 ? 'PLATINUM' : percentage >= 60 ? 'SILVER' : 'NONE'
 
     return {
       sessionId: `custom-exam-${meta.id}`,
@@ -1020,6 +1033,7 @@ const PreviousPaperTest = ({
         maxScore,
         percentage,
         accuracy,
+        awardType,
         timeSpentSeconds: submittedMeta.timeSpentSeconds,
       },
       reviewQuestions,
@@ -1052,6 +1066,14 @@ const PreviousPaperTest = ({
             clearCustomExamProgress(progressStorageKey)
             setShowSubmitModal(false)
             setResultData(json.data)
+            const resAward = json.data?.summary?.awardType as AchievementAwardResult | undefined
+            if (resAward && resAward !== 'NONE') {
+              setCelebrationState({
+                awardType: resAward,
+                percentage: Number(json.data?.summary?.percentage || 0),
+                title: json.data?.paper?.subjects || paper.subjects,
+              })
+            }
             setSearchParams({ resultSession: 'batch' }, { replace: true })
             notifyStudentSync()
             setIsSubmitting(false)
@@ -1110,6 +1132,14 @@ const PreviousPaperTest = ({
         if (res.ok && json?.status === 'success' && json.data) {
           setShowSubmitModal(false)
           setResultData(json.data)
+          const resAward = json.data?.summary?.awardType as AchievementAwardResult | undefined
+          if (resAward && resAward !== 'NONE') {
+            setCelebrationState({
+              awardType: resAward,
+              percentage: Number(json.data?.summary?.percentage || 0),
+              title: `${json.data?.paper?.exam || paper.exam} (${json.data?.paper?.year || paper.year})`,
+            })
+          }
           setSearchParams({ resultSession: String(sessionId) }, { replace: true })
           notifyStudentSync()
         } else {
@@ -1516,6 +1546,19 @@ const PreviousPaperTest = ({
   if (resultData) {
     const { summary, paper: resPaper, reviewQuestions } = resultData
     const gradeInfo = computeExamGrade(summary.percentage)
+    const resolvedAward: AchievementAwardResult =
+      summary.awardType === 'GOLD' ||
+      summary.awardType === 'PLATINUM' ||
+      summary.awardType === 'SILVER' ||
+      summary.awardType === 'NONE'
+        ? summary.awardType
+        : summary.percentage >= 90
+          ? 'GOLD'
+          : summary.percentage >= 75
+            ? 'PLATINUM'
+            : summary.percentage >= 60
+              ? 'SILVER'
+              : 'NONE'
 
     return (
       <div className="pyp-exam-page">
@@ -1541,6 +1584,28 @@ const PreviousPaperTest = ({
                   <Award size={15} />
                   <span>Grade: {gradeInfo.grade} · {gradeInfo.label}</span>
                 </div>
+                {resolvedAward !== 'NONE' && (
+                  <div
+                    className={`pyp-grade-badge`}
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '0.4rem',
+                      borderColor: 'rgba(255, 215, 0, 0.45)',
+                      background: 'rgba(255, 215, 0, 0.12)',
+                      color: '#fde68a',
+                    }}
+                  >
+                    <AwardShieldLogo tier={resolvedAward} size={18} showLabel={false} />
+                    <span>
+                      {resolvedAward === 'GOLD'
+                        ? 'Gold Award'
+                        : resolvedAward === 'PLATINUM'
+                          ? 'Platinum Award'
+                          : 'Silver Award'}
+                    </span>
+                  </div>
+                )}
               </div>
             </div>
 
@@ -1738,6 +1803,15 @@ const PreviousPaperTest = ({
             </div>
           )}
         </div>
+        {celebrationState && (
+          <AwardCelebrationModal
+            isOpen={Boolean(celebrationState)}
+            onClose={() => setCelebrationState(null)}
+            awardType={celebrationState.awardType}
+            percentage={celebrationState.percentage}
+            title={celebrationState.title}
+          />
+        )}
       </div>
     )
   }

@@ -1154,6 +1154,8 @@ export async function getStudentMarkList(studentId: number, filters: MarkListFil
       testKey: a.testKey,
       sourceType: a.sourceType,
       percentage: a.percentage,
+      score: a.marksObtained,
+      maxScore: a.maxMarks,
       attemptedQuestions: a.attemptedQuestions,
       correctAnswers: a.correctAnswers,
       completedAt: a.completedAt,
@@ -1161,17 +1163,20 @@ export async function getStudentMarkList(studentId: number, filters: MarkListFil
     }))
   );
 
-  // Explicit 5-source comparison table built across all normalized attempts (no double-counting in Overall)
+  // Explicit 5-source comparison boxes built across all normalized attempts (no double-counting in Overall)
   const sourceComparison = buildFiveSourceComparison(
     normalizedAttempts.map((a) => ({
       id: a.id,
       testKey: a.testKey,
       sourceType: a.sourceType,
       percentage: a.percentage,
+      score: a.marksObtained,
+      maxScore: a.maxMarks,
       attemptedQuestions: a.attemptedQuestions,
       correctAnswers: a.correctAnswers,
       completedAt: a.completedAt,
       isTestBatch: a.isTestBatch,
+      awardType: a.awardType,
     }))
   );
 
